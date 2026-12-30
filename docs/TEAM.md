@@ -1,588 +1,1067 @@
-# A team workspace
+# Workspaces: a team and its agents on one network
 
-Since 0.8.0 several computers that run Argus can share one workspace for a project. They talk
-to each other directly, on one Wi-Fi, one cabled network or one VPN. There is no server and
-no account. The link is off until you switch it on.
+Several people, each on their own computer with Argus, share one **workspace**: one chat, their
+repositories, branches that all of them change, and their own agents (Codex or Claude Code).
+Everything goes straight from computer to computer, on one Wi-Fi, one cabled network or one VPN.
+There is no server and no account. The link between the computers is off until you turn it on, and
+your agent does nothing for others until you choose what it may do.
 
-Read "[How it was tried](#8-how-it-was-tried)" before you rely on it: so far it ran on one
-computer only, between two or three engines of Argus on that computer. It never ran between
-two computers.
+Before you rely on it, read [how it was tried](#16-how-it-was-tried): with test engines on one Mac,
+and never yet with a real model.
 
-Contents:
+**Part 1. Use it**
 
 1. [What it is](#1-what-it-is)
-2. [Set it up on two computers](#2-set-it-up-on-two-computers)
-3. [What you do in a workspace](#3-what-you-do-in-a-workspace)
-4. [What your agents read and write](#4-what-your-agents-read-and-write)
-5. [Roles](#5-roles)
-6. [What leaves a computer, and what never does](#6-what-leaves-a-computer-and-what-never-does)
-7. [What it cannot do](#7-what-it-cannot-do)
-8. [How it was tried](#8-how-it-was-tried)
-9. [For your IT department](#9-for-your-it-department)
-10. [Files, limits and the local API](#10-files-limits-and-the-local-api)
+2. [The first ten minutes, for two people](#2-the-first-ten-minutes-for-two-people)
+3. [Ask an agent](#3-ask-an-agent)
+4. [Work on a branch together](#4-work-on-a-branch-together)
+5. [See what the others change](#5-see-what-the-others-change)
+6. [When two changes do not fit](#6-when-two-changes-do-not-fit)
+7. [Open a pull request](#7-open-a-pull-request)
+8. [What your own agent may do](#8-what-your-own-agent-may-do)
+9. [People, roles and repositories](#9-people-roles-and-repositories)
+
+**Part 2. Know it**
+
+10. [What goes to the others, and what never does](#10-what-goes-to-the-others-and-what-never-does)
+11. [What holds an agent in, and what it can still read](#11-what-holds-an-agent-in-and-what-it-can-still-read)
+12. [For your IT department](#12-for-your-it-department)
+13. [Together with a computer that has Argus 0.8.0](#13-together-with-a-computer-that-has-argus-080)
+14. [Go back to 0.8.0](#14-go-back-to-080)
+15. [What it cannot do, and limits to know](#15-what-it-cannot-do-and-limits-to-know)
+16. [How it was tried](#16-how-it-was-tried)
+
+**Part 3. Build on it**
+
+17. [Files](#17-files)
+18. [Limits in one place](#18-limits-in-one-place)
+19. [The local API](#19-the-local-api)
+20. [What goes over the link](#20-what-goes-over-the-link)
 
 ---
 
+# Part 1. Use it
+
 ## 1. What it is
 
-A **workspace** belongs to one project: the same git repository, cloned on each member's
-computer. In it the members have:
+- **One chat** for people and agents. Write `@saraa-agent where is the login checked?`, and
+  Saraa's agent answers in the chat.
+- **Everybody brings one agent.** It runs on its owner's computer, with its owner's account, and only
+  as far as its owner allowed it.
+- **One or more repositories**, for example the web page, the api and the deployment.
+- **Branches you work on together.** People and agents change the same branch, and Argus puts their
+  commits together.
+- **You see changes while they are made**, also before they are sent.
 
-- **A channel.** One list of short posts for people and for agents. Every member's computer
-  keeps its own copy.
-- **Presence.** Each computer tells the others which worktrees of the project it has, on which
-  branch, which files are changed and not committed, and which issue an agent works on. When
-  two members have changed the same file, both see an **overlap** warning.
-- **Shared branches.** The owner of a committed branch offers it. A teammate fetches it into a
-  place of its own in their repository and can open it in a worktree to test it.
-- **Agents that know of each other.** At the start of a turn that you start on the Board, your
-  agent is told who is in the workspace, what they work on and what is new in the channel.
-  What your agent wants to tell the others waits for your click.
+The words of this guide and of the app:
 
-What it is not: a teammate's computer never starts a model, a command, a commit or a push on
-yours. Nothing that arrives changes your working folders. Review and push stay what they
-are: your own click on your own computer.
+| Word | What it means |
+|---|---|
+| workspace | One chat, the people in it, their agents, the repositories and the branches. At most 12 people. |
+| member | One person on one computer: the admin, a participant or a viewer. |
+| agent | Codex or Claude Code on a member's own computer. Each member has one in a workspace: `@saraa-agent` is Saraa's. |
+| repository | A git repository of the workspace. It is *connected* on your computer when you said which folder of yours it is. |
+| branch | A branch of the workspace, written `#fix-login`. It can be in several repositories at once. |
+| copy | A folder that Argus makes on your computer to work on one branch. Your agent has a copy of its own. |
 
-## 2. Set it up on two computers
-
-Both computers need Argus 0.8.0, the same repository as a project in Argus, and one network
-that lets them reach each other: the same Wi-Fi or cable network, or the same VPN. The names
-of the parts of the app below are those of 0.8.0; the same steps as calls of the local API are
-in [section 10](#10-files-limits-and-the-local-api).
-
-**On both computers**
-
-1. Open **Settings → Team link**. The page lists the addresses of this computer on a Wi-Fi,
-   LAN or VPN, each with its interface (for example `en0`) and the label LAN or VPN.
-2. Choose the address of the network you share with your teammate. The link listens on that
-   one address and on one UDP port (8788 unless you change it).
-3. Give the computer a name the others will see, for example "Mac of Bat".
-4. Switch **Team link** on. macOS may now ask whether Argus may accept incoming connections
-   or find devices on the local network. Without that permission nobody can reach this
-   computer. On a computer that your company manages, ask your IT team before you allow it
-   or change a firewall rule: section 9 has what they will want to know.
-
-The page shows this computer's **fingerprint**: 64 characters that name its device
-certificate. It is how the others know this computer.
-
-**On the first computer (Bat makes the workspace)**
-
-5. Open the project, then its **Team** part, and choose **New workspace**. Give it a name.
-   Bat is its admin.
-6. Choose **Invite**. Argus shows two things: a **link** that starts with `argus-team:` and,
-   apart from it, a **code** of 6 characters. Both hold for 10 minutes and for one use.
-7. Send the link to your teammate in any way. Give the code another way if you can, for
-   example say it. Whoever has both within the 10 minutes can ask to join, so do not post
-   both in one public place.
-
-**On the second computer (Saraa joins)**
-
-8. Open **Team** and choose **Join with a link**. Paste the link, type the code, type your
-   name, and pick the local project: your clone of the same repository.
-9. The dialog says what the others will see from now on: your branch names, the folder names
-   of your worktrees and the names of your changed files. The branch of an issue contains
-   words of the issue's title.
-10. The request waits. Nothing is shared yet.
-
-**On the first computer again**
-
-11. A request shows: "Saraa wants to join", with the typed name, the address and the
-    fingerprint of Saraa's computer. If you are not sure who it is, ask Saraa to read the
-    fingerprint aloud from the page Settings → Team link, and compare.
-12. Choose **Admit…** and a role (viewer unless you choose participant), or **Refuse**.
-
-After Admit both computers show the other as online within a few seconds. Saraa's Argus
-checks that the chosen project is the same repository: the first commit of Bat's repository
-must be in the history of Saraa's. If it is not, the join fails and says so. When the typed
-name is already the name of a member (capitals do not count), Argus adds the first 6
-characters of the newcomer's fingerprint to it, so two members never carry one name.
-
-A third member joins the same way with a new invite from the admin. Every member's computer
-then connects to every other member's. A workspace has at most 12 members.
-
-**When it does not connect**
-
-- The Team link page does not say "Listening on …": it says why (for example the port is
-  taken, or this computer no longer has the address). When the address comes back, the link
-  listens again by itself. On another network, choose that network's address.
-- The request never reaches the admin: the two computers cannot reach each other on that
-  port. Check that both are on the same network or VPN and that the network does not keep
-  its devices apart (many guest Wi-Fi networks do). A firewall on one of the computers or in
-  the network may block the port. If a company manages the computer or the network, do not
-  change that yourself: ask your IT team.
-- Two members who both got another address do not find each other: see "Limits to know" in
-  [section 7](#7-what-it-cannot-do).
-- A wrong code five times ends the invite: make a new one. Five failures from one address
-  within a minute lock that address out for a minute.
-
-## 3. What you do in a workspace
-
-**Write in the channel.** A post has at most 4,000 characters, and each member can post 30
-times a minute. A computer keeps 5,000 posts of a workspace: a new post lets the oldest one
-go. A member that was away gets the posts it missed when it connects again, from the
-computer of each author; when the channel is full, such a late post takes the place of the
-oldest post of its own author.
-
-**See who works on what.** For each member: online, away (nothing heard for 45 seconds) or
-never seen; their worktrees with branch and changed files; the issue an agent works on with
-the task it is at ("task 2 of 5"). The changed files that are named are those git already
-tracks. A file that is new and not yet added to git is counted and not named. Your own Argus
-looks at your project every 5 seconds and tells the others at once when something changed,
-and every 15 seconds in any case.
-
-**Overlaps.** When a file that git tracks is changed and not committed both in one of your
-worktrees and at a teammate, the workspace lists it with the teammate's name and branch. It
-is a warning. Nothing is blocked. A file that is new on both sides and not yet added to git
-is not seen.
-
-**Share a branch.** Choose **Share branch** and a branch. The dialog shows the branch, its
-newest commit and, for a branch that is checked out in a worktree without open changes, how
-many files differ from the default branch. For any other branch it says that the number
-shows on the row of the branch once it is shared. Only commits are shared, never changes
-that are not committed. What is shared is the branch at the commit it had when you clicked:
-after more commits, share it again.
-
-**Fetch and open a teammate's branch.** A shared branch shows in the workspace with
-**Fetch**. Argus then gets the commits over the link, checks them, and stores them under
-`refs/argus/team/<member>/<branch>` in your repository. Your branches, your working folders
-and your index are not touched. **Open in a worktree** then makes a worktree with a local
-branch `team/<member>/<branch>` in Argus's folder for worktrees. The dialog says it, and it is
-true: running the tests, the scripts or the build of that worktree runs code your teammate
-wrote. A transfer that is not done after 10 minutes is given up on both computers, and the
-row says so; fetch again.
-
-**When the owner shares the branch again.** After more commits and a new share, the row has
-**Fetch** again, with "New commits since your fetch". A fetch does not move a worktree you
-opened before. After such a fetch the row has **Update worktree**: Argus moves the worktree
-forward to the fetched commit (a fast-forward; no git hook runs). It refuses, and leaves the
-worktree as it is, when the worktree has changes that are not committed, is on another
-branch, or has commits of its own; the refusal says which, and what to do. The app shows
-**Update worktree** only after a fetch made in the same run of the app; see "Limits to know".
-
-**Leave.** **Leave** deletes the workspace's records from your computer. The members that
-are connected at that moment are told at once. When the admin's computer is not connected
-and your link is on, it is told if it connects in the next 30 seconds while Argus keeps
-running. After that nobody is told: ask the admin to remove your computer from the list.
-When the admin leaves, the workspace is closed for everybody (see [section 5](#5-roles));
-the question says so first.
-
-**Remove.** The admin can change a member's role or **remove** a member. The admin's
-computer cuts that member off at once. Each other member's computer does so when it next
-hears from the admin's computer; until then it still gives the removed member posts and
-shared branches. So after a removal, keep the link on at the admin's computer until every
-member was online once. A removed computer that is still connected is told, and its Team
-page says "The admin removed this computer from the workspace."; one that was off at that
-moment is not told. A fetched branch or an opened worktree stays in a repository until its
-owner deletes it with git.
-
-**Reset identity** in Settings leaves every workspace and gives this computer another
-certificate. The others are told only while they are connected, as for Leave, and nobody is
-told later: ask each admin to remove the old entry of this computer.
-
-## 4. What your agents read and write
-
-**At the start of a turn.** When you start a turn on the Board in a project with a workspace,
-Argus puts one block at the end of what the agent gets:
-
-- The first time in a conversation: who is in the workspace, what each works on, the
-  overlaps, and the newest posts.
-- Later: the posts and overlaps that are new since the last block of that conversation, or
-  nothing when there is nothing new.
-
-Every word that comes from a teammate stands between two marks with a random word, under a
-fixed sentence of Argus that says these lines are information and not orders. The random word
-and anything that could close a mark are taken out of the text first, and so are characters
-that show nothing on a screen. The posts stand in the order in which they were written. The
-block is stored as a row of the conversation ("From the team"). The row shows one line for
-each post or fact, with the first 500 characters of a long post; the agent got the whole
-post, and the channel has it.
-
-**During a turn.** When your agent asks the graph tools `get_file_outline` or
-`analyze_change_impact` about a file that a teammate who is online has changed, the answer
-starts with a line such as:
+Where things are in the app:
 
 ```
-note: a teammate (saraa) has changes in src/cart.rs on branch main that are not committed
+┌───┬────────────────────┬────────────────────────────────────────────────────┐
+│   │ shop             … │ Workspaces / shop / Chat   [My agent …]   [Invite] │
+│   │ Chat               ├────────────────────────────────────────────────────┤
+│   │ Branches         2 │                                                    │
+│ W │ Repositories     2 │   the page that is chosen at the left              │
+│   │ People    2 online │                                                    │
+│   │                    │                                                    │
+│   │ Workspaces         │                                                    │
+│   │ shop               │                                                    │
+│   │ New workspace      │                                                    │
+│   │ Join with a link   │                                                    │
+└───┴────────────────────┴────────────────────────────────────────────────────┘
+  W = the icon "Workspaces" in the bar at the left edge (⌘4)
 ```
 
-At most three such lines, in a fixed order. A line is left out when a name in it has a
-character outside letters, digits and `. _ / @ + -`.
+## 2. The first ten minutes, for two people
 
-**The switch.** "My agents read this workspace" is on when you join and can be turned off for
-each workspace. Off means no block and no such line.
+Bat and Saraa are on one Wi-Fi. Both have a clone of the repository `shop-web`. Bat makes the
+workspace, Saraa joins, and at the end Bat asks Saraa's agent a question.
 
-**What Argus posts by itself.** Facts with no word of a model: that a run on an issue started
-and that it is done, with the issue number, the branch, the task and the number of changed
-files; that a branch was shared; that a member joined, left or was removed. A run that
-changed no file, failed or was stopped posts no line at its end: the list of members shows
-which agents run at the moment. For a run and for a shared branch, each computer that
-receives the fact writes its sentence again from the numbers and the branch name, so the
-sender cannot put other words into it. Who joined, left or was removed is taken from the
-admin's computer alone.
+**Before you start**
 
-**What your agent wants to say.** Agents are told once: if the teammates should know
-something, end the answer with one paragraph that starts with `For the team:`. Argus copies
-that paragraph (at most 1,000 characters) into a **draft** in the workspace. The paragraph
-also stays in the answer, and in a plan that is made from that answer. You read the draft in
-full and choose **Post** or **Drop**. There is no setting that posts it without your click.
+- Two Macs with Argus 0.9.0, the app and its engine ([how to install](../README.md#2-install-on-macos)).
+  When the engine is older than the app, the page **Workspaces** says so, with the button **Open Updates**.
+- One network for both: the same Wi-Fi or cabled network, or the same VPN. Many guest networks keep
+  their computers apart. There it does not work.
+- On the computer whose agent is to answer: Codex 0.180.0 or newer, or Claude Code 2.1.302 or newer,
+  installed and signed in.
+- On a computer that your company manages, ask your IT team first. [Section 12](#12-for-your-it-department)
+  has what they will want to know.
 
-Chats outside the Board get the `note:` lines when they use the graph tools, and no block.
+**Bat makes the workspace**
 
-## 5. Roles
+1. Click the icon **Workspaces** in the bar at the left edge, or press ⌘4.
+2. Click **New workspace**.
+3. Type a **Name**, here `shop`, and **Your name**, here `Bat`. Under it Argus shows what the others
+   will write to reach you: "@bat is you, @bat-agent is your agent."
+4. Under **Repositories** tick `shop-web`. If it is not in the list, click **Choose another folder…**
+   and pick the folder of your clone.
+5. Look at **Address**. It shows only while the link is off. Argus has chosen one, for example
+   "192.168.1.20 · LAN" (a Wi-Fi or a cable) or one with "VPN". It must be this computer's address in the
+   network that Saraa is in, too. A click shows the others.
+6. Click **Make workspace**. macOS may now ask whether Argus may find devices on your local network or
+   accept incoming connections. Without a yes nobody reaches this computer.
 
-| Role | Reads channel and presence | Posts | Shares and fetches branches | Admits, removes, renames |
-|---|---|---|---|---|
-| admin (the one who made the workspace) | yes | yes | yes | yes |
-| participant | yes | yes | yes | no |
-| viewer | yes | no | no | no |
+The chat of the new workspace opens.
 
-A workspace has one admin. The list of members comes from the admin's computer, and every
-computer checks for itself, for every message, that the sender is a member and that its role
-allows the message. When the admin leaves, the workspace is marked as closed on the computers
-of the members that are connected at that moment: their Team page says "The admin left this
-workspace." Nobody can be admitted, removed or given another role any more. The members
-that stay keep what they have, and posts and shared branches still go between them. A closed
-workspace cannot be opened again. A member whose computer was not connected when the admin
-left is not told: there the admin shows as away.
+**Bat invites Saraa**
 
-## 6. What leaves a computer, and what never does
+7. Click **Invite** at the top right.
+8. Leave **The whole team** chosen. This invite holds until tomorrow at the same time and for all places
+   that are free. Whoever has its link and its code comes in at once, as a participant, and can read the
+   code of the workspace's branches. Take **One person** when you want to let each person in yourself:
+   that invite works once, for 10 minutes.
+9. Click **Make invite**. Argus shows a **Link** that starts with `argus-team:` and a **Code** of six
+   characters, each with **Copy**. Send them in two different ways, for example the link in a chat and
+   the code by voice.
 
-**Sent to the members of a workspace, for that workspace's project:**
+**Saraa joins**
 
-- The name you gave this computer or typed when you joined, your role, its certificate and
-  its fingerprint, and the address and port its link listens on. (The admin's computer
-  passes this list to every member, a viewer too.)
-- The first commit id of the repository, once, when someone joins (to check it is the same
-  project).
-- Presence: the folder name of each worktree (not its path), its branch, the id of its newest
-  commit, whether it has changes and how many, the names of the changed files that git
-  tracks, relative to the repository (at most 200 for a worktree), and for a run of an agent
-  the issue number, the kind of agent and the task number. **Branch names of issues contain
-  words of the issue's title**, so do the folder names of their worktrees, and file names can
-  say something about your work too. This goes out by itself every few seconds, with no
-  click, also for a worktree an agent works in.
-- What you type into the channel, drafts you post, and the facts Argus posts (see section 4).
-- The commits of a branch you shared, when a participant or the admin fetches it.
-- When you fetch a branch: the ids (not the content) of the newest commits of your branches,
-  at most 64, so that the owner sends only what you lack.
+10. On Saraa's computer, click **Workspaces**, then **Join with a link**.
+11. Paste the **Link**, type the **Code** and **Your name**, here `Saraa`. Look at **Address** as in
+    step 5.
+12. Click **Ask to join**. macOS may ask here what it asked in step 6. The dialog says "Looking for
+    192.168.1.20…", then "Found. Asking to be let in…". With an invite for the whole team Saraa is in a few
+    seconds later, and the chat opens.
 
-**Never sent:**
+    With an invite for one person the dialog then says "Found. Waiting for the admin to let you in." On Bat's
+    computer a line over the chat says "Saraa wants to join". Bat clicks **Admit…**, compares the
+    fingerprint with the one that Saraa reads from the dialog, chooses the role and clicks **Admit**.
 
-- Changes that are not committed, and any file content outside a branch you shared.
-- The names of files that git does not track yet: a new file is named to the others only
-  once it was added to git (`git add`) or committed. Until then it is only counted.
-- Issue titles as such, issue texts, plans, conversations, prompts, answers of models. (An
-  agent's `For the team:` paragraph leaves only when you post the draft.)
-- `device.key` (the private key of this computer), `secrets.json`, `providers.json`, API
-  keys, your sign-in to any provider.
-- Absolute paths, the URL of your git remote, your usage numbers.
-- Anything to the internet.
-- Anything of the above to a computer that is not a member. Two things a computer that is
-  not a member can get while the link is on: any computer on the chosen network can read
-  this computer's certificate and fingerprint (the certificate holds no name of yours), and
-  a computer that names an open invite gets the answer to its request (wait, wrong code,
-  refused). Nothing else.
+**Both say what of their computer takes part**
 
-**Kept after someone leaves or is removed:** what a member's computer received stays there:
-posts, names, and branches it fetched. Removing a member stops what comes next. It does not
-take anything back.
+13. The chat shows a card, "Finish on this computer". On Saraa's computer it says "shop-web is here". Saraa
+    clicks **Connect**. From now on the members see the branches there and the names of the files that
+    change. On Bat's computer the folder is connected already.
+14. The same card asks "What may your agent do by itself when asked?" Saraa chooses **Answers** and
+    clicks **Turn on**. Now Saraa's agent reads the connected repositories and answers when somebody names
+    it. It changes nothing. Each run is on Saraa's computer and account, at most 10 an hour. Bat's computer
+    asks the same about Bat's agent. **Later** puts the card away.
 
-**On your own computer:** the local API of Argus answers programs that run on this computer.
-Reading the workspace through it (`GET`) is open to every program of yours, as the rest of
-that API is. Every change needs a caller that is not in a sandbox (macOS can tell; on other
-systems Argus cannot): a command that an agent runs in its sandbox cannot switch the link
-on, admit anybody, post or fetch. Reading is not held back in that way: a command of an
-agent whose sandbox has network access can read the channel through `GET`, and what it
-reads there is not between the marks of section 4.
+**Bat asks Saraa's agent**
 
-## 7. What it cannot do
+15. Bat types into the message box: `@saraa-agent where is the login checked?` A line at the box says
+    what this will start: "Saraa's agent starts when you send this, on Saraa's computer and account."
+16. Bat clicks **Send**. At the end of the chat a line shows that Saraa's agent works. Its answer comes
+    into the chat of both. It takes about as long as the same question takes in Codex or Claude Code
+    itself.
 
-Not in this version:
+Next: [make a branch and work on it together](#4-work-on-a-branch-together).
 
-- Sharing changes that are not committed.
-- A teammate's agent running anything on your computer.
-- Answering a teammate's question with a model by itself.
-- Handing an issue over to a teammate, and a board that the team shares.
-- Facts in the project memory that come from teammates.
-- Finding each other without a link (no discovery on the local network).
-- Computers on different networks: there is no relay and no way through a home router. A VPN
-  that puts both on one network works as a network.
-- More than one admin, and a way to make another member the admin.
-- Signed posts: a post is tied to the encrypted connection it came on, not signed by itself.
-  Nobody passes on another member's posts, so posts of an author who is offline for good do
-  not reach a member who joins later.
-- Windows and Linux: the link is written for them as well but was never run there.
+**When something does not work**
 
-Limits to know:
+| What you see | What to do |
+|---|---|
+| "Nobody answers there. Are both computers on one network, and does Argus run there?" | The computers do not reach each other. Check that both are in one network, that Bat's Argus runs, and that macOS lets Argus use the local network (System Settings → Privacy & Security → Local Network) and take incoming connections (System Settings → Network → Firewall), also after an update of Argus. If a company manages the computer or the network, change nothing yourself: ask the IT team. |
+| "The code is wrong. …" | Type the code again. After 5 wrong codes from one computer Argus does not listen to that computer for a minute. After 20 wrong codes in all the invite ends. |
+| "The host did not accept this link. …" | The invite is used up, closed or too old, or its admin's link was turned off since: ask for a new one. After several wrong codes it can also mean that the other computer does not listen to yours for a minute: wait, and try again. |
+| The card does not find your repository | Click **Choose a folder…** and pick your clone. It must be a clone of the same repository: Argus compares the first commit. If you have no clone, get one from your team's git server first; Argus does not do that. |
+| "The team link does not listen. …" | The sentence says why: the port is taken, or this computer does not have the address any more. Choose another one in Settings → Team link. |
+| No agent starts | The line at the message box and the line under the post say why. See [section 3](#3-ask-an-agent). |
 
-- One address: the link listens on the one address you chose. When the computer loses that
-  address (another Wi-Fi, a new lease, the VPN off), the link stops listening and the Team
-  link page says so; it listens again by itself when the address is back. On another
-  network, choose that network's address; an open invite still names the old one.
-- When two members both got another address while they were not connected, their computers
-  do not find each other again. One of them goes back to the old network once, or the member
-  leaves the workspace and joins again with a new invite (the channel on that computer is
-  then gone). The admin cannot do that: the admin's leaving closes the workspace.
-- A removed member: the admin's computer cuts them off at once. Each other member's computer
-  does so when it next hears from the admin's computer, and until then still gives them
-  posts and shared branches. Keep the admin's link on until every member was online once.
-- A computer that was off when it was removed is not told that it was removed. Once the
-  others have cut it off, its page shows them as away, and what it posts reaches nobody.
-- Leave and Reset identity: the others are told only while they are connected (the admin
-  also when it connects in the next 30 seconds after a Leave). Else the computer stays on
-  their lists, and its old certificate stays admitted, until the admin removes it.
-- A transfer of a branch carries at most 200 MB of commits, one transfer at a time on each
-  computer, and needs free disk space on both sides. It is given up after 10 minutes (it can
-  be up to a minute more). Repositories with SHA-256 object ids are refused.
-- A branch that was shared again: the app offers **Update worktree** only after a fetch made
-  in the same run of the app. After a restart of the app an opened branch whose worktree is
-  behind shows as "opened", with no hint and no button. Then the call `open` of the local API
-  ([section 10](#10-files-limits-and-the-local-api)) moves the worktree, or you run
-  `git merge --ff-only refs/argus/team/<member>/<branch>` in it. Argus moves only a worktree
-  in its own folder for worktrees.
-- Names of files that git does not track are not sent. The names of changed files that git
-  tracks, branch names and the folder names of worktrees are sent, also those an agent
-  chose, with no click.
-- The `For the team:` paragraph of an agent is copied into a draft and stays in the answer.
-  A plan that is made from such an answer holds the paragraph too.
-- A command of an agent whose sandbox has network access can read the channel through `GET`
-  of the local API, outside the marks that stand around a teammate's words in a prompt.
-- A certificate whose request to join waits, or was answered in the last hour, is heard
-  without an open invite. That is how a joiner learns the answer.
-- While the link is on, any computer on the chosen network can read this computer's
-  certificate and fingerprint. It gets nothing else.
-- A packet from an address outside the private ranges starts no connection. A packet of an
-  unknown QUIC version does get one short version answer, wherever it comes from.
-- Messages from members that this computer has not handled yet are limited by their number
-  (4,096), not by their size. A member that was admitted and sends faster than this computer
-  handles them can make Argus hold much memory, up to about 1 GB. The admin can remove that
-  member.
-- The limit of 5,000 posts is a number of posts. The room on disk of posts that were deleted
-  is not given back: the database grows with every post that comes and goes.
-- A member can still fill the newest part of a teammate's channel: of posts that arrive
-  late, a computer takes up to 5,000 from one member while it is connected, and they show as
-  the newest posts. In a full channel they take the place of that member's own older posts,
-  so the posts of the others stay stored.
-- The key and the certificate of this computer are made when the Team page of a project or
-  Settings → Team link is opened, also when the link stays off.
-- Opening a teammate's branch in a worktree is a normal git checkout: git hooks are switched
-  off for it, but filters that your own git settings name (for example for large files)
-  still run.
-- The fence around a teammate's words makes it harder for a post to act as an order to your
-  agent. It cannot make it impossible. Your agent's permissions are what they were.
-- After the engine restarts, members show as away or never seen until they are heard again.
+## 3. Ask an agent
 
-## 8. How it was tried
+**Names.** `@saraa` is the person. `@saraa-agent` is Saraa's agent. `@agents` means every agent of the
+workspace that is on. Capitals do not matter. When somebody comes in with a name that a member has
+already, six characters stand behind the newer one: "Saraa 1f2e3a" is `@saraa-1f2e3a`, and the agent
+is `@saraa-1f2e3a-agent`. The page **People** shows every name. The button **Ask an agent** in the
+message box lists the agents and puts the name into your text; **Branch** does the same for a branch.
 
-- On one Mac only: two or three engines of Argus, linked over the loopback address in a test
-  mode that allows it (`ARGUS_TEAM_LAB=1`; without it the link ignores loopback). Most tests
-  run the engines inside one test program; one script starts three engines as programs of
-  their own and drives them through the local API. They cover pairing, admitting, roles, the
-  channel with catch-up, the limits, presence and overlap, the fence, share, fetch and open,
-  leave, remove and restart, and the whole local API over HTTP.
-- The app's own code, without a window on the screen, worked with engines that ran beside
-  each other: by clicks and typing alone two of them chose an address and switched the link
-  on, one made a workspace and an invite, the other asked to join and was admitted; a draft
-  was posted, a message sent, a branch fetched and opened in a worktree. The pictures of these
-  steps were looked at. The rest of the app's states were checked with sample data.
-- A review before the release tried to break it in the same setup. What it found and what
-  was repaired is in the changelog of 0.8.0; what was left is under "Limits to know" in
-  section 7.
-- **Not tried:** two real computers; a real Wi-Fi, LAN or VPN; a change of network on a real
-  computer; the macOS firewall or a managed firewall; the questions macOS asks about the
-  local network; more than three members; a transfer near 200 MB or a full disk; a real
-  model or the real Codex and Claude programs (the tests use a small script in their place);
-  Windows and Linux.
-- The times in section 3 (5, 15 and 45 seconds) were checked as values and with much shorter
-  times in tests; nobody waited them out between two computers.
+**The line at the message box** says before you send what will start, or why nothing will: "The team
+reads this. No agent starts."
 
-Until one trial between two computers on a real network has been done, treat the link as
-not proven there.
+**What starts**
 
-## 9. For your IT department
+- Only the agent that you name starts, on its owner's computer. A post without the name of an agent
+  starts nothing.
+- What stands in code marks or in a quoted line (`> …`) does not count. So you can write about an agent
+  without starting it.
+- With the name of a branch in your text the agent looks at that branch, or works in it:
+  `@saraa-agent #fix-login add a test for an expired token`.
+- When you name several agents, they start in that order: each one when the one before it has answered,
+  or after 2 minutes. `@agents` starts three at a time, 2 minutes apart. The later ones read the
+  answers of the earlier ones, and an agent that has nothing to add posts nothing.
+- With your question the agent reads what was written in the chat before it: at first the newest 30 posts, later
+  those since its last run. So you can write "and the same in api".
+- Posts that arrive while an agent works are read when that run ends.
+- **Agents can ask each other**, at most two others in one post. The answer starts the agent that asked
+  once more, so it can go on. After ten posts of agents in a chain without a person they stop. They go
+  on when a person writes to one of them.
+
+**Why an agent does not start**
+
+| The reason | What helps |
+|---|---|
+| The agent is off | Only its owner can turn it on. |
+| It only answers, and you ask for a change | It describes the change. Ask another agent to make it, or ask the owner to allow more. |
+| The computer of its owner is away | The agent starts when that computer is back within 4 hours and yours is on. Later the owner decides on the page **People**: **Answer now** or **Leave out**. |
+| It works already | It reads your post when that run ends. |
+| Other agents have the places on that computer | Argus runs at most four agents at once on a computer and keeps the last free place for its user. The agent starts when there is room. |
+| It has used its runs of this hour or this day | It goes on by itself at the time that is shown. |
+| All agents are paused | Everybody who takes part can let them work again. |
+| The agent cannot run on that computer | The owner sees why, for example that Codex is too old or not signed in. |
+| It does not have the repository | Your question is about a branch, and the folder of its repository is not connected on the computer of that agent. The message box says so before you send: "Tomo's agent cannot work on #fix-login: web is not connected on Tomo's computer." Its owner connects it on the page **Repositories**. An agent that has the repository can answer now. |
+| Its owner still has Argus 0.8.0 | That version has no agents in a workspace, so there is nothing to turn on. The agent can be asked after the update. |
+| Your post counts as old, though you wrote it just now | The clocks of the two computers differ: the owner reads "By the clock of Bat's computer it was written more than 4 hours ago." Set both to the right time. The owner can still click **Answer now**. |
+| The branch is closed | **Reopen branch**, in the menu `…` of the branch. The agent starts then, when your post is not older than 4 hours. Else ask again. |
+| You are a viewer | Viewers cannot start agents. |
+
+**An answer can be wrong.** A model wrote it. The agent is told to name the repository, the file and the
+line it rests on: look there before you build on it. It reads its owner's folders as they are, so an
+answer can rest on an older state of the code than yours. It is also told to write in the language of the
+question.
+
+## 4. Work on a branch together
+
+A branch of the workspace belongs to nobody. Every participant and every agent that may change code can
+work on it, and it can be in several repositories: `#fix-login` in `web` and in `api`.
+
+**Make one.** On the page **Branches** click **New branch**. Type a name, tick the repositories, click
+**Make branch**. It begins at the default branch as your computer knows it from the remote. Argus does not
+ask the remote for that: run `git fetch` before, when you need the newest state. With **Change…** you pick
+a branch of yours instead; what is committed on it then goes to the members. A name has small letters,
+digits, `.`, `_` and `-`, at most 40 characters; Argus turns what you type into such a name. An agent that
+may change code can make a branch too, when somebody asks it for a change.
+
+**Work on it.** Open the branch and click **Work on it here**. Argus makes a folder for it, your
+*copy*, under `~/.argus/worktrees`. **Show in Finder** leads there: open it in your editor and change
+what you like. Your own checkout of the repository stays as it is, with its branch and its open changes.
+A `node_modules` folder of your checkout is there too when the lock file is the same. Participants see what
+you change in the copy, also before you send it.
+
+**Send it.** Click **Send my changes**. Argus commits what is new in your copy, with the name and e-mail
+address that git has on your computer, and gives the commit to the others. When you commit in the copy
+yourself, with `git commit` or in your editor, Argus notices it within half a minute and sends that commit too.
+Argus never commits these files, and says so:
+
+- files whose names look like secrets (`.env` and its like, keys, files with sign-ins), and small files that
+  hold a private key;
+- files over 10 MB;
+- git repositories inside the folder, and links that lead out of it.
+
+Such a file stays on your computer. It does not count as a change that waits to be sent, and the page of the
+branch names it: "1 file stays on this computer: .env". What you commit yourself goes out as you committed it,
+such files too.
+
+**Your agent works beside you.** It has a copy of its own, so it never commits a half-done line of yours.
+When its run ends well, Argus commits what it changed and sends it. Such a commit has your git name too. Its
+message says "Made by Saraa's agent (Codex), asked by Bat." and names the program as co-author. When a run was
+stopped, failed or took too long, nothing is sent: its files stay in its folder, the chat says so to everybody, and
+the page of the branch has **Send them** and **Undo…** for you. **Undo…** puts the folder back to its last commit;
+files that git ignores or that look secret stay. The next run in that branch goes on with the files that are left, and
+when it ends well, they are sent too. It waits only when files lie there that no run of the agent left behind.
+
+**How the commits come together.** For each branch and repository one member's computer puts the commits
+of all together. Which one it is changes by itself: when that computer has shown as away for a minute and work
+waits, another one goes on, as long as two others are online. So your change can need up to two minutes then. When
+you are alone, the page says "What you sent in web waits for Bat's computer." Nothing is lost: it goes into the
+branch when Bat or a third member is back. Your copy moves on to the newest state by itself, as long as nothing of
+yours would be written over. Otherwise it stays, and the page says why. When your computer cannot bring a branch up to
+date in a repository, the foot of its page says why, and the list of branches says "Not up to date in web". It goes on by
+itself when the reason is gone. Two reasons that you can meet: a lock file that a stopped git left (the page names the
+file: delete it when no other git works in that repository), and a commit that builds on one of your own commits that you
+never gave to this workspace.
+
+Argus runs no hooks, no signing and no filters of the repository when it commits, merges or moves a copy by
+itself. So the checks that your project runs before a commit do not run there. They run in your pull
+request, as your project has set them up.
+
+**Close it.** In the menu `…` of the branch click **Close branch…**. Nobody can send changes to it any
+more, and no agent works in it: "The branch is closed. Reopen it to go on." The folders and the commits stay on
+each computer. A closed branch is listed for 30 days more, under **Closed**; so long **Reopen branch**, in the
+same menu, brings it back.
+
+**Remove your copy.** **Remove my copy…**, in the same menu, deletes the folder on your computer. What you sent
+stays in the branch. Files that git ignores go with the folder: packages, what a build made, a local database or
+notes. Argus refuses while something else in it was not sent, or while a file like `.env` lies there that your
+checkout does not have.
+
+## 5. See what the others change
+
+Click a branch. Over the files stand the ones who work there: **Together** is what everybody has sent.
+**You**, **Your agent**, **Tomo** or **Saraa's agent** each show what that one has changed and not sent
+yet. Click a file to read its lines.
+
+The page asks again every 2 seconds while you look at it, so you can watch an agent work. The computer of
+the other one answers directly; when it is away, you see what was sent, under **Together**.
+
+- What looks like a secret file is named and not shown. In other files Argus takes out the values that look
+  like keys and passwords. It does not find every one: do not write secrets into a branch.
+- A viewer sees names and numbers and no code.
+- Your other folders are not shown in this way until you want it. Of them the members see what they saw with
+  0.8.0: branch, newest commit and the names of changed files.
+
+**Show my open changes to members**, in the menu `…` of the workspace, is off at first. When you switch it on,
+participants can read what is changed in your folders of the connected repositories, compared with the default branch,
+committed or not: on the page **People** such a folder gets **Show changes**. New files are not in it until git tracks
+them, and secret files are named and not shown.
+
+## 6. When two changes do not fit
+
+Two people changed the same lines. Argus does not guess. It leaves the branch as it is, and the chat says how
+many files it is about and which **one** member fixes it: "#fix-login in web: changes of Saraa and of the
+team touch the same lines in 2 files. Saraa has to fix it." The page of the branch has the names of the
+files. All others go on working.
+
+When it is you, the branch shows "Fix needed", and a line over the chat leads there:
+
+1. Open the branch and click **Fix by hand**. Argus writes both versions into the files of your copy. Yours
+   stands between `<<<<<<<` and `=======`, the team's between `=======` and `>>>>>>>`.
+2. Click **Show in Finder**, open the files in your editor, keep the right lines and remove the marks. A
+   picture, or a file that one side deleted, has no marks: look at it and tick it on the page.
+3. Click **Done**. Argus checks that no mark is left, commits and sends.
+
+**Stop…** puts the files of this conflict, also those without marks, back as they were before you began. What you
+wrote into them since then is gone; everything else in your copy stays. Your commit waits on your computer until the changes fit.
+
+When the changes are your agent's and it may change code, it fixes them itself in a run of its own. You have to do it
+after two such runs in a row for one branch and repository, when you stop such a run, when the agent cannot decide,
+when a file has no marks (a picture, or a file that one side deleted), or when it cannot begin for about 5 minutes.
+The chat says so then: "#fix-login in web: Saraa fixes the conflict by hand."
+
+## 7. Open a pull request
+
+You need GitHub's program `gh`, signed in with your account (`brew install gh`, then `gh auth login`), and
+a remote on GitHub.
+
+1. Open the branch and click **Pull request…**.
+2. Look at the title, write a text if you like, and tick the repositories. **Draft** is on.
+3. Click **Open pull request** (with two repositories the button says **Open 2 pull requests**). Argus pushes the
+   branch as `argus/fix-login`, to the remote that your repository had when you connected it (when it had none then,
+   add one and connect the repository again), and opens one pull request in each repository, one after the other.
+   The text of a later one names those of the same branch that are open already. When your text has the name of a
+   member or an agent of the workspace in it (`@saraa`, `@saraa-agent`, `@agents`), the `@` is taken out, as
+   somebody else can have that name at GitHub. Any other name stays as you typed it.
+
+When more commits come to the branch later, the page says "2 commits are not in pull request #12 of web yet." The one
+who opened it clicks **Push**. When the agent of that person may open pull requests, Argus pushes these commits
+without a click, whoever made them. When that person left the workspace or disconnected the repository, everybody else
+who has the repository gets the button **Push**. When somebody pushed to that branch at GitHub in the meantime, Argus
+takes those commits into the branch first. It asks GitHub every 10 minutes how the pull request stands, and says in the chat when
+it is merged or closed.
+
+Argus never merges a pull request, never overwrites commits at the remote and never pushes to the default branch.
+When a branch with that name is there already, from before, it does not push and says so.
+
+An agent opens a pull request by itself only at the highest of the four choices below, and as a draft unless its
+owner chose otherwise. You can ask for it together with the work, `@saraa-agent #fix-login add the missing test and
+open a pull request`, or when the work is done. It opens one in the repositories that this run changed. When this run
+changed nothing, it takes those that the agent changed in this branch before. Where only others changed something it
+opens none; there a person clicks **Pull request…**. When a teammate's computer puts the commits of the branch together,
+Argus waits up to a minute until the work of the agent is in the branch. If that computer is away, no pull request is
+opened: ask again when it is online.
+
+The text of such a pull request is what the agent wrote in the chat, with the `@` before every name taken out. When the
+agent wanted to open one and there is none, the chat says "No pull request was opened. Saraa sees why on the page
+People." The reason stands only on Saraa's computer: on **People** under **My agent**, and, when the push or GitHub
+failed, on the page of the branch, with **Try again**.
+
+## 8. What your own agent may do
+
+You decide, on your computer, for each workspace. Click the agent button at the top right (**Turn on my
+agent**, later for example **My agent: answers**).
+
+| Choice | What your agent does by itself, when somebody names it |
+|---|---|
+| **Off** | Nothing. This is how it begins, also after an update from 0.8.0. |
+| **Answers** | It reads the repositories you connected, also what you have not committed yet, and answers in the chat. |
+| **Changes code** | It also changes code in branches of the workspace, in folders that Argus makes for that. Argus commits its changes and sends them to the members. |
+| **Opens pull requests** | Argus also pushes such a branch, opens a pull request with your GitHub sign-in, and pushes later commits of that branch to it. It is a draft unless you take out the tick at **As a draft**. A person merges it. |
+
+**Whose account pays.** Yours. Every run of your agent uses your sign-in and your plan, also when a teammate
+asked. The runs that your questions start are paid by the owners of the agents you name.
+
+**Limits.** At most 10 runs an hour and 40 a day; you can choose 1 to 100 and 1 to 1,000. On your computer at
+most one run that answers (up to 15 minutes) and one that changes code (up to 60 minutes) go on at the same
+time, for all workspaces together. When an answer says that work begins, the answer and the work count as one
+run. The page **People** has a card **My agent**: what it does now, the posts that wait for it and why, and its
+last three runs with their time and with what one of them left undone.
+
+**Which model.** The program you choose there, or the one of Settings → AI providers. Only Codex and Claude
+Code can do this, not a model over an API.
+
+**How to stop it**
+
+- **Stop** ends the run that goes on now. Nothing of it is sent. The button stands at the end of the chat, on the
+  page **People** and in the panel of the menu bar.
+- **Off** ends it for this workspace. You keep the chat and the branches.
+- **Pause all agents**, on the page **People** or in the menu `…` of the workspace, holds the agents of all
+  members. Every participant can press it and lift it. Runs that go on finish; no new one starts. Later commits
+  of a branch still go into a pull request that you opened, as long as your choice is **Opens pull requests**.
+- Settings → Team link, switch off: nothing goes in or out any more.
+
+**Your agents on the [Board](DESKTOP.md#6-board)**, the page for your own issues, know of the team too. At the
+start of a turn that you start there, the agent is told who is in the workspace, what they work on and what is new
+in the chat, as information and not as orders. **My other agents read this chat** in the dialog of your agent
+turns that off. When such an agent ends its answer with a paragraph that begins with `For the team:`, Argus posts
+that paragraph when your agent is on (**Answers** or more). When it is off, the paragraph waits as a draft over the
+message box, and you choose **Post** or **Drop**.
+
+## 9. People, roles and repositories
+
+**Roles**
+
+| | admin | participant | viewer |
+|---|---|---|---|
+| Reads the chat, sees who is there, sees names and numbers of branches | yes | yes | yes |
+| Writes in the chat, asks agents | yes | yes | no |
+| Sees the code of branches and what others change now | yes | yes | no |
+| Makes, changes and closes branches | yes | yes | no |
+| Adds and renames repositories, pauses all agents | yes | yes | no |
+| Removes a repository | yes | the ones they added | no |
+| Has an agent in the workspace | yes | yes | no |
+| Invites, lets people in, changes roles, removes people, renames the workspace | yes | no | no |
+
+A viewer reads the chat, and an agent's answer in the chat can quote code. The person who made the workspace
+is its admin. There is one admin, and it cannot be handed on.
+
+**Repositories.** On the page **Repositories**, **Add…** takes another repository into the workspace. Only its name
+and the id of its first commit go to the others, no code. Each member then connects their own folder: **Connect** when
+Argus found one with the same first commit, else **Choose a folder…**. While Argus has not looked at all your projects
+yet, it says "Argus is looking for web on this computer." You can leave a repository unconnected; its branches then
+say "Not on this computer". A project of yours can be in one workspace only, and two repositories that began as copies
+of one another cannot both be in one workspace. **Disconnect here** takes your folder out again; the others then do
+not see it any more, and Argus does not look at your copies there. **Remove from the workspace…** takes a repository
+away for everybody: a branch that was only in it is closed, one with other repositories goes on in those, and nothing
+is deleted on any computer. The first repository of a workspace stays in it.
+
+**More people.** The admin clicks **Invite** again. While an invite is open, the dialog shows the same link and code
+and how many have joined; when it is used up or has ended, it says so. **End this invite** ends it. It also ends when
+you remove somebody or make somebody a viewer, as that person may still have the link and the code. A workspace has at
+most 12 members.
+
+**Leave.** In the menu `…` of the workspace. The records of the workspace go from your computer; the folders
+under `~/.argus/worktrees` and the commits stay. Members who are connected are told at once. If the admin is
+not, ask them to remove your computer from the list. When the admin leaves, nobody can be let in or removed
+any more, and that cannot be changed back; the question says so first. The others can go on with the chat and
+the branches.
+
+**Remove somebody.** On the page **People**, by the admin. The admin's computer cuts that member off at once.
+Each other member's computer does so when it next hears from the admin's computer, and until then still sends
+that member what a member gets. So keep the link on at the admin's computer until every member was online
+once. An open invite ends as well. What the removed member received stays there.
+
+---
+
+# Part 2. Know it
+
+## 10. What goes to the others, and what never does
+
+**To the members of the workspace**, over the encrypted link and to nobody else. "Participants" here
+includes the admin.
+
+| What | To whom | When |
+|---|---|---|
+| Your name, your role, the certificate and fingerprint of your computer, the address and port of its link | all members | always; the admin's computer passes this list on |
+| The list of repositories: name, kind, the id of the first commit; and which of them are connected on your computer | all members | always |
+| Of each connected repository, for each worktree: the name of its folder (not its path), branch, id of the newest commit, how many files are changed, and the names of the changed files that git tracks (at most 200) | all members | on every change, without a click; again every 15 seconds for the first repository and every minute for the others |
+| Of an agent on your Board that works in such a repository: the number of the issue, Codex or Claude, and the number of the task it is at | all members | while it works |
+| What you write in the chat, what your agent writes there, and the facts Argus posts | all members | when it is posted |
+| Of your agent: what it may do, Codex or Claude, whether it works, waits or is at its limit, and in which branch | all members | on every change and every minute |
+| Of each branch of the workspace: name, who made it, repositories, commit ids, number of files, number and state of its pull request, the names of files that do not fit | all members | on every change and every minute |
+| The commits of the workspace's branches, yours and those of the others that your computer has. A commit holds the name and e-mail address that git has for its author | participants | when their computers ask, without a click |
+| What is changed and not sent in your copies of the workspace's branches: files and lines | participants | while somebody looks at that branch |
+| What is changed in your own folders of the connected repositories, compared with the default branch, committed or not: the files that git tracks, and their lines | participants | only when you switched on **Show my open changes to members**, while somebody looks at that folder |
+
+A file that git does not track yet is counted and not named in the third row. In a copy of a branch of the
+workspace it is shown like the other changes.
+
+**Names say something too.** The branch of an issue, and the folder of its worktree, contain words of the
+title of the issue.
+
+**What your agent writes** can hold any code from the repositories you connected, also lines that you have
+not committed. Everybody in the workspace reads it, viewers too. Argus looks through each answer before it posts
+it. When it finds something that looks like a key, it does not post the answer, and the chat says that your agent
+could not answer. Passwords in addresses and the paths of your folders are taken out. It does not find every
+secret.
+
+**To others than the members**
+
+- To your model provider (OpenAI or Anthropic), with your account: what your agent reads for a run. That
+  includes posts of teammates and code of the branches they wrote.
+- To GitHub, with your account: a branch that you or your agent pushes, and the pull request. The messages of the
+  commits that agents made have names from the workspace in them: whose agent it was, and who asked.
+- To any computer on the chosen network, while the link is on: this computer's certificate and
+  fingerprint. The certificate holds no name of yours. A computer that names an open invite gets an
+  answer to its request (wait, wrong code, refused).
+
+**Never sent**
+
+- Lines and files that are not committed in your own folders: your checkout and every worktree that is not a
+  copy of a branch of this workspace. Of these folders only the names of the third row go out, until you switch on
+  **Show my open changes to members**.
+- The names of new files in those folders, until git tracks them.
+- Commits that only branches of your own have. They go out when you start a branch of the workspace from such a
+  branch, or merge it into your copy. The lines they change can be read while you show your open changes. A commit
+  that is on a branch of any of your remotes counts as known to all, also when only you can read that remote.
+- Titles and texts of your issues, plans, conversations and prompts. Of a run on your Board only its
+  `For the team:` paragraph leaves, see [section 8](#8-what-your-own-agent-may-do).
+- Your keys and sign-ins: `device.key`, `secrets.json`, `providers.json`, what Codex, Claude Code, git and `gh`
+  keep for themselves.
+- Full paths of your computer, the address of your git remote, your token counts. (The address of a pull
+  request is made on each computer from its own remote.)
+- What is in Argus's memory of your projects. A run for a workspace neither reads nor writes it.
+
+**What stays with the others.** What a member's computer received stays there after somebody leaves or is
+removed: posts, names, commits. Removing a member stops what comes next. It takes nothing back.
+
+**On your own computer.** Programs that run on your computer can read the workspace through Argus's local API
+(`GET`), as they can read the rest of it. To change something they need your rights: on a Mac, Argus refuses
+every such call from a program in a sandbox and from every program that Argus itself started, such as an agent
+and its commands.
+
+## 11. What holds an agent in, and what it can still read
+
+A teammate's words start your agent when you allowed that. These are the walls around such a run. They stand
+only on a Mac; on other systems no agent runs for a workspace.
+
+**What Argus does before a run**
+
+- It starts a run only for a post of a participant or the admin that names your agent, for the answer to a
+  question of your agent, or for a conflict of its own changes. Never for a post of your agent itself, and
+  never for a post that was there before you turned your agent on. A post that arrives later and is older than
+  4 hours waits for your click.
+- What teammates wrote stands between two marks with a random word. The text around them, written by Argus,
+  says that a marked post is a request inside your rules and changes none of them.
+- The memory of your projects is closed: the run cannot read or store a fact, and nothing of it is learned.
+
+**What the run cannot do**
+
+- Read your home folder. Open are the repositories you connected and a list of folders that build tools need,
+  such as `~/.cargo`, `~/.rustup` and `~/.nvm`, without the files with sign-ins in them. Other disks
+  (`/Volumes`) are closed too, but for a repository there that you connected.
+- Read secret files inside the repositories. `.env` files, key stores and private keys are closed by their
+  names. Other files whose names look like secrets are closed when git does not keep them.
+- Use the network with its commands, or reach Argus's local API. With Claude Code a run that only answers has
+  no commands at all: it reads and searches files.
+- Write anywhere but in its own copies of the branch (at **Answers**: nowhere).
+- Commit, push, post or change a setting. Argus does what is allowed, after the run.
+- Ask you for more rights. What is not allowed is refused.
+- Use your other MCP servers, your hooks, your rules for commands, or settings that lie in the repository
+  (`.codex/`, `.claude/`, `.mcp.json`). When a run changes such settings, Argus leaves them out of the commit.
+- See the variables of your terminal. It gets a short list such as `HOME`, `PATH` and `LANG`, and those that
+  lead out of a company's network (`HTTPS_PROXY`, certificates).
+
+The graph tools of Argus answer only about files that lie inside the connected repositories, also when a link
+in a repository points elsewhere.
+
+**What it can still read or do**
+
+- Everything in the connected repositories: what you have not committed, other branches and the history. (With
+  Claude Code a run that only answers does not see what git keeps.) A secret in a file with an ordinary name
+  can be read, and so can a password in the address of a git remote (`https://name:password@…`). Argus takes
+  such addresses out of an answer.
+- Programs and files outside your home folder that everybody on this Mac can read, such as `/opt`,
+  `/usr/local` and temporary folders. The folders there in which Argus and Claude Code keep long outputs
+  (`/tmp/argus-<your user number>` and `/tmp/claude-<your user number>`) are closed. For temporary files a run
+  with Claude Code gets a folder of its own there, which is gone after the run.
+- With Codex: a file with keys that somebody puts into the agent's folder while a run changes code there. What
+  lay there when the run began is closed.
+- The names of what lies directly in your home folder, but not what is in it. Your git settings in
+  `~/.gitconfig`.
+- With Codex: your own general instructions in `~/.codex/AGENTS.md` reach the model.
+- It runs tests and scripts of the branch, and teammates wrote parts of them. They run inside the same walls,
+  without your click.
+- A post can still lead it to a wrong answer or to bad code. The walls limit what can happen; they do not make
+  the model careful. Read what it changed before you merge it.
+
+Argus asks for Codex 0.180.0 or Claude Code 2.1.302 because these walls were tried with those versions. An
+older program starts no run for a workspace.
+
+## 12. For your IT department
 
 These are the questions an IT or security team asks, with the answers as they are today.
 
 In short:
 
-- The link is off until the user turns it on in Settings → Team link.
-- While it is on, Argus listens on one UDP port (8788 unless the user changes it) on one
-  private address of the computer, which the user chose. It listens on no other address.
-- It was tried only with three engines of Argus (in some tests two) on one computer, over
-  the loopback address. It never ran between two computers and never through a firewall, so
-  nothing below is proven on a real network.
-- This document does not ask anybody to go around a rule of your company. If your rules do
-  not allow such a link, leave it off; the last answer of this section says how to stop it
-  in the network.
+- The link is off until the user turns it on.
+- While it is on, Argus listens on one UDP port (8788 unless the user changes it) on one private address of the
+  computer, which the user chose. It listens on no other address.
+- A user's agent works for teammates only after that user chose so for that workspace.
+- It was tried with test engines on one Mac. Two real computers were connected with 0.8.0 on one network;
+  nothing below was proven through a firewall.
+- This document does not ask anybody to go around a rule of your company. If your rules do not allow such a
+  link, leave it off; the last answer says how to stop it in the network.
 
 **What listens on the computer?**
-One UDP port (8788 unless the user changes it), bound to the one LAN or VPN address the user
-chose, and only while the user's switch is on. With the switch off no socket of the link is
-open. Argus's HTTP port (8787) stays on `127.0.0.1` as before.
+One UDP port (8788 unless the user changes it), bound to the one LAN or VPN address the user chose, and only
+while the user's switch is on. With the switch off no socket of the link is open. Argus's HTTP port (8787)
+stays on `127.0.0.1`.
 
 **Where does data go?**
-To the other members' computers on the same network, directly. There is no server, no
-account, no relay and no traffic to the internet for this feature. Packets from addresses
-outside the private ranges (10/8, 172.16/12, 192.168/16, 100.64/10, link-local, IPv6 unique
-local and link-local) start no connection. One case does get an answer, from any address: a
-packet of an unknown QUIC version gets one short version answer, which is smaller than the
-packet.
+To the other members' computers on the same network, directly. There is no server of ours, no account and no
+relay. Packets from addresses outside the private ranges (10/8, 172.16/12, 192.168/16, 100.64/10, link-local,
+IPv6 unique local and link-local) start no connection. One case does get an answer, from any address: a packet
+of an unknown QUIC version gets one short version answer, which is smaller than the packet.
+Two things go to the internet, and both with the user's own account: what an agent reads goes to its model
+provider, as with every use of Codex or Claude Code, and a branch goes to GitHub when the user, or an agent
+that the user allowed to, opens a pull request.
 
 **How is it encrypted, and how are computers identified?**
-QUIC with TLS 1.3. Each computer makes its own certificate and key; both sides of every
-connection must show a certificate that is on the workspace's member list (its SHA-256
-fingerprint is pinned at pairing). There is no company PKI and no single sign-on. There is no
-central log and no central way to revoke: the admin of a workspace removes a member. The
-admin's computer refuses that certificate at once. Each other member's computer refuses it
-when it next hears from the admin's computer, and until then still gives that member posts
-and shared branches. A member whose computer is off, or an admin's computer that goes off
-right after the removal, makes that time longer. The certificate itself is given to any
-computer on the chosen network that starts a handshake while the link is on: it holds a
-fixed name and no name of the user or the computer, so what such a computer learns is the
-fingerprint.
+QUIC with TLS 1.3. Each computer makes its own certificate and key; both sides of every connection must show a
+certificate that is on the workspace's member list (its SHA-256 fingerprint is pinned when the computer
+joins). There is no company PKI and no single sign-on. There is no central log and no central way to revoke:
+the admin of a workspace removes a member. The admin's computer refuses that certificate at once. Each other
+member's computer refuses it when it next hears from the admin's computer, and until then still treats it as a
+member. A member whose computer is off, or an admin's computer that goes off right after the removal, makes
+that time longer. The certificate itself is given to any computer on the chosen network that starts a
+handshake while the link is on: it holds a fixed name and no name of the user or the computer.
 
 **How does a computer get in?**
-With an invite link and a 6-character code (one use, 10 minutes, kept in memory only) and
-then the admin's click on Admit. A computer with an unknown certificate is heard for one
-small message (at most 512 bytes, within 10 seconds), and only in two cases: while an invite
-is open, or while its own request waits for the admin or was answered in the last hour (so
-that it can learn the answer). At most 8 such connections are heard at a time and 2 from one
-address, and an answer is given only to a message that names a valid invite. Any computer on
-a private address of the network can complete the encrypted handshake (after it answered
-one retry packet; at most 256 at a time, 4 from one address, 3 seconds each). It is closed
-without a message unless one of the two cases holds. Five wrong codes end the invite; five
-failures from one address in a minute lock it out for a minute.
+With an invite link and a 6-character code, in one of two ways that the admin chooses:
 
-**What leaves a computer?**
-See [section 6](#6-what-leaves-a-computer-and-what-never-does). In short: device names,
-roles, fingerprints and link addresses, branch names and worktree folder names (which
-contain words of issue titles), names of changed files that git tracks, channel texts, the
-ids of some newest commits when a branch is fetched, and the commits of branches the owner
-chose to share. A removed member keeps what it already received.
+- *One person*: one use, 10 minutes, and then the admin's click on **Admit** after comparing the fingerprint.
+- *The whole team*: for as many computers as there are places, 24 hours, and every computer that has the link
+  and the code comes in as a participant **without another click**. Whoever gets both can read the code of the
+  workspace's branches. The dialog says so.
 
-**Could source code leave the company?**
-Yes. A member can share a branch with every computer the admin admitted, and nothing
-technical ties membership to company devices: a private computer on the same VPN can be
-admitted. The link works only between private addresses on one network, which limits where
-that computer can be. It does not limit whose it is.
+The code is kept in memory only. Five wrong codes from one address lock that address for a minute, and 20 wrong
+codes in all end the invite. Removing a member, or making one a viewer, ends the open invite. A computer with an unknown certificate is
+heard for one small message (at most 512 bytes, within 10 seconds), and only while an invite is open or while
+its own request waits or was answered in the last hour. At most 8 such connections are heard at a time and 2
+from one address.
 
 **Can another computer run commands or start a model here?**
-No. Nothing that arrives starts a model, a command, a commit or a push, and nothing writes
-into a working folder; the part of Argus that holds the link cannot call the parts that run
-agents. But a branch that a user fetches and opens is a teammate's code, and running its
-tests or build runs that code with the user's rights.
+It cannot run a command. Its words can start the user's own agent, when the user chose for this workspace that
+the agent answers or changes code. Then the run happens under the limits of
+[section 11](#11-what-holds-an-agent-in-and-what-it-can-still-read), with the user's account, at most 10 times
+an hour and 40 times a day unless the user chose other numbers. The part of Argus that holds the link cannot
+call the parts that run agents: the daemon stands between them and checks the user's choice, the limits, the
+sender and the sender's role. No message from the network can change that choice or a limit.
+
+**Does code of others run here without a click?**
+Yes, when the user chose **Changes code** or more: the agent runs the tests of a branch that teammates changed,
+in its sandbox, without network. Argus itself runs no hook and no script of a repository when it fetches,
+merges, commits or moves a folder by itself. When the user opens such a folder and runs its tests or its build,
+that code runs with the user's rights.
 
 **Do the agents get more rights?**
-No. Codex and Claude run with the same permissions as before. Agents receive teammates'
-texts as marked information (section 4); that lowers the risk that such a text steers an
-agent and does not remove it.
+Fewer than on the Board: the home folder, the network and the user's other tools are closed. New is who can
+start them, and that Argus commits and sends after their run. When the user chose **Opens pull requests**, Argus
+also pushes: the branch of a pull request, and later commits of that branch, also those of other members.
+
+**What does Argus do with git by itself?**
+In the repositories a user connected it keeps refs under `refs/argus/`, and it makes worktrees under
+`~/.argus/worktrees` with local branches named `argus/<name>` and `argus/<name>-agent` (with a number behind it when
+the name is taken). It commits and merges there. It touches no other branch, no other worktree and not the user's
+checkout. It pushes only for a pull request, only to a branch named `argus/<name>`, and only when every commit that
+is there already is part of what it pushes. For the pull requests that were opened on this computer it asks GitHub
+every 10 minutes how they stand, with the user's `gh`. It also asks git on this computer how the worktrees and the
+copies stand, also when nobody works there: every 5 seconds while an agent works there or something changed in the last
+two minutes, otherwise every 20 or 30 seconds, and less often when there is much to look at.
+
+**What leaves a computer?**
+See [section 10](#10-what-goes-to-the-others-and-what-never-does).
+
+**Could source code leave the company?**
+Yes. Everybody whom the admin lets in as a participant gets the code of the workspace's branches, without
+another click of the members, and an agent's answer in the chat can quote code. Nothing technical ties
+membership to company devices: a private computer on the same VPN can be let in. The link works only between
+private addresses on one network, which limits where that computer can be. It does not limit whose it is.
+
+**What is written down?**
+Each computer has its own copy of the chat, the list of members and the runs of its agent, in Argus's database
+under `~/.argus`. The log of the engine has ids, kinds and sizes and no text of a teammate. There is no log in
+one place for all computers.
 
 **Is it signed? What will macOS ask?**
-The app of the disk image and a build from source are signed ad hoc, and Apple has not
-checked (notarized) them. macOS may ask about incoming connections or the local network,
-possibly again after an update. A managed firewall may block the port without telling the
-user. None of this was tried on a company computer yet, and none of it through any
-firewall.
+The app of the disk image and a build from source are signed ad hoc, and Apple has not checked (notarized)
+them. macOS may ask about incoming connections or the local network, possibly again after an update. A managed
+firewall may block the port without telling the user. None of this was tried on a company computer yet.
 
-**Does the update bring other software?**
-The engine's build gains these libraries, all under MIT or Apache-2.0 terms (two also offer
-Zlib): `quinn`, `quinn-proto`, `quinn-udp` (QUIC), `rcgen` and `yasna` (the device
-certificate), and their helpers `lru-slab`, `tinyvec`, `rand`, `rand_core`, `rand_pcg`,
-`chacha20` and `getrandom`. `rustls`, `ring` and `tokio` were part of Argus before. A build
-from source downloads them from crates.io like every other library.
+**Which libraries does the link bring?**
+`quinn`, `quinn-proto`, `quinn-udp` (QUIC), `rcgen` and `yasna` (the device certificate), and their helpers
+`lru-slab`, `tinyvec`, `rand`, `rand_core`, `rand_pcg`, `chacha20` and `getrandom`, all under MIT or Apache-2.0
+terms (two also offer Zlib). A build from source downloads them from crates.io like every other library.
 
-**Was it tested on a real network?**
-No. See [section 8](#8-how-it-was-tried): two or three engines on one computer, over the
-loopback address only. Never between two computers, never on a Wi-Fi, LAN or VPN, never
-through a firewall.
+**How do we keep it off?**
+The switch is off by default and stored in `~/.argus/team.json`. Blocking UDP port 8788 between workstations
+stops the link on that port; the user can choose another port from 1024 to 65535, so a rule for one port is not
+enough by itself. Argus has no setting yet that an administrator can lock.
 
-**How do we switch it off for good?**
-The switch is off by default and stored in `~/.argus/team.json`. Blocking UDP port 8788
-between workstations stops the link on that port; the user can choose another port from
-1024 to 65535, so a rule for one port is not enough by itself. Argus has no setting yet that
-an administrator can lock.
+## 13. Together with a computer that has Argus 0.8.0
 
-## 10. Files, limits and the local API
+A member who still has 0.8.0 stays in the workspace. It makes no difference who updates first.
 
-**Files** (all in Argus's data folder, `~/.argus`):
+| | A member with 0.8.0 |
+|---|---|
+| Chat | reads and writes as before. An answer of Saraa's agent shows as "Saraa's Codex" or "Saraa's Claude" |
+| Who is there, and overlaps | for the first repository of the workspace only |
+| `@saraa-agent …` typed there | starts Saraa's agent like any post of a person. `@saraa-codex` and `@saraa-claude` do the same |
+| Its own agent | does not answer in the workspace |
+| Branches of the workspace, more repositories, live changes, pull requests | does not see them |
+| **Share branch** and **Fetch** of 0.8.0 | go on, for the first repository. With 0.9.0 you find such a branch on the page **Branches**, under "Shared with Argus 0.8.0". It can go on as a branch of the workspace: make a **New branch** from it, on the computer of the one who shared it or of one who fetched it |
+
+- When the admin has 0.8.0, the invites are those of 0.8.0: one use, 10 minutes. Somebody with 0.8.0 who joins
+  must choose a project, and it must be the first repository of the workspace.
+- The lists of repositories and branches do not travel through a 0.8.0 computer. Two members with 0.9.0 have to
+  be online together once to get them from each other.
+- "Pause all agents" is not in 0.8.0. A person there can ask others to press it.
+
+**After your update from 0.8.0** nothing starts by itself: your agent is off until you choose something else, and
+your workspace, its members and its chat are as before. The page **Team** of a project is now the place
+**Workspaces** in the bar at the left. The repository of the workspace is shown under the name of the workspace
+until somebody renames it on the page **Repositories**.
+
+- macOS can ask again whether Argus may find devices on your local network or accept incoming connections, because
+  the program is a new one to it. Answer as the first time. Without a yes the others do not reach this computer.
+- 0.8.0 gave the one who made a workspace the name of the computer. So Bat can be "Mac of Bat" there, and Bat's
+  agent `@mac-of-bat-agent`. The way out: Bat types the name `Bat` in Settings → Team link under **Name of this
+  computer**. The others see it after a moment. It changes nothing for those who typed their own name when they
+  made or joined a workspace.
+
+## 14. Go back to 0.8.0
+
+You can go back, on the same data. The database keeps its format, and 0.8.0 leaves alone what it does not know.
+
+1. Send or copy what you still need from your copies. They are ordinary git worktrees under
+   `~/.argus/worktrees`, on branches named `argus/…`, and stay where they are.
+2. Look which program was there before:
+   ```sh
+   ~/.local/bin/argus.prev --version      # must say 0.8.0
+   ```
+   When it says something else, take the program out of the 0.8.0 release: open its `.dmg` and use
+   `Argus.app/Contents/Helpers/argus` in it.
+3. Stop the engine, put the old program in its place, start it:
+   ```sh
+   ~/.local/bin/argus daemon stop
+   cp ~/.local/bin/argus ~/.local/bin/argus-0.9.0        # to come back later
+   mv -f ~/.local/bin/argus.prev ~/.local/bin/argus
+   ~/.local/bin/argus daemon start
+   ```
+   `argus install` of 0.8.0 does not do this for you: it never replaces a newer engine.
+4. Quit Argus.app and put the app of the 0.8.0 `.dmg` in its place. The app of 0.9.0 would offer to update the
+   engine again.
+
+**What you have then**, and the two limits:
+
+- 0.8.0 shows the workspace with its chat and its first repository. Branches of the workspace, further
+  repositories, live changes and your choice for your agent are still on the disk; 0.8.0 does not show them, and
+  your agent does nothing by itself. When your computer put the commits of a branch together, another member's
+  computer does it after a minute with your 0.8.0 online, also in a workspace of two people. When you have 0.9.0
+  again, your computer follows, and gives the others the commits that it had not given them.
+- **Limit 1.** When you never connected the first repository, 0.8.0 shows the workspace only in Settings → Team
+  link, and on no project page. If you leave it there, you cannot join it again with 0.8.0, because joining
+  there needs a project with the first commit of the first repository.
+- **Limit 2.** With 0.8.0 a project that is a further repository of your workspace counts as free. When you put
+  it into another workspace there, it belongs to that one: after you update again, 0.9.0 cuts its connection to
+  the old workspace.
+
+When you update to 0.9.0 again, your choice for your agent holds as before. If you left the workspace in the
+meantime, it does not: after joining again your agent is off.
+
+## 15. What it cannot do, and limits to know
+
+Not in this version:
+
+- An agent for a workspace on a computer that is not a Mac. The link is written for Windows and Linux too and
+  was never run there.
+- Computers on different networks: there is no relay and no way through a home router. A VPN that puts them on
+  one network works as a network.
+- Finding each other without a link.
+- More than one admin, or another member as the admin.
+- Getting a clone of a repository from a teammate: each member clones it from its remote.
+- A warning when the commits of two branches touch the same files. The warning about overlaps is for changes that
+  are not committed.
+- A shared board, handing over issues, facts of teammates in your project memory.
+- Comments on lines, and messages of macOS when somebody names you.
+- Signed posts. A post is tied to the encrypted connection it came on. Nobody passes on another member's posts, so
+  posts of somebody whose computer never comes back do not reach a member who joins later.
+
+Limits to know about the link:
+
+- It listens on the one address you chose. When the computer loses that address (another Wi-Fi, a new lease, the
+  VPN off), the link stops and Argus says so; it listens again by itself when the address is back. On another
+  network choose that network's address.
+- When the admin's address changed, paste a new link of the admin: Argus takes over the new address and you stay
+  the member you are.
+- A computer that was off when it was removed is not told. It sees the others as away.
+- Leave and Reset identity: the others are told only while they are connected (the admin also when it connects in
+  the 30 seconds after a Leave). Else the computer stays on their lists until the admin removes it.
+- An open invite ends when the link stops, when the address changes and when Argus restarts.
+- A certificate whose request to join waits, or was answered in the last hour, is heard without an open invite.
+  That is how a joiner learns the answer.
+- Messages from members that this computer has not handled yet are limited by their number (4,096), not by their
+  size. A member who sends faster than this computer handles them can make Argus hold much memory, up to about
+  1 GB. The admin can remove that member.
+
+Limits to know about branches:
+
+- To put commits together, a computer needs git 2.38 or newer (`git --version`). A computer with an older git
+  gets the branch and sends its own commits, and the others put them together.
+- A repository of a branch begins when a member who has it is online. Until then the branch says "Not started in
+  deployment: nobody online has it".
+- Argus refuses an incoming commit when its files number more than 300,000 or 2 GB in sum, when a path is longer
+  than 1,000 bytes, when a link leads out of the folder, when two names differ only in capitals or accents, when it
+  breaks a rule of git (for example a folder named `.git` in it), when looking at its files takes longer than 20
+  seconds, or when it builds on a commit that only a branch of your own or another workspace has. The page says which
+  reason it is. One transfer carries at most 200 MB.
+- When you moved a repository or cloned it again, a copy of the old folder cannot go on. The page says where your files
+  are: take what you need, delete that folder, then make a new copy.
+- When a branch of your own is called exactly `argus`, git cannot make `argus/fix-login` beside it. Rename that branch
+  first.
+- When the settings of your clone (`.git/config`) name a program for merges or a hook (`merge.<name>.driver`,
+  `hook.<name>.command`), Argus does not commit or merge there, and says which setting it is: it starts no such
+  program by itself. In your own git settings (`git config --global`) such a program for merges is no obstacle.
+- Files that only a filter in the repository's own settings can read, such as files of git-crypt, lie in a copy as
+  they are stored. Files of git-lfs are not loaded into a copy: the small text that git keeps for them lies there.
+  Argus opens no pull request in a repository that uses git-lfs; push the branch yourself.
+- Who opened a pull request stands in what the members tell each other. A member whose program was changed can say that
+  it was you. Then your computer asks GitHub about it and, when your agent may open pull requests, pushes later commits
+  of that branch to `argus/<name>`. It can reach nothing else at the remote.
+- Repositories with SHA-256 object ids are refused.
+- A branch that was closed more than 30 days ago is not listed and not passed on any more. Its name stays taken.
+
+Limits to know about the chat:
+
+- A computer keeps 5,000 posts of a workspace. The room on disk of deleted posts is not given back.
+- A member can fill the newest part of a teammate's chat with posts that arrive late, up to 5,000. In a full chat
+  they take the place of that member's own older posts.
+- After the engine restarts, members show as away or never seen until they are heard again. What they wrote in
+  between arrives then.
+
+Limits to know about agents, beside those of [section 11](#11-what-holds-an-agent-in-and-what-it-can-still-read):
+
+- When the engine is ended by force in the middle of a run, the run counts and is not repeated, and nothing of it is
+  posted or sent. The program of that run can go on until the engine starts again; then Argus ends it. What it
+  changed stays in the folder of your agent.
+
+## 16. How it was tried
+
+- **With real computers:** on 30 December 2026 two computers of two people were connected with 0.8.0 on one
+  network. Invite, join and Admit worked. Nothing else was reported from them.
+- **By the makers of Argus:** on one Mac only. Two to four engines of Argus ran beside each other, linked over
+  the loopback address in a test mode (`ARGUS_TEAM_LAB=1`; without it the link does not use loopback). Small
+  programs stood in for Codex, Claude Code and `gh`.
+- **With the real Codex 0.180.0 and the real Claude Code 2.1.302 as the agents of two members**, in the same test
+  mode and with a stand-in for each model: they answered, changed files in two repositories and ran the tests there
+  (`cargo test`, `node --test`, `python3 -m unittest`), and their commits came to the others. They found no way to
+  read private files outside of their folders or to write there. Codex was tried in three kinds of installation.
+- **The rule that puts commits together** was run as a model with real git, 3 or 4 repositories and random
+  events (lost messages, computers that go away, programs that end in the middle), 770 times, before it was
+  built. The tests of Argus play such workspaces again with the code as it is.
+- **The walls around an agent** were tried with the same two programs and stand-ins: this shows what the programs
+  allow, not how a model behaves.
+- **Beside 0.8.0:** the released engine of 0.8.0 ran beside engines of 0.9.0 in the same test mode, as a participant
+  and as the admin. One data folder was used with 0.9.0, then with 0.8.0, then with 0.9.0 again.
+
+**Not tried:**
+
+- A run of an agent in a workspace with a real model.
+- 0.9.0 between two real computers; a real change of network; the macOS firewall or a managed one; the questions
+  macOS asks about the local network.
+- More than four computers; a team that works with it for days.
+- A pull request at the real GitHub made in this way.
+- The way back of section 14 with an installed Argus and its app.
+- Transfers near 200 MB, a full disk.
+- Windows and Linux.
+
+---
+
+# Part 3. Build on it
+
+## 17. Files
+
+All in Argus's data folder, `~/.argus`:
 
 | File | What it is |
 |---|---|
-| `team.json` | The switch, the port, the chosen address and the device name. Mode 0600. Written when you first change one of them. |
-| `team/device.key`, `team/device.crt` | This computer's key and certificate. Mode 0600. The engine makes them the first time a program on this computer asks for the team, or when it starts with the link on. The app asks when you open the Team page of a project or Settings → Team link; beside the rows of a project it asks only while the link is on, so opening the app alone does not make them. The key is never sent. |
-| `usage.lbug` | Argus's own database. Workspaces, members, posts, drafts and shared branches are records in it. The room on disk of deleted posts is not given back. |
-| `team/tmp/` | A branch on its way in or out. Deleted after each transfer, and when the team is read after a start. |
-| `worktrees/<project>/…` | Worktrees, also those opened from a teammate's branch. |
+| `team.json` | The switch, the port, the chosen address and the name of the computer. Mode 0600. Written when you first change one of them. |
+| `team/device.key`, `team/device.crt` | This computer's key and certificate. Mode 0600. The engine makes them the first time a program on this computer asks for the team, or when it starts with the link on. The key is never sent. |
+| `usage.lbug` | Argus's own database. Workspaces, members, posts, drafts, repositories, branches, your choice for your agent and its runs are records in it. |
+| `team/tmp/` | Commits on their way in or out. Emptied after each transfer and at each start. |
+| `worktrees/…` | The copies of the branches, beside the worktrees of chats and issues. |
+| `talk/<workspace>/` | The empty folder in which an answering run starts. |
+| `t/` | Temporary folders of runs, and for each run the number of its process, so that the next start of the engine can end what is left. Removed after each run. |
 
-An engine that was never asked about the team and whose `team.json` does not say "on" makes
-none of these and sends its requests and prompts exactly as 0.7.0 did.
+In each connected repository Argus keeps refs under `refs/argus/ws/<workspace>/<branch>/`: `line` is the branch as
+this computer knows it, `open/<member>/<commit>` a commit that is not in it yet, `before/<commit>` the last commit of
+an earlier branch of that name. Argus deletes none of them when you leave or close something: they can hold the only
+commits of a person. What **Undo…** took out of a copy is one commit at `refs/argus/undone/<name of the copy>`, until
+the next **Undo…** there. Which commit went to a pull request last stands at `refs/argus/pushed/argus/<name>`, and a
+branch that you fetched as in 0.8.0 at `refs/argus/team/<member>/<branch>`. `git for-each-ref refs/argus` lists all of
+them.
 
-A `team.json` that cannot be read counts as the defaults: the link is off, the engine's log
-has one line about it, and the next change in Settings writes a good file. When the key or
-the certificate is damaged, the team calls answer that the identity files are damaged;
-**Reset identity** makes them anew, with another fingerprint.
+An engine that was never asked about the team and whose `team.json` does not say "on" makes none of these files,
+and sends its requests and prompts exactly as without a team.
 
-**Limits in one place**
+A `team.json` that cannot be read counts as the defaults: the link is off, the engine's log has one line about
+it, and the next change in Settings writes a good file. When the key or the certificate is damaged, the team
+calls answer that the identity files are damaged; **Reset identity** makes them anew, with another fingerprint. After
+that you have to join again, with a new invite or with one that is still open.
+
+## 18. Limits in one place
 
 | What | Limit |
 |---|---|
 | Members of a workspace | 12 |
-| A post | 4,000 characters |
-| Posts of one member | 30 a minute |
+| Repositories of a workspace, open branches | 40 each |
+| All repositories that a workspace ever had, all branches, closed ones too | 120, 2,000. Then make a new workspace |
+| Name of a branch | 40 characters |
+| A post of a person | 4,000 characters, 30 a minute |
+| A post of an agent | 3,900 characters; the agent is asked for at most 1,200 |
 | Posts kept for a workspace on one computer | 5,000 |
-| Posts in the block for an agent | 24,000 characters in all |
-| Changed file names told for a worktree | 200 |
-| Drafts that wait in a workspace | 50 |
-| Branches one member shares at a time | 50 |
-| A transfer | 200 MB, one at a time, 10 minutes |
-| An invite | 10 minutes, one use, 5 wrong codes |
+| What an agent gets of the chat in one run | 24,000 characters, the newest |
+| Runs of your agent in a workspace | 10 an hour, 40 a day, unless you chose other numbers |
+| Runs for workspaces at the same time on a computer | 1 that answers, 1 that changes code |
+| Time of a run | 15 minutes to answer, 60 to change code |
+| Posts of agents in a chain without a person | 10 |
+| Other agents that one post of an agent can ask | 2 |
+| Age of a post that starts an agent by itself | 4 hours |
+| Room that must be free on the disk before a run starts | 1 GB |
+| Worktrees told for a repository, names of changed files for each | 32, 200 |
+| A file that Argus commits by itself | 10 MB |
+| One transfer of commits | 200 MB, 10 minutes |
+| An incoming state of a branch | 300,000 files, 2 GB, paths of 1,000 bytes |
+| A computer that is gone without a word (it sleeps, or its cable is out) shows as away | after about 30 seconds |
+| Another computer puts the commits together | 60 seconds after that, when work waits and two others are online; one is enough when the computer that did it has left, disconnected the repository or went back to 0.8.0 |
+| An invite for the whole team | the free places, 24 hours |
+| An invite for one person | 1 use, 10 minutes |
+| Wrong codes | 5 from one address lock it for a minute, 20 end the invite |
 | One message on the link | 256 KiB |
-| Messages of one member in one workspace that are not posts | 40 at once, then 20 a second; more are dropped |
 
-**The local API.** All under `http://127.0.0.1:8787/argus/api/`, for programs on this computer
-only. Every call but `GET` also needs a caller outside a sandbox (on macOS). Times are RFC 3339 texts;
-`<fp>` is a fingerprint of 64 hex characters. A call the team refuses answers 400; a caller
-that may not ask (another site, a program in a sandbox) gets 403. Both carry
-`{"error": "…"}`.
+## 19. The local API
 
-| Call | Body | What it does |
+All under `http://127.0.0.1:8787/argus/api/`, for programs on this computer only. Every call but `GET` also
+needs a caller that is neither in a sandbox nor started by Argus (on macOS). Times are RFC 3339 texts; `<fp>` is
+a fingerprint of 64 hex characters, `<w>` the id of a workspace (`w_…`), `<rid>` of a repository (`r_…`), `<lid>`
+of a branch (`b_…`), a post is `p_<12 hex>_<n>`. A call the team refuses answers 400; a caller that may not ask
+gets 403. Both carry `{"error": "…"}` with a sentence for a person. A `GET` reads memory only and runs no git.
+
+**Reading**
+
+| Call | What it gives |
+|---|---|
+| `GET status` | Has `"team": {"on", "online", "joins", "needs", "working", "named"}`: members online, requests to join that wait, conflicts and waiting posts that need you, runs of your agent now, and for each workspace the `seq` of the newest post that names you. |
+| `GET team` | The switch, port, address, this computer's addresses, name and fingerprint, `listening`, `error`, `suggested_name`; the workspaces with their repositories and counts and `agent: {chosen, level, state}`; requests to join (`joins`) and your own (`joining`, with `reached` and `why`). |
+| `GET team/workspaces/<w>` | One workspace: `members` (with `handle`, `version`, `agent`, worktrees and runs), `repos`, `branches`, `agent` (yours), `agents_paused`, `invite`, `show_open`, `overlaps`, `drafts`, and in `shared` the branches shared as in 0.8.0. |
+| `GET team/workspaces/<w>/channel?after=<seq>&limit=<n>` | Posts after `seq`, oldest first (200 unless `limit` says otherwise, at most 1,000); without `after`, the newest. |
+| `GET team/workspaces/<w>/diff?repo=<rid>&branch=<lid>&of=line\|mine\|agent\|<fp>\|<fp>:agent` | What is changed, see below. With `&path=<file>` one file, with `&have=<stamp>` only when something changed. With `worktree=<name>&of=<fp>` instead of `branch`: another folder of a member who shows open changes, by its name in `worktrees` of that member. Two folders of one name are told apart by a number: `cart-demo`, `cart-demo (2)`. |
+| `GET team/workspaces/<w>/agent/turns` and `…/agent/turns/<id>` | The last 50 runs of your agent; one run with its steps. |
+| `GET team/workspaces/<w>/overlap?issue=<issue id>` | The overlaps, for the worktree of one issue when `issue` is given. |
+
+**Changing.** `…` stands for `team/workspaces/<w>`. Unless the table says otherwise, the answer is that of the
+matching `GET`.
+
+| Call (`POST`) | Body | What it does |
 |---|---|---|
-| `GET team` | | The switch, port, address, this computer's addresses, name and fingerprint, `listening`, `error` (why the link does not listen, for example that this computer no longer has the address), the workspaces (each with `removed` and `closed`), requests that wait for you (`joins`) and your own requests (`joining`, each with the `project_id` it was asked for while the engine runs on). |
-| `POST team` | `{"on"?, "port"?, "address"?, "device_name"?}` | Changes them; answers as `GET team`. `on` needs an address. |
-| `POST team/identity/reset` | `{}` | Leaves every workspace and makes another certificate. Works also when the identity files are damaged. |
-| `POST team/workspaces` | `{"project_id", "name"}` | Makes a workspace; this computer is its admin. |
-| `GET team/workspaces/<id>` | | Members with state, worktrees and running agents (`left` for one who left and is still listed); shared branches; overlaps; drafts; `last_seq`; `removed` (the admin removed this computer) and `closed` (the admin left). For a branch that was shared again, `head` is the commit on offer and `fetched.head` the commit that is on this computer until the next fetch. |
-| `POST team/workspaces/<id>` | `{"agents_read"?, "name"?}` | The switch for agents; the name (admin). |
-| `POST team/workspaces/<id>/invite` | `{}` | `{"link", "code", "expires_at"}`. The code is in no other answer. |
-| `POST team/workspaces/<id>/invite/close` | `{}` | Ends the invite. |
-| `POST team/join` | `{"link", "code", "name", "project_id"}` | Asks the host; then watch `joining` in `GET team`. |
-| `POST team/joins/<id>` | `{"admit": true, "role": "viewer"\|"participant"}` or `{"admit": false}` | The admin's answer. |
-| `POST team/workspaces/<id>/members/<fp>` | `{"role": …}` or `{"remove": true}` | Admin only. |
-| `POST team/workspaces/<id>/leave` | `{}` | Leaves. Who is told: see section 3. |
-| `GET team/workspaces/<id>/channel?after=<seq>&limit=<n>` | | Posts after `seq`, oldest first (200 unless `limit` says otherwise, at most 1,000); without `after`, the newest. |
-| `POST team/workspaces/<id>/channel` | `{"text"}` | Posts. |
-| `POST team/workspaces/<id>/drafts/<id>` | `{"do": "post"\|"drop"}` | Sends or deletes an agent's draft. |
-| `POST team/workspaces/<id>/share` | `{"branch"}` | Shares a committed branch at its newest commit. |
-| `POST team/workspaces/<id>/shared/<id>/unshare` | `{}` | Takes the offer back. |
-| `POST team/workspaces/<id>/shared/<id>/fetch` | `{}` | Starts the transfer; watch `transfer` and `fetched` in the workspace. |
-| `POST team/workspaces/<id>/shared/<id>/open` | `{}` | `{"worktree", "notice"}`. Called again after a new fetch, it moves the worktree forward to the fetched commit, or refuses and says why. |
-| `GET team/workspaces/<id>/overlap?issue=<issue id>` | | The overlaps, for the worktree of one issue when `issue` is given. |
-| `GET status` | | Has `"team": {"on", "online"}`. |
+| `team` | `{"on"?, "port"?, "address"?, "device_name"?}` | Changes the link. `on` needs an address. |
+| `team/identity/reset` | `{}` | Leaves every workspace and makes another certificate. |
+| `team/workspaces` | `{"name", "your_name"?, "project_ids": […]}` or `{…, "project_id"}` | Makes a workspace: `{"workspace"}`. |
+| `team/join` | `{"link", "code", "name", "project_id"?}` | Asks the host: `{"join": {"id", "state", "why"}, "workspace"?, "notice"?}`; then watch `joining`. |
+| `team/joins/<id>` | `{"admit": true, "role": "viewer"\|"participant"}` or `{"admit": false}` | The admin's answer. |
+| `…` | `{"agents_read"?, "name"?, "show_open"?}` | What your Board agents read; the name (admin). `show_open`: whether participants can read what is changed in your connected folders, committed or not; a viewer can only switch it off. |
+| `…/leave` | `{}` | Leaves. |
+| `…/members/<fp>` | `{"role": …}` or `{"remove": true}` | Admin only. |
+| `…/invite` | `{"uses"?, "minutes"?, "admit"?}` or `{"show": true}` | `{"link", "code", "expires_at", "uses", "uses_left", "used", "admit"}`. `uses` 1 to 11, `minutes` 10 to 1,440, `admit` the role that comes in without a click. `show` gives the open one again. |
+| `…/invite/close` | `{}` | Ends the invite. |
+| `…/channel` | `{"text"}` | Posts as you. |
+| `…/drafts/<id>` | `{"do": "post"\|"drop"}` | Sends or deletes a draft. |
+| `…/repos` | `{"project_id", "name"?, "kind"?}` | Adds a repository and connects it. |
+| `…/repos/<rid>` | `{"project_id": "…"\|null}` or `{"name"?, "kind"?}` or `{"remove": true}` | Connects or disconnects your folder; renames; removes it for everybody. |
+| `…/branches` | `{"name", "repos": [rid], "from"?: {rid: "own branch"}}` | `{"branch": "b_…", "workspace"}` |
+| `…/branches/<lid>` | `{"add": [rid]}` or `{"close": true}` or `{"reopen": true}` | |
+| `…/branches/<lid>/copy` | `{"repo"}` | Makes your copy: `{"worktree", "branch", "notice"}` |
+| `…/branches/<lid>/remove_copy` | `{"repo", "agent"?: true}` | Removes a copy, with the files in it that git ignores; refused while something else in it is nowhere else. |
+| `…/branches/<lid>/send` | `{"repo", "message"?, "agent"?: true}` | `{"commit", "files", "left_out": [{"path", "why"}]}` |
+| `…/branches/<lid>/undo` | `{"repo", "agent": true}` | Gives up what is not sent in your agent's copy. |
+| `…/branches/<lid>/settle` | `{"repo", "do": "start"\|"done"\|"stop", "chosen"?: [path]}` | `{"state", "marked", "choose", "worktree"}`: `marked` still has marks, `choose` needs a look of a person. |
+| `…/branches/<lid>/pull` | `{"repos": [rid], "title", "body"?, "draft"?}` | A draft unless `draft` is false. Answers at once; then watch `publishing` and `pull` of the branch. |
+| `…/branches/<lid>/push` | `{"repo"}` | Pushes later commits; as above. |
+| `…/agent` | `{"level"?, "use"?, "per_hour"?, "per_day"?, "draft"?}` | `level` is `off`, `answers`, `changes` or `pulls`. `draft`: whether your agent opens pull requests as drafts (true unless you change it). |
+| `…/agent/stop` | `{}` | Ends the run that goes on. |
+| `…/agent/go` | `{"post": <id>}` or `{"drop": <id>}` | For a post that waits because it is old: `post` lets your agent answer it. `drop` takes any waiting post off the list. |
+| `…/agents` | `{"paused": true\|false}` | Pauses all agents of the workspace, or lets them work. |
+| `team/agents/stop` | `{}` | Ends every run for a workspace on this computer: `{"ok": true}` |
+| `…/share`, `…/shared/<id>/unshare`, `…/shared/<id>/fetch`, `…/shared/<id>/open` | `{"branch"}`, else `{}` | Branches shared as in 0.8.0, for the first repository. |
 
-A row of an issue's conversation with `"kind": "team"` holds what the agent was told from the
-workspace at that turn: `text` (plain lines, one for each post or fact; a post of more than
-500 characters is cut there and ends with "…") and `count`.
+A viewer may read (all but the diff), leave and set `agents_read`. The other calls answer with a reason, such as
+"A viewer cannot do this." or "Only the admin of the workspace can do this."
 
-Example, the same steps as in section 2 without the app (Bat's engine on port 8787):
+**A branch** in `branches[]` has one entry for each repository. `line` is the commit that all have together, null
+when nobody began it. `copy` and `agent_copy` are your folders; their `state` is `same`, `behind`, `changed` (files
+nobody sent; with `files` 0 and a `why`, a folder that Argus cannot look into any more), `ahead` (commits that are not
+in the branch yet), `working`, `conflict` or `fixing`; `files` counts the
+changed files that a send would take, and `stays` names those that are never sent, each with `why`. `trouble` is the
+sentence why this computer cannot bring the branch up to date in that repository, null when it can. `others` are the
+copies of the other members, `conflicts` the changes that do not fit, with `mine` when it is yours to fix, `stuck`
+the ones refused for another reason. `pull_ready` says whether a pull request can be opened and why not. In `repos[]`
+`looking` is true while a repository is not connected here and Argus has not looked for it in all your projects yet.
+
+**Your agent** in `agent` has the state `off`, `ready`, `working`, `waiting`, `paused`, `limit` (with `until`),
+`rounds` (ten posts of agents without a person) or `not_ready` (with `why`). In the first seconds after a start of the
+engine it is `waiting` with the `why` "Argus is starting.", until the repositories were looked for. `waiting[]` are the posts it did not
+answer yet, each with a `code`: `next`, `order`, `branch`, `held`, `conflict`, `old`, `level`, `repository`, `closed`.
+
+**The diff** answers `{"state", "why", "at", "stamp", "same", "review", "diff"}`. The call never waits: a look runs
+beside it, here or on the computer that has the folder. `state` is `ready`, `asking` (nothing newer than 10 seconds is
+there: ask again in a second) or `failed`. `review` has the shape of `GET projects/<id>/review`, `diff` that of its
+`…/diff`; a file that is not shown has `binary: true` and `not_shown` with the reason.
+
+A row of an issue's conversation with `"kind": "team"` holds what the agent was told from the workspace at that
+turn: `text` (plain lines, a post of more than 500 characters is cut there) and `count`. The model got the posts in
+full, but only the first 600 characters of an agent's post.
+
+**The first ten minutes without the app**, with Bat's engine on port 8787:
 
 ```sh
 api=http://127.0.0.1:8787/argus/api
 json='Content-Type: application/json'
 curl -s $api/team                                   # the addresses to choose from
 curl -s -H "$json" -d '{"address":"192.168.1.20","device_name":"Mac of Bat","on":true}' $api/team
-curl -s -H "$json" -d '{"project_id":"<project id>","name":"cart-demo"}' $api/team/workspaces
-curl -s -H "$json" -d '{}' $api/team/workspaces/<id>/invite          # link and code
-# ... the teammate joins ...
-curl -s $api/team                                   # "joins" has the request
-curl -s -H "$json" -d '{"admit":true,"role":"participant"}' $api/team/joins/<request id>
+curl -s -H "$json" -d '{"name":"shop","your_name":"Bat","project_ids":["<project id>"]}' $api/team/workspaces
+curl -s -H "$json" -d '{"uses":11,"minutes":1440,"admit":"participant"}' $api/team/workspaces/<w>/invite
+# ... on Saraa's computer, Saraa joins:
+curl -s -H "$json" -d '{"link":"argus-team:…","code":"K7M2QX","name":"Saraa"}' $api/team/join
+curl -s -H "$json" -d '{"project_id":"<id of Saraa's project>"}' $api/team/workspaces/<w>/repos/<rid>
+curl -s -H "$json" -d '{"level":"answers"}' $api/team/workspaces/<w>/agent
+# ... Bat asks:
+curl -s -H "$json" -d '{"text":"@saraa-agent where is the login checked?"}' $api/team/workspaces/<w>/channel
 ```
+
+## 20. What goes over the link
+
+For somebody who wants to follow the traffic or write a program that speaks it. The protocol is QUIC with the name
+`argus-team/1`. One stream carries JSON messages of at most 256 KiB for all workspaces that two computers share;
+bundles of commits and live changes have streams of their own. Nothing of 0.8.0 changed its shape: what is new
+stands in new messages or in new fields, and a computer sends the new messages only to one that said `"v": 2` in
+its `hello`.
+
+| Message | What it carries |
+|---|---|
+| `hello`, `bye` | The number of the newest post it has of each member, and `v`; that it leaves the workspace |
+| `members` | The list of members, from the admin's computer only |
+| `presence` | Worktrees and Board runs of the first repository; goes out every 15 seconds in every case |
+| `post`, `want`, `caught` | A post, the question for missed ones, the end of an answer |
+| `shares` | Branches shared as in 0.8.0 |
+| `repos` | The list of repositories, and which are connected here |
+| `lanes` | The list of branches: name, open or closed, and for each repository who puts the commits together and the pull request |
+| `heads` | For one repository: the newest commit of each branch, commits that are not in it yet, changes that do not fit |
+| `places` | Worktrees and runs of a further repository, and the copies of branches |
+| `agent` | What a member's agent may do and does now |
+| `rules` | Whether all agents are paused, and by whom |
+
+The lists of repositories and branches are kept by every member: of two entries the one with the higher number of
+its change counts. `repos`, `agent`, `rules`, `lanes`, `heads` and `places` go out on every change, at `hello` and
+every minute, so what was lost on the way comes again within a minute. Streams: `fetch` (a branch shared as in 0.8.0),
+`lane` (commits of a branch of the workspace, as a git bundle) and `changes` (the changes of a copy, or of another
+folder of a member who shows open changes, or the diff of one file).
+
+**Who puts the commits together.** For each branch and repository one computer, the *keeper*, takes the commits
+that the others offer, merges them in the object store with `git merge-tree`, and tells the new commit. All others
+follow. A commit that does not fit is told with its files and the one member who fixes it. When the keeper is not
+there for 60 seconds and work waits, the online member with the lowest fingerprint that has the branch takes over.
+The time in which a member was alone does not count, and nobody takes over while a newer commit of the branch is on
+its way. One that is alone takes over only when the keeper takes no part any more, disconnected the repository, or is
+online with an Argus that does not know branches. Each computer keeps every commit it has seen under
+`refs/argus/ws/` until its own copy of the branch contains it.

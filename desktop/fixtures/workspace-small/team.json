@@ -1,0 +1,50 @@
+{
+  "now": "2026-12-29T10:45:00Z",
+  "on": true,
+  "port": 8788,
+  "address": "192.168.1.20",
+  "addresses": [
+    {
+      "ip": "192.168.1.20",
+      "name": "en0",
+      "kind": "lan"
+    }
+  ],
+  "suggested_name": "Bat",
+  "device_name": "Mac of Bat",
+  "fingerprint": "5d17c0be94a2386f71e5d3084bc9a6f2e80d47b1365c92fa0e8b7d4163c5f29a",
+  "listening": true,
+  "error": null,
+  "workspaces": [
+    {
+      "id": "w_shop",
+      "name": "shop",
+      "project_id": "0718293a4b5c6d7e",
+      "role": "participant",
+      "members": 2,
+      "online": 2,
+      "last_seq": 3,
+      "repos": [
+        {
+          "id": "r_7c1e4a90b2d35f68",
+          "name": "web",
+          "kind": "frontend",
+          "project_id": "0718293a4b5c6d7e"
+        }
+      ],
+      "branches": 1,
+      "conflicts": 0,
+      "joins": 0,
+      "named_seq": 0,
+      "needs": 0,
+      "free": 28,
+      "agent": {
+        "chosen": true,
+        "level": "answers",
+        "state": "ready"
+      }
+    }
+  ],
+  "joins": [],
+  "joining": []
+}

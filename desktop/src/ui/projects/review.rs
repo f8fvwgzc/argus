@@ -4,178 +4,39 @@
 //!   one that its folder is in. A folder that is in none shows no changes: they would be others.
 //! - Banner: branch, base (merge-base with the default branch), N commits, M uncommitted,
 //!   "X of Y viewed" with a progress bar, and what can be done with the work (`git.rs`).
-//! - File list: status letter, +/−, generated files (lockfiles, builds) folded, a Viewed mark per
-//!   file. Viewed marks live in `AppState`'s prefs (`review_viewed`), keyed by project and
-//!   worktree, and fingerprinted by status and +/− so a file that changes again reads unviewed.
-//! - Unified diff of the selected file: old/new line numbers, add/del tinting, mono,
-//!   virtualised (`uniform_list`, one row per line).
+//! - The files and the diff of the chosen one: a [`DiffPane`], fed from here. Its Viewed marks are kept
+//!   by project and worktree.
 //!
 //! Spec: DESIGN.md §2 and §4 (`review`, `review/diff`), `.notes/research_adar.md` §3 and §5.
 
-use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    AnyElement, App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    UniformListScrollHandle, Window, div, px, relative, uniform_list,
+    Window, div, px, relative,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::checkbox::Checkbox;
-use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::skeleton::Skeleton;
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{IconName, Sizable as _, h_flex, v_flex};
-use serde_json::{Map, Value};
+use gpui_component::{IconName, h_flex, v_flex};
 
 use super::data::{ProjectData, Remote, load};
+use super::diff_pane::{DiffEvent, DiffPane, is_viewed};
 use super::git::GitView;
 use super::style::{self, icons, sp};
-use crate::api::projects::{FileDiff, Review, ReviewFile, Worktree, diff_path, review_path};
+use crate::api::projects::{FileDiff, Review, Worktree, diff_path, review_path};
 use crate::log::info;
 use crate::state::AppState;
 use crate::theme::{self, Palette};
-use crate::ui::overlay::ButtonHeights as _;
 use crate::ui::widgets;
 
-/// Prefs key of the viewed marks.
-pub const VIEWED_KEY: &str = "review_viewed";
 /// Three lines of worktrees, and a part of the fourth to say that there are more.
 const PICKER: Pixels = px(116.);
-/// Width of the file list.
-const FILES_WIDTH: f32 = 300.;
-/// Width of a line-number column.
-const LINE_NO: f32 = 44.;
 
 /// The viewed-marks key of a worktree of a project.
 pub fn viewed_scope(project: &str, worktree: &str) -> String {
     format!("{project}\u{1f}{worktree}")
-}
-
-/// What a viewed mark remembers of a file: a file that changes again reads unviewed.
-pub fn fingerprint(file: &ReviewFile) -> String {
-    format!(
-        "{}:{}:{}:{}",
-        file.status,
-        file.additions,
-        file.deletions,
-        file.old_path.as_deref().unwrap_or("")
-    )
-}
-
-/// True when `file` is marked viewed in `prefs_other` under `scope`.
-pub fn is_viewed(prefs_other: &Map<String, Value>, scope: &str, file: &ReviewFile) -> bool {
-    prefs_other
-        .get(VIEWED_KEY)
-        .and_then(|v| v.get(scope))
-        .and_then(|v| v.get(&file.path))
-        .and_then(Value::as_str)
-        == Some(fingerprint(file).as_str())
-}
-
-/// Marks or unmarks `file` in `prefs_other`; empty scopes are dropped.
-pub fn set_viewed(prefs_other: &mut Map<String, Value>, scope: &str, file: &ReviewFile, viewed: bool) {
-    let all = prefs_other
-        .entry(VIEWED_KEY)
-        .or_insert_with(|| Value::Object(Map::new()));
-    if !all.is_object() {
-        *all = Value::Object(Map::new());
-    }
-    let Some(all) = all.as_object_mut() else { return };
-    let marks = all.entry(scope).or_insert_with(|| Value::Object(Map::new()));
-    if !marks.is_object() {
-        *marks = Value::Object(Map::new());
-    }
-    if let Some(marks) = marks.as_object_mut() {
-        if viewed {
-            marks.insert(file.path.clone(), Value::from(fingerprint(file)));
-        } else {
-            marks.remove(&file.path);
-        }
-        if marks.is_empty() {
-            all.remove(scope);
-        }
-    }
-}
-
-/// One entry of the file list.
-#[derive(Debug, Clone, PartialEq)]
-enum FileEntry {
-    /// Index into the review's files.
-    File(usize),
-    /// "N generated files" fold.
-    Generated(usize),
-}
-
-/// One row of the diff view.
-#[derive(Debug, Clone, PartialEq)]
-enum DiffRow {
-    Hunk(SharedString),
-    Line {
-        kind: LineKind,
-        old: Option<i64>,
-        new: Option<i64>,
-        text: SharedString,
-    },
-    Note(SharedString),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LineKind {
-    Context,
-    Add,
-    Del,
-}
-
-fn diff_rows(diff: &FileDiff) -> Vec<DiffRow> {
-    let mut rows = Vec::with_capacity(diff.hunks.iter().map(|h| h.lines.len() + 1).sum());
-    for hunk in &diff.hunks {
-        rows.push(DiffRow::Hunk(hunk.header.clone().into()));
-        for line in &hunk.lines {
-            let kind = match line.kind.as_str() {
-                "add" => LineKind::Add,
-                "del" => LineKind::Del,
-                _ => LineKind::Context,
-            };
-            rows.push(DiffRow::Line {
-                kind,
-                old: line.old,
-                new: line.new,
-                text: line
-                    .text
-                    .replace('\t', "    ")
-                    .trim_end_matches(['\n', '\r'])
-                    .to_string()
-                    .into(),
-            });
-        }
-    }
-    if diff.truncated {
-        rows.push(DiffRow::Note(
-            "The diff was cut here: the file is larger than the daemon sends.".into(),
-        ));
-    }
-    rows
-}
-
-fn file_entries(review: &Review, show_generated: bool) -> Vec<FileEntry> {
-    let mut entries: Vec<FileEntry> = (0..review.files.len())
-        .filter(|ix| !review.files[*ix].generated)
-        .map(FileEntry::File)
-        .collect();
-    let generated: Vec<usize> = (0..review.files.len())
-        .filter(|ix| review.files[*ix].generated)
-        .collect();
-    if !generated.is_empty() {
-        entries.push(FileEntry::Generated(generated.len()));
-        if show_generated {
-            entries.extend(generated.into_iter().map(FileEntry::File));
-        }
-    }
-    entries
 }
 
 /// The worktree shown when nothing picked one: the first with changes, else the main folder.
@@ -216,16 +77,12 @@ pub struct ReviewView {
     worktree_sig: Option<(String, i64, i64)>,
     review: Remote<Review>,
     diff: Remote<FileDiff>,
+    /// The file that `diff` is of.
+    file: Option<String>,
     /// Commit, Push and Create pull request, for the same worktree.
     git: Entity<GitView>,
-    file: Option<String>,
-    show_generated: bool,
-    entries: Rc<Vec<FileEntry>>,
-    entries_from: Option<Arc<Review>>,
-    rows: Rc<Vec<DiffRow>>,
-    rows_from: Option<Arc<FileDiff>>,
-    files_scroll: UniformListScrollHandle,
-    diff_scroll: UniformListScrollHandle,
+    /// The files and the diff, under the picker and the banner.
+    pane: Entity<DiffPane>,
     logged_review: bool,
     logged_diff: bool,
     _subscriptions: Vec<Subscription>,
@@ -234,14 +91,31 @@ pub struct ReviewView {
 impl ReviewView {
     /// With the project view's shared data.
     pub fn new(state: Entity<AppState>, data: Entity<ProjectData>, cx: &mut Context<Self>) -> Self {
+        let git = cx.new(|cx| GitView::new(state.clone(), data.clone(), cx));
+        let pane = cx.new(|cx| DiffPane::new(state.clone(), cx));
+        let view = cx.entity().downgrade();
+        let drawn_by = |part: fn(&mut Self, &mut Context<Self>) -> AnyElement| {
+            let view = view.clone();
+            move |_: &mut Window, cx: &mut App| {
+                let drawn = view.update(cx, part);
+                drawn.unwrap_or_else(|_| div().into_any_element())
+            }
+        };
+        pane.update(cx, |pane, _| {
+            pane.set_header(drawn_by(Self::header));
+            pane.set_waiting(drawn_by(Self::waiting));
+        });
         let subscriptions = vec![
             cx.observe(&data, |this, _, cx| {
                 this.sync(cx);
                 cx.notify();
             }),
             cx.observe(&state, |_, _, cx| cx.notify()),
+            cx.subscribe(&pane, |this, _, event, cx| {
+                let DiffEvent::Wanted(file) = event;
+                this.load_diff(file.clone(), cx);
+            }),
         ];
-        let git = cx.new(|cx| GitView::new(state.clone(), data.clone(), cx));
         let mut view = Self {
             state,
             data,
@@ -250,15 +124,9 @@ impl ReviewView {
             worktree_sig: None,
             review: Remote::default(),
             diff: Remote::default(),
-            git,
             file: None,
-            show_generated: false,
-            entries: Rc::new(Vec::new()),
-            entries_from: None,
-            rows: Rc::new(Vec::new()),
-            rows_from: None,
-            files_scroll: UniformListScrollHandle::new(),
-            diff_scroll: UniformListScrollHandle::new(),
+            git,
+            pane,
             logged_review: false,
             logged_diff: false,
             _subscriptions: subscriptions,
@@ -281,10 +149,8 @@ impl ReviewView {
             self.project = project;
             self.worktree = None;
             self.worktree_sig = None;
-            self.review.clear();
-            self.diff.clear();
+            self.clear(cx);
             self.git.update(cx, |git, cx| git.show(None, None, cx));
-            self.file = None;
         }
         let Some(worktrees) = worktrees else { return };
         let still_there = |path: &String| worktrees.iter().any(|w| &w.path == path && !w.missing);
@@ -302,14 +168,24 @@ impl ReviewView {
         if target != self.worktree {
             self.worktree = target;
             self.worktree_sig = sig;
-            self.file = None;
-            self.review.clear();
-            self.diff.clear();
+            self.clear(cx);
             self.load_review(cx);
         } else if sig != self.worktree_sig {
             self.worktree_sig = sig;
             self.load_review(cx);
         }
+    }
+
+    /// Forgets the changes that were shown: those of the worktree that is set now come.
+    fn clear(&mut self, cx: &mut Context<Self>) {
+        self.review.clear();
+        self.diff.clear();
+        self.file = None;
+        let scope = self.scope();
+        self.pane.update(cx, |pane, cx| {
+            pane.clear(cx);
+            pane.set_viewed(scope);
+        });
     }
 
     /// Asks for everything of the shown worktree again.
@@ -337,8 +213,6 @@ impl ReviewView {
         let Some(review) = self.review.value.clone() else {
             return;
         };
-        self.entries = Rc::new(file_entries(&review, self.show_generated));
-        self.entries_from = Some(review.clone());
         let subjects = review.commits.iter().map(|c| c.subject.clone()).collect();
         self.git.update(cx, |git, _| git.set_commits(subjects));
         if !self.logged_review {
@@ -350,70 +224,44 @@ impl ReviewView {
                 review.dirty
             );
         }
-        let keep = self
-            .file
-            .as_ref()
-            .is_some_and(|f| review.files.iter().any(|r| &r.path == f));
-        if keep {
-            // The worktree moved: refresh the shown file's diff too.
-            self.load_diff(cx);
-        } else {
-            let first = review
-                .files
-                .iter()
-                .find(|f| !f.generated)
-                .or_else(|| review.files.first())
-                .map(|f| f.path.clone());
-            self.select_file(first, cx);
-        }
+        let error = self.review.error.clone();
+        let nothing = format!("This worktree has no changes against {}.", base_of(&review));
+        self.pane.update(cx, |pane, cx| {
+            pane.set_empty("Nothing to review", nothing);
+            pane.set_review(review, cx);
+            pane.set_error(error, cx);
+        });
     }
 
-    fn select_file(&mut self, path: Option<String>, cx: &mut Context<Self>) {
-        if self.file == path && self.diff.value.is_some() {
-            return;
-        }
-        self.file = path;
-        self.diff.clear();
-        self.rows = Rc::new(Vec::new());
-        self.rows_from = None;
-        self.diff_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
-        self.load_diff(cx);
-        cx.notify();
-    }
-
-    fn load_diff(&mut self, cx: &mut Context<Self>) {
-        let (Some(project), Some(worktree), Some(file)) =
-            (self.project.clone(), self.worktree.clone(), self.file.clone())
-        else {
+    /// Asks for the diff of `file`, which the pane shows.
+    fn load_diff(&mut self, file: String, cx: &mut Context<Self>) {
+        let (Some(project), Some(worktree)) = (self.project.clone(), self.worktree.clone()) else {
             return;
         };
-        let binary = self
-            .review
-            .value
-            .as_ref()
-            .and_then(|r| r.files.iter().find(|f| f.path == file))
-            .is_some_and(|f| f.binary);
-        if binary {
-            return;
+        if self.pane.read(cx).rows().is_none() {
+            // It has nothing of this file, so it is told every answer, also one like the last.
+            self.diff.clear();
         }
         let client = self.state.read(cx).client();
-        load(
-            self,
-            cx,
-            client,
-            diff_path(&project, &worktree, &file),
-            |v| &mut v.diff,
-            Self::on_diff,
-        );
+        let path = diff_path(&project, &worktree, &file);
+        self.file = Some(file);
+        load(self, cx, client, path, |v| &mut v.diff, Self::on_diff);
     }
 
-    fn on_diff(&mut self, _cx: &mut Context<Self>) {
-        let Some(diff) = self.diff.value.clone() else { return };
-        self.rows = Rc::new(diff_rows(&diff));
-        self.rows_from = Some(diff);
-        if !self.logged_diff {
+    fn on_diff(&mut self, cx: &mut Context<Self>) {
+        let Some(file) = self.file.clone() else { return };
+        let (diff, error) = (self.diff.value.clone(), self.diff.error.clone());
+        let rows = self.pane.update(cx, |pane, cx| {
+            match (diff, error) {
+                (Some(diff), _) => pane.set_diff(&file, &diff, cx),
+                (None, Some(error)) => pane.set_diff_error(&file, error, cx),
+                (None, None) => {}
+            }
+            pane.rows()
+        });
+        if let (Some(rows), false) = (rows, self.logged_diff) {
             self.logged_diff = true;
-            info!("projects: diff view built, {} lines", self.rows.len());
+            info!("projects: diff view built, {rows} lines");
         }
     }
 
@@ -421,189 +269,49 @@ impl ReviewView {
         self.data.update(cx, |d, cx| d.set_review_worktree(Some(path), cx));
     }
 
-    fn toggle_generated(&mut self, cx: &mut Context<Self>) {
-        self.show_generated = !self.show_generated;
-        if let Some(review) = self.review.value.clone() {
-            self.entries = Rc::new(file_entries(&review, self.show_generated));
-        }
-        cx.notify();
-    }
-
     fn scope(&self) -> Option<String> {
         Some(viewed_scope(self.project.as_deref()?, self.worktree.as_deref()?))
     }
 
-    fn toggle_viewed(&mut self, file: ReviewFile, viewed: bool, cx: &mut Context<Self>) {
-        let Some(scope) = self.scope() else { return };
-        self.state.update(cx, |s, cx| {
-            s.update_prefs(|prefs| set_viewed(&mut prefs.other, &scope, &file, viewed), cx)
-        });
-    }
-
-    fn render_file_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// What stands over the files: the picker, and what the shown worktree is about once that is known.
+    fn header(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = theme::palette(cx);
-        let Some(review) = self.review.value.clone() else {
-            return Vec::new();
-        };
-        let entries = self.entries.clone();
-        let scope = self.scope().unwrap_or_default();
-        let viewed: Vec<bool> = {
+        let detail = self.data.read(cx).detail.value.clone();
+        let worktrees = detail.as_ref().map(|d| d.worktrees.as_slice()).unwrap_or_default();
+        let picker = self.picker(worktrees, &p, cx);
+        let banner = self.review.value.clone().map(|review| {
+            let scope = self.scope().unwrap_or_default();
             let marks = &self.state.read(cx).prefs.other;
-            range
-                .clone()
-                .map(|ix| match entries.get(ix) {
-                    Some(FileEntry::File(fi)) => review.files.get(*fi).is_some_and(|f| is_viewed(marks, &scope, f)),
-                    _ => false,
-                })
-                .collect()
-        };
-        let start = range.start;
-        range
-            .filter_map(|ix| entries.get(ix).map(|e| (ix, e)))
-            .map(|(ix, entry)| match entry {
-                FileEntry::Generated(count) => {
-                    let open = self.show_generated;
-                    let hover = p.hover;
-                    h_flex()
-                        .id(("review-generated", ix))
-                        .w_full()
-                        .h(style::FILE_ROW)
-                        .px(sp::S4)
-                        .gap(sp::S3)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .text_size(theme::LABEL)
-                        .text_color(p.dim)
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_generated(cx)))
-                        .child(
-                            icons::dense_kit(if open {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
-                            .size(style::ICON_DENSE),
-                        )
-                        .child(format!(
-                            "{count} generated {} (lockfiles, builds)",
-                            if *count == 1 { "file" } else { "files" }
-                        ))
-                        .into_any_element()
-                }
-                FileEntry::File(fi) => {
-                    let file = &review.files[*fi];
-                    self.file_row(ix, file, viewed[ix - start], &p, cx)
-                }
-            })
-            .collect()
-    }
-
-    fn file_row(&self, ix: usize, file: &ReviewFile, viewed: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let selected = self.file.as_deref() == Some(file.path.as_str());
-        let letter = file.status.chars().next().unwrap_or('M');
-        let letter_color = status_color(letter, p);
-        let path = file.path.clone();
-        let for_check = file.clone();
-        let tip = match &file.old_path {
-            Some(old) if !old.is_empty() => format!("{old} → {}", file.path),
-            _ => file.path.clone(),
-        };
-        let (hover, accent_soft) = (p.hover, p.accent_soft);
-        h_flex()
-            .id(("review-file", ix))
+            let viewed = review.files.iter().filter(|f| is_viewed(marks, &scope, f)).count();
+            self.banner(&review, viewed, review.files.len(), &p, cx)
+        });
+        v_flex()
             .w_full()
-            .h(style::FILE_ROW)
-            .px(sp::S4)
-            .gap(sp::S3)
-            .cursor_pointer()
-            .when(selected, |s| s.bg(accent_soft))
-            .when(!selected, |s| s.hover(move |s| s.bg(hover)))
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .on_click(cx.listener(move |this, _, _, cx| this.select_file(Some(path.clone()), cx)))
-            .child(
-                Checkbox::new(("review-viewed", ix))
-                    .checked(viewed)
-                    .small()
-                    .tooltip("Viewed")
-                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                        cx.stop_propagation();
-                        this.toggle_viewed(for_check.clone(), *checked, cx)
-                    })),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(12.))
-                    .font_family(theme::mono(cx))
-                    .text_size(theme::LABEL)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(letter_color)
-                    .child(letter.to_string()),
-            )
-            .child(
-                style::file_name(&file.path, p)
-                    .flex_1()
-                    .when(viewed, |s| s.opacity(0.55)),
-            )
-            .child(changes(file, p))
+            .gap(sp::S4)
+            .child(picker)
+            .children(banner)
             .into_any_element()
     }
 
-    fn render_diff_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// What stands under the header until the review is there.
+    fn waiting(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = theme::palette(cx);
-        let mono = theme::mono(cx);
-        let rows = self.rows.clone();
-        let add_bg = style::alpha(style::success(&p), 0.10);
-        let del_bg = style::alpha(p.bad, 0.10);
-        range
-            .filter_map(|ix| rows.get(ix).map(|r| (ix, r)))
-            .map(|(ix, row)| {
-                let base = h_flex()
-                    .id(("diff-row", ix))
-                    .w_full()
-                    .h(style::DIFF_ROW)
-                    .font_family(mono.clone())
-                    .text_size(theme::MONO)
-                    .whitespace_nowrap();
-                match row {
-                    DiffRow::Hunk(header) => base
-                        .bg(p.hover)
-                        .px(sp::S4)
-                        .text_color(style::info(&p))
-                        .child(div().truncate().child(header.clone()))
-                        .into_any_element(),
-                    DiffRow::Note(note) => base
-                        .px(sp::S4)
-                        .font_family(theme::FONT)
-                        .text_size(theme::LABEL)
-                        .text_color(p.warn)
-                        .child(note.clone())
-                        .into_any_element(),
-                    DiffRow::Line { kind, old, new, text } => {
-                        let (bg, sign, sign_color) = match kind {
-                            LineKind::Add => (Some(add_bg), "+", style::success(&p)),
-                            LineKind::Del => (Some(del_bg), "−", p.bad),
-                            LineKind::Context => (None, " ", p.dim),
-                        };
-                        let number = |n: &Option<i64>| {
-                            div()
-                                .flex_none()
-                                .w(px(LINE_NO))
-                                .pr(sp::S3)
-                                .flex()
-                                .justify_end()
-                                .text_color(p.dim)
-                                .child(n.map(|n| n.to_string()).unwrap_or_default())
-                        };
-                        base.when_some(bg, |s, bg| s.bg(bg))
-                            .child(number(old))
-                            .child(number(new))
-                            .child(div().flex_none().w(px(16.)).text_color(sign_color).child(sign))
-                            .child(div().flex_1().min_w_0().overflow_hidden().child(text.clone()))
-                            .into_any_element()
-                    }
-                }
-            })
-            .collect()
+        let wanted = self.data.read(cx).review_worktree.clone();
+        if let (None, Some(folder)) = (&self.worktree, wanted) {
+            let text = format!(
+                "No worktree of this project has the folder {}. Choose a worktree to see its changes.",
+                style::tilde(&folder)
+            );
+            return widgets::empty_state(IconName::Folder, "Nothing to review", text, &p);
+        }
+        match self.review.error.clone() {
+            Some(error) => widgets::empty_state(IconName::CircleAlert, "The review did not load", error, &p),
+            None => v_flex()
+                .gap(sp::S4)
+                .child(Skeleton::new().h(px(64.)).w_full())
+                .child(Skeleton::new().h(px(240.)).w_full())
+                .into_any_element(),
+        }
     }
 
     fn picker(&self, worktrees: &[Worktree], p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -673,17 +381,13 @@ impl ReviewView {
             .into_any_element()
     }
 
-    fn banner(&self, review: &Review, viewed: usize, total: usize, p: &Palette, cx: &gpui::App) -> AnyElement {
+    fn banner(&self, review: &Review, viewed: usize, total: usize, p: &Palette, cx: &App) -> AnyElement {
         let branch = review
             .branch
             .clone()
             .filter(|b| !b.is_empty())
             .unwrap_or_else(|| format!("detached at {}", style::short_sha(&review.head)));
-        let base = review
-            .base_ref
-            .clone()
-            .filter(|b| !b.is_empty())
-            .unwrap_or_else(|| "the default branch".into());
+        let base = base_of(review);
         let mut facts = vec![format!(
             "against {base} (merge-base {})",
             style::short_sha(&review.base)
@@ -757,127 +461,25 @@ impl ReviewView {
             .child(self.git.clone())
             .into_any_element()
     }
-
-    fn diff_pane(&mut self, review: &Review, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let Some(path) = self.file.clone() else {
-            return widgets::empty_state(
-                IconName::File,
-                "Pick a file",
-                "Choose a file on the left to see its diff.",
-                p,
-            );
-        };
-        let file = review.files.iter().find(|f| f.path == path).cloned();
-        let header = h_flex()
-            .h(px(32.))
-            .px(sp::S4)
-            .gap(sp::S4)
-            .border_b_1()
-            .border_color(p.hairline)
-            .child(
-                style::file_name(&path, p)
-                    .id("review-path")
-                    .flex_1()
-                    .font_family(theme::mono(cx))
-                    .text_size(theme::MONO)
-                    .tooltip(widgets::wide_tip(path.clone())),
-            )
-            .when_some(file.clone(), |s, f| s.child(changes(&f, p)))
-            .when_some(file.clone(), |s, f| {
-                let scope = self.scope().unwrap_or_default();
-                let viewed = is_viewed(&self.state.read(cx).prefs.other, &scope, &f);
-                s.child(
-                    Button::new("review-mark-viewed")
-                        .label(if viewed { "Viewed" } else { "Mark viewed" })
-                        .dense()
-                        .when(viewed, |b| b.ghost())
-                        .when(!viewed, |b| b.outline())
-                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_viewed(f.clone(), !viewed, cx))),
-                )
-            });
-        let body: AnyElement = if file.as_ref().is_some_and(|f| f.binary) {
-            widgets::empty_state(IconName::File, "Binary file", "Binary files are not shown.", p)
-        } else if self.rows_from.is_none() {
-            match self.diff.error.clone() {
-                Some(error) => {
-                    widgets::empty_state(IconName::CircleAlert, "The diff did not load", error.to_string(), p)
-                }
-                None => v_flex()
-                    .p(sp::S4)
-                    .gap(sp::S3)
-                    .children((0..10).map(|i| Skeleton::new().h(px(10.)).w(px(180. + 60. * (i % 4) as f32))))
-                    .into_any_element(),
-            }
-        } else if self.rows.is_empty() {
-            widgets::empty_state(
-                IconName::File,
-                "No changes in this file",
-                "Only the mode or the name changed.",
-                p,
-            )
-        } else {
-            let list = uniform_list(
-                "review-diff",
-                self.rows.len(),
-                cx.processor(|this, range: Range<usize>, _window, cx| this.render_diff_rows(range, cx)),
-            )
-            .track_scroll(&self.diff_scroll)
-            .size_full();
-            div()
-                .id("review-diff-scroll")
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .child(list)
-                .vertical_scrollbar(&self.diff_scroll)
-                .into_any_element()
-        };
-        v_flex().size_full().child(header).child(body).into_any_element()
-    }
 }
 
-fn status_color(letter: char, p: &Palette) -> Hsla {
-    match letter {
-        'A' => style::success(p),
-        'D' => p.bad,
-        'M' => p.warn,
-        'R' | 'C' => style::info(p),
-        _ => p.dim,
-    }
-}
-
-fn changes(file: &ReviewFile, p: &Palette) -> AnyElement {
-    h_flex()
-        .flex_none()
-        .gap(sp::S2)
-        .text_size(theme::LABEL)
-        .font_features(theme::tabular())
-        .when(file.binary, |s| s.child(div().text_color(p.dim).child("binary")))
-        .when(!file.binary, |s| {
-            s.child(
-                div()
-                    .text_color(style::success(p))
-                    .child(format!("+{}", file.additions)),
-            )
-            .child(div().text_color(p.bad).child(format!("−{}", file.deletions)))
-        })
-        .into_any_element()
+/// What the changes of a worktree are measured against, in words.
+fn base_of(review: &Review) -> String {
+    let base = review.base_ref.clone().filter(|b| !b.is_empty());
+    base.unwrap_or_else(|| "the default branch".into())
 }
 
 impl Render for ReviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::palette(cx);
-        // Too narrow for the files beside the diff: one above the other, and the page scrolls.
-        let narrow = style::page_width(window, cx) < FILES_WIDTH + 300.;
-        let worktrees = self.data.read(cx).detail.value.as_ref().map(|d| d.worktrees.clone());
-        let Some(worktrees) = worktrees else {
+        let Some(detail) = self.data.read(cx).detail.value.clone() else {
             return v_flex()
                 .gap(sp::S4)
                 .child(Skeleton::new().h(style::CONTROL_SMALL).w(px(360.)).max_w_full())
                 .child(Skeleton::new().h(px(64.)).w_full())
                 .into_any_element();
         };
-        if worktrees.iter().all(|w| w.missing) {
+        if detail.worktrees.iter().all(|w| w.missing) {
             return widgets::empty_state(
                 IconName::Folder,
                 "Nothing to review",
@@ -885,164 +487,30 @@ impl Render for ReviewView {
                 &p,
             );
         }
-        let picker = self.picker(&worktrees, &p, cx);
-        let wanted = self.data.read(cx).review_worktree.clone();
-        if let (None, Some(folder)) = (&self.worktree, wanted) {
-            let text = format!(
-                "No worktree of this project has the folder {}. Choose a worktree to see its changes.",
-                style::tilde(&folder)
-            );
-            return v_flex()
-                .size_full()
-                .gap(sp::S4)
-                .child(picker)
-                .child(widgets::empty_state(IconName::Folder, "Nothing to review", text, &p))
-                .into_any_element();
-        }
-        let Some(review) = self.review.value.clone() else {
-            let body = match self.review.error.clone() {
-                Some(error) => {
-                    widgets::empty_state(IconName::CircleAlert, "The review did not load", error.to_string(), &p)
-                }
-                None => v_flex()
-                    .gap(sp::S4)
-                    .child(Skeleton::new().h(px(64.)).w_full())
-                    .child(Skeleton::new().h(px(240.)).w_full())
-                    .into_any_element(),
-            };
-            return v_flex()
-                .size_full()
-                .gap(sp::S4)
-                .child(picker)
-                .child(body)
-                .into_any_element();
-        };
-        if self.entries_from.as_ref().is_none_or(|e| !Arc::ptr_eq(e, &review)) {
-            self.entries = Rc::new(file_entries(&review, self.show_generated));
-            self.entries_from = Some(review.clone());
-        }
-        let (viewed, total) = {
-            let scope = self.scope().unwrap_or_default();
-            let marks = &self.state.read(cx).prefs.other;
-            let viewed = review.files.iter().filter(|f| is_viewed(marks, &scope, f)).count();
-            (viewed, review.files.len())
-        };
-        let banner = self.banner(&review, viewed, total, &p, cx);
-        if review.files.is_empty() {
-            let base = review.base_ref.clone().unwrap_or_else(|| "the default branch".into());
-            return v_flex()
-                .size_full()
-                .gap(sp::S4)
-                .child(picker)
-                .child(banner)
-                .child(widgets::empty_state(
-                    IconName::CircleCheck,
-                    "Nothing to review",
-                    format!("This worktree has no changes against {base}."),
-                    &p,
-                ))
-                .into_any_element();
-        }
-        let files_list = uniform_list(
-            "review-files",
-            self.entries.len(),
-            cx.processor(|this, range: Range<usize>, _window, cx| this.render_file_rows(range, cx)),
-        )
-        .track_scroll(&self.files_scroll)
-        .size_full();
-        let files = widgets::pane(&p).flex_none().child(
-            div()
-                .id("review-files-scroll")
-                .relative()
-                .size_full()
-                .py(sp::S2)
-                .child(files_list)
-                .vertical_scrollbar(&self.files_scroll),
-        );
-        let diff = widgets::pane(&p).child(self.diff_pane(&review, &p, cx));
-        let stale = self.review.error.is_some();
-        if narrow {
-            let rows = self.entries.len().clamp(1, 6) as f32;
-            return div()
-                .id("review-page")
-                .size_full()
-                .overflow_y_scrollbar()
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap(sp::S4)
-                        .child(picker)
-                        .child(banner)
-                        .child(files.w_full().h(style::FILE_ROW * rows + sp::S5))
-                        .child(diff.w_full().flex_none().h(px(360.)))
-                        .when(stale, |s| s.opacity(0.8)),
-                )
-                .into_any_element();
-        }
-        v_flex()
-            .size_full()
-            .gap(sp::S4)
-            .child(picker)
-            .child(banner)
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .items_start()
-                    .gap(sp::S5)
-                    .child(files.w(px(FILES_WIDTH)).h_full())
-                    .child(diff.flex_1().min_w_0().h_full()),
-            )
-            .when(stale, |s| s.opacity(0.8))
-            .into_any_element()
+        let width = style::page_width(window, cx);
+        self.pane.update(cx, |pane, _| pane.set_width(width));
+        self.pane.clone().into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Map, Value};
+
     use super::*;
-    use crate::api::projects::{DiffLine, Hunk};
-
-    fn file(path: &str, generated: bool) -> ReviewFile {
-        ReviewFile {
-            path: path.into(),
-            status: "M".into(),
-            additions: 3,
-            deletions: 1,
-            generated,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn generated_files_are_folded_at_the_end() {
-        let review = Review {
-            files: vec![
-                file("Cargo.lock", true),
-                file("src/a.rs", false),
-                file("dist/x.js", true),
-            ],
-            ..Default::default()
-        };
-        assert_eq!(
-            file_entries(&review, false),
-            vec![FileEntry::File(1), FileEntry::Generated(2)]
-        );
-        assert_eq!(
-            file_entries(&review, true),
-            vec![
-                FileEntry::File(1),
-                FileEntry::Generated(2),
-                FileEntry::File(0),
-                FileEntry::File(2)
-            ]
-        );
-    }
+    use crate::api::projects::ReviewFile;
+    use crate::ui::projects::diff_pane::{VIEWED_KEY, set_viewed};
 
     #[test]
     fn viewed_marks_follow_the_file_content() {
         let mut other = Map::new();
-        let a = file("src/a.rs", false);
+        let a = ReviewFile {
+            path: "src/a.rs".into(),
+            status: "M".into(),
+            additions: 3,
+            deletions: 1,
+            ..Default::default()
+        };
         let scope = viewed_scope("p1", "/wt");
         assert!(!is_viewed(&other, &scope, &a));
         set_viewed(&mut other, &scope, &a, true);
@@ -1064,54 +532,6 @@ mod tests {
         other.insert(VIEWED_KEY.into(), Value::from(3));
         set_viewed(&mut other, &scope, &a, true);
         assert!(is_viewed(&other, &scope, &a));
-    }
-
-    #[test]
-    fn diff_rows_flatten_hunks() {
-        let diff = FileDiff {
-            path: "a.rs".into(),
-            truncated: true,
-            hunks: vec![Hunk {
-                header: "@@ -1,2 +1,2 @@".into(),
-                lines: vec![
-                    DiffLine {
-                        kind: "ctx".into(),
-                        old: Some(1),
-                        new: Some(1),
-                        text: "fn main() {\n".into(),
-                    },
-                    DiffLine {
-                        kind: "del".into(),
-                        old: Some(2),
-                        new: None,
-                        text: "\told();".into(),
-                    },
-                    DiffLine {
-                        kind: "add".into(),
-                        old: None,
-                        new: Some(2),
-                        text: "    new();".into(),
-                    },
-                ],
-            }],
-        };
-        let rows = diff_rows(&diff);
-        assert_eq!(rows.len(), 5);
-        assert_eq!(rows[0], DiffRow::Hunk("@@ -1,2 +1,2 @@".into()));
-        assert_eq!(
-            rows[1],
-            DiffRow::Line {
-                kind: LineKind::Context,
-                old: Some(1),
-                new: Some(1),
-                text: "fn main() {".into()
-            }
-        );
-        let DiffRow::Line { kind, text, .. } = &rows[2] else {
-            panic!("line")
-        };
-        assert_eq!((*kind, text.as_ref()), (LineKind::Del, "    old();"));
-        assert!(matches!(rows[4], DiffRow::Note(_)));
     }
 
     #[test]

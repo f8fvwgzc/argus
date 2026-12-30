@@ -2,12 +2,14 @@
 //! (codex-rs/exec/src/exec_events.rs). An event this version does not know is
 //! skipped, so a newer Codex still runs.
 
-use crate::cli::{Dialect, Start, GRAPH};
+use crate::cli::{Dialect, Fence, Start, GRAPH, MEMORY};
 use crate::events::{error_text, is_thread_id, plain_values, shown_path, text_of, Event};
 use crate::model::Mode;
+use crate::visit::closed::{any_letter, is_pattern};
 use argus_core::command_line::Own;
 use argus_providers::{Heard, Tokens};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -26,6 +28,16 @@ pub(crate) const DIALECT: Dialect = Dialect {
 /// setting is deprecated.
 const HAS_EFFORT: (u64, u64) = (0, 180);
 
+/// The name of the permission profile of a run with a fence.
+const PROFILE: &str = "argus-team";
+/// How much text of closed paths may be patterns: Codex writes each of these some ten times
+/// into the command that starts the sandbox of macOS, and none starts that is longer than a
+/// megabyte. The sandbox of Linux gets paths.
+const PATTERNS_MAX: usize = match cfg!(target_os = "macos") {
+    true => 40_000,
+    false => 0,
+};
+
 /// `codex exec --json -s <sandbox> -C <dir> [--skip-git-repo-check] [-m <model>]
 /// [--effort <effort>] [-c mcp_servers.local_graph.url="<url>"]
 /// [-c <key>=<value>]... [resume <id>] -`.
@@ -35,14 +47,17 @@ const HAS_EFFORT: (u64, u64) = (0, 180);
 /// neither a model nor a level, a thread that goes on has those it had last (see
 /// `start::own_setting`). The graph tools are this daemon's, whether the user connected
 /// Codex to it, to another one, or to none; so is the address for the model, unless
-/// Codex's settings name one.
+/// Codex's settings name one. A run with a fence has [`fenced`] in place of `-s`.
 fn args(start: &Start) -> Vec<OsString> {
     let sandbox = match start.mode {
         Mode::Discuss | Mode::Plan => "read-only",
         Mode::Work => "workspace-write",
     };
-    let mut args: Vec<OsString> = ["exec", "--json", "-s", sandbox, "-C"].map(OsString::from).into();
-    args.push(start.dir.clone().into());
+    let mut args: Vec<OsString> = ["exec", "--json"].map(OsString::from).into();
+    if start.fence.is_none() {
+        args.extend(["-s".into(), sandbox.into()]);
+    }
+    args.extend(["-C".into(), start.dir.clone().into()]);
     if !start.git {
         args.push("--skip-git-repo-check".into());
     }
@@ -55,6 +70,9 @@ fn args(start: &Start) -> Vec<OsString> {
             Some(version) if version >= HAS_EFFORT => ["--effort".into(), effort.into()],
             _ => ["-c".into(), format!("model_reasoning_effort=\"{effort}\"").into()],
         });
+    }
+    if let Some(fence) = &start.fence {
+        args.extend(fenced(start, fence));
     }
     if let Some(url) = start.graph_url() {
         // Nothing in it has to be escaped in a TOML string: the folder is encoded.
@@ -69,6 +87,133 @@ fn args(start: &Start) -> Vec<OsString> {
     }
     args.push("-".into());
     args
+}
+
+/// What a run with a fence is started with in place of `-s`, each part tried with Codex
+/// 0.180.0: a permission profile of its own, by which files are closed to reading as well,
+/// and what shuts the ways around it.
+///
+/// - A command that the developer's own rules allow would leave the sandbox: they do not
+///   count, and nobody is asked for more rights.
+/// - The folder is not trusted, whatever its repository is. A copy can bring settings of
+///   its own (`.codex/config.toml`), and the tool servers these name start outside the
+///   sandbox. The developer's own do not start either, nor do the apps and plugins of the
+///   account; nothing is looked up on the web, and no agent starts another one. The
+///   `AGENTS.md` of such a folder is not told to the model: the prompt has to name it.
+/// - The developer's hooks do not run. One can tell the model what it knows of other work,
+///   and one can put a program in front of a command that lies in a closed folder.
+/// - Nobody sits beside it. So the model cannot ask in the middle, wait for something or set
+///   itself a goal to go on with: what it has to say is its last message.
+/// - A command gets the basic variables only.
+/// - Codex's own memory tells it nothing, and learns nothing from it.
+/// - The model is not told what is closed. Codex would list it twice at the start and once
+///   more in each turn of the conversation: thousands of tokens, and the names of the
+///   developer's folders, for a teammate to ask for. Its folder and the day go missing with
+///   the list, so the prompt has to name what the model needs of them.
+fn fenced(start: &Start, fence: &Fence) -> Vec<OsString> {
+    let mut args = vec!["--ignore-rules".to_string()];
+    args.extend(["--web-search", "disabled"].map(String::from));
+    if start.thread.is_none() {
+        // A thread keeps both, and Codex does not take them with one.
+        args.extend(["--no-read-memories", "--no-subagents"].map(String::from));
+    }
+    let base = match start.mode {
+        Mode::Work => ":workspace",
+        _ => ":read-only",
+    };
+    let profile = format!("{{extends={},filesystem={}}}", quoted(base), table(files(fence)));
+    let dir = start.dir.to_string_lossy().into_owned();
+    let untrusted = table([(dir, "{trust_level=\"untrusted\"}".to_string())]);
+    let mut set = |key: &str, value: String| args.extend(["-c".to_string(), format!("{key}={value}")]);
+    set("permissions", format!("{{{PROFILE}={profile}}}"));
+    set("default_permissions", quoted(PROFILE));
+    set("approval_policy", quoted("never"));
+    set("projects", untrusted);
+    // In one table: a name with a dot in it would be read as two keys.
+    let others = fence.servers.iter().filter(|name| *name != GRAPH);
+    let others: Vec<_> = others
+        .map(|name| (name.clone(), "{enabled=false}".to_string()))
+        .collect();
+    let has_graph = start.mcp_url.is_some() || others.len() < fence.servers.len();
+    if !others.is_empty() {
+        set("mcp_servers", table(others));
+    }
+    if has_graph {
+        // What a teammate wrote does not become a fact of the developer's, and none of
+        // those is told to the others.
+        set(
+            &format!("mcp_servers.{GRAPH}.disabled_tools"),
+            format!("[{}]", MEMORY.map(quoted).join(",")),
+        );
+    }
+    set("shell_environment_policy.inherit", quoted("core"));
+    for off in [
+        "features.apps",
+        "features.plugins",
+        "features.hooks",
+        "features.goals",
+        "features.multi_agent",
+        "features.sleep_tool",
+        "features.image_generation",
+        "tools.experimental_request_user_input.enabled",
+        "memories.generate_memories",
+        "skills.include_instructions",
+        "include_permissions_instructions",
+        "include_environment_context",
+    ] {
+        set(off, "false".to_string());
+    }
+    args.into_iter().map(OsString::from).collect()
+}
+
+/// The files of the profile: each path with what a command may do there. Of two that name a
+/// file, the nearer path wins, and a pattern wins over a path. What is not named here can be
+/// read.
+fn files(fence: &Fence) -> BTreeMap<String, String> {
+    let mut files = BTreeMap::new();
+    let mut set = |path: String, may: &str| files.insert(path, quoted(may));
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    for git in &fence.git {
+        set(text(git), "read");
+    }
+    // The compilers and git of the system keep a file there, whatever a run may change.
+    for folder in fence.temp.iter().chain(&fence.write) {
+        set(text(folder), "write");
+    }
+    for folder in &fence.write {
+        set(text(&folder.join(".git")), "read");
+    }
+    // Every command of the run waits for the sandbox to read all of these. Two hundred paths
+    // double the time that a small command takes; as patterns nobody notices them.
+    let mut room = PATTERNS_MAX;
+    for path in &fence.entries {
+        // The entry, and what is in it.
+        let pattern = format!("{}{{,/**}}", any_letter(path));
+        let fits = pattern.len() <= room;
+        if fits {
+            room -= pattern.len();
+        }
+        // Codex takes some paths for a pattern anyway.
+        match fits || is_pattern(path) {
+            true => set(pattern, "deny"),
+            false => set(text(path), "deny"),
+        };
+    }
+    for (folder, name) in &fence.closed.named {
+        set(format!("{}/**/{name}", any_letter(folder)), "deny");
+    }
+    files
+}
+
+/// A table of TOML on one line; the values are TOML already.
+fn table(rows: impl IntoIterator<Item = (String, String)>) -> String {
+    let rows = rows.into_iter().map(|(key, value)| format!("{}={value}", quoted(&key)));
+    format!("{{{}}}", rows.collect::<Vec<_>>().join(","))
+}
+
+/// `text` as a string of TOML, which writes one as JSON does but for one letter.
+fn quoted(text: &str) -> String {
+    Value::from(text).to_string().replace('\u{7f}', "\\u007f")
 }
 
 fn read(event: &Value, dir: &Path) -> Vec<Event> {
@@ -194,8 +339,10 @@ fn changed_files(changes: &Value, dir: &Path) -> String {
 mod tests {
     use super::*;
     use crate::cli::example;
+    use crate::visit::closed::Closed;
     use argus_providers::ProviderId;
     use serde_json::json;
+    use std::path::PathBuf;
 
     fn arguments(start: &Start) -> String {
         let args = args(start).into_iter().map(|a| a.into_string().unwrap());
@@ -247,6 +394,125 @@ mod tests {
             "exec|--json|-s|read-only|-C|/w t|-c|openai_base_url=\"http://127.0.0.1:1/v1\"|\
              -c|model_auto_compact_token_limit=150000|-c|approval_policy=\"never\"|resume|id-1|-"
         );
+    }
+
+    /// A turn of a workspace in `/w t`.
+    fn behind_a_fence(mode: Mode, thread: Option<&str>) -> Start {
+        let mut start = example(ProviderId::Codex, mode, thread);
+        start.version = Some((0, 180));
+        start.mcp_url = Some("http://127.0.0.1:1/mcp".into());
+        start.fence = Some(Fence {
+            graph: "/h/shop".into(),
+            read: vec!["/h/shop".into()],
+            git: vec!["/h/shop/.git".into()],
+            closed: Closed {
+                named: vec![("/w t".into(), ".env"), ("/h/[old] shop".into(), "*.p12")],
+                ..Closed::default()
+            },
+            entries: ["/h/.ssh", "/h/[x] *", "/h/a \"b\"\\c {d} é"].map(PathBuf::from).into(),
+            temp: Some("/T".into()),
+            servers: ["do.t", GRAPH, "mail"].map(String::from).into(),
+            ..Fence::default()
+        });
+        start
+    }
+
+    /// The arguments behind every fence, from the servers on.
+    const SHUT: &str = "-c|mcp_servers={\"do.t\"={enabled=false},\"mail\"={enabled=false}}|\
+                        -c|mcp_servers.local_graph.disabled_tools=[\"recall_memory\",\"retain_memory\"]|\
+                        -c|shell_environment_policy.inherit=\"core\"|\
+                        -c|features.apps=false|-c|features.plugins=false|-c|features.hooks=false|\
+                        -c|features.goals=false|-c|features.multi_agent=false|-c|features.sleep_tool=false|\
+                        -c|features.image_generation=false|\
+                        -c|tools.experimental_request_user_input.enabled=false|-c|memories.generate_memories=false|\
+                        -c|skills.include_instructions=false|-c|include_permissions_instructions=false|\
+                        -c|include_environment_context=false|\
+                        -c|mcp_servers.local_graph.url=\"http://127.0.0.1:1/mcp?repo=/h/shop&memory=off\"";
+
+    #[test]
+    fn a_fence_takes_the_place_of_the_sandbox() {
+        let (ssh, odd) = match PATTERNS_MAX {
+            0 => ("/h/.ssh", "/h/a \\\"b\\\"\\\\c {d} é"),
+            _ => ("/h/.ssh{,/**}", "/h/a ?b??c ?d? é{,/**}"),
+        };
+        let closed = format!(
+            "\"{ssh}\"=\"deny\",\"/h/?old? shop/**/*.p12\"=\"deny\",\"/h/?x? ?{{,/**}}\"=\"deny\",\
+             \"{odd}\"=\"deny\",\"/h/shop/.git\"=\"read\",\"/w t/**/.env\"=\"deny\""
+        );
+        assert_eq!(
+            arguments(&behind_a_fence(Mode::Discuss, None)),
+            format!(
+                "exec|--json|-C|/w t|--ignore-rules|--web-search|disabled|--no-read-memories|--no-subagents|\
+                 -c|permissions={{argus-team={{extends=\":read-only\",filesystem={{\"/T\"=\"write\",{closed}}}}}}}|\
+                 -c|default_permissions=\"argus-team\"|-c|approval_policy=\"never\"|\
+                 -c|projects={{\"/w t\"={{trust_level=\"untrusted\"}}}}|{SHUT}|-"
+            )
+        );
+        let mut start = behind_a_fence(Mode::Work, Some("id-1"));
+        start.fence.as_mut().unwrap().write = vec!["/w t".into(), "/w2".into()];
+        assert_eq!(
+            arguments(&start),
+            format!(
+                "exec|--json|-C|/w t|--ignore-rules|--web-search|disabled|\
+                 -c|permissions={{argus-team={{extends=\":workspace\",filesystem={{\"/T\"=\"write\",{},\
+                 \"/w t\"=\"write\",\"/w t/**/.env\"=\"deny\",\"/w t/.git\"=\"read\",\
+                 \"/w2\"=\"write\",\"/w2/.git\"=\"read\"}}}}}}|\
+                 -c|default_permissions=\"argus-team\"|-c|approval_policy=\"never\"|\
+                 -c|projects={{\"/w t\"={{trust_level=\"untrusted\"}}}}|{}|resume|id-1|-",
+                closed.trim_end_matches(",\"/w t/**/.env\"=\"deny\""),
+                SHUT.replace("&memory", "&also=/w%20t&also=/w2&memory")
+            )
+        );
+    }
+
+    #[test]
+    fn what_has_no_room_as_a_pattern_is_closed_as_a_path() {
+        let entries: Vec<PathBuf> = (0..900).map(|n| format!("/h/{n:0>60}").into()).collect();
+        let closed = files(&Fence {
+            entries: entries.clone(),
+            ..Fence::default()
+        });
+        assert_eq!(closed.len(), entries.len());
+        let (patterns, paths): (Vec<&String>, Vec<&String>) = closed.keys().partition(|path| path.ends_with('}'));
+        let size: usize = patterns.iter().map(|pattern| pattern.len()).sum();
+        assert!(size <= PATTERNS_MAX && size + 70 > PATTERNS_MAX, "{size}");
+        assert!(paths.iter().all(|path| entries.contains(&PathBuf::from(path))));
+        assert!(closed.values().all(|may| may == "\"deny\""));
+    }
+
+    #[test]
+    fn a_fence_can_be_read_as_toml() {
+        let mut start = behind_a_fence(Mode::Discuss, None);
+        start.dir = "/w \"t\"\\\u{7f}é".into();
+        start.options = vec![("model_auto_compact_token_limit".into(), json!(150_000))];
+        let args: Vec<String> = args(&start).into_iter().map(|a| a.into_string().unwrap()).collect();
+        let settings = args.windows(2).filter(|two| two[0] == "-c");
+        let settings: Vec<toml::Table> = settings.map(|two| two[1].parse().unwrap()).collect();
+        assert_eq!(settings.len(), 21);
+        let files = settings[0]["permissions"]["argus-team"]["filesystem"]
+            .as_table()
+            .unwrap();
+        assert_eq!(files["/h/shop/.git"].as_str(), Some("read"));
+        assert_eq!(files["/h/?old? shop/**/*.p12"].as_str(), Some("deny"));
+        let trust = &settings[3]["projects"][start.dir.to_str().unwrap()]["trust_level"];
+        assert_eq!(trust.as_str(), Some("untrusted"));
+    }
+
+    #[test]
+    fn only_a_server_that_is_there_loses_a_tool() {
+        let mut start = behind_a_fence(Mode::Discuss, None);
+        let set = |start: &Start| {
+            let args = arguments(start);
+            let has = |what: &str| args.contains(what);
+            (has("mcp_servers={"), has("disabled_tools"), has("local_graph.url"))
+        };
+        // Codex's own settings name the graph tools, as a program or at an address.
+        start.mcp_url = None;
+        assert_eq!(set(&start), (true, true, false));
+        start.fence.as_mut().unwrap().servers = vec!["mail".into()];
+        assert_eq!(set(&start), (true, false, false));
+        start.fence.as_mut().unwrap().servers = vec![GRAPH.into()];
+        assert_eq!(set(&start), (false, true, false));
     }
 
     fn one(event: Value) -> Event {

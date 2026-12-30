@@ -17,6 +17,7 @@
 //! same bytes on every later request of its conversation (the session ledger
 //! keeps it), so the prompt cache is never broken by a template edited later.
 
+use crate::is_own_prompt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -733,7 +734,7 @@ pub struct Enhanced {
 /// The request placed into its kind's template, or `None` when it is sent as
 /// typed: empty or only polite, a slash command, pasted material longer than
 /// [`MAX_CHARS`] or with a code block that is never closed, enhanced already,
-/// the instructions of a board run, or a reply of a word or two ("yes", "okay
+/// the instructions of a run that Argus started, or a reply of a word or two ("yes", "okay
 /// go on", "push it please").
 pub fn enhance(request: &str, templates: &Templates) -> Option<Enhanced> {
     enhance_in(request, templates, &BTreeSet::new())
@@ -749,7 +750,7 @@ pub fn enhance_in(request: &str, templates: &Templates, sent: &BTreeSet<String>)
         || trimmed.starts_with('/')
         || trimmed.chars().count() > MAX_CHARS
         || templates_mark(trimmed, templates)
-        || argus_board::is_board_prompt(trimmed)
+        || is_own_prompt(trimmed)
         || words::leaves_a_block_open(trimmed)
     {
         return None;

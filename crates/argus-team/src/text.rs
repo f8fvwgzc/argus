@@ -88,6 +88,43 @@ pub fn rfc3339(unix: i64) -> String {
     )
 }
 
+/// Seconds since 1970 of a clock on the wall as day and time, `30 Dec 14:02`, and as the time
+/// alone.
+pub(crate) fn moment(local: i64) -> (String, String) {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let written = rfc3339(local);
+    let part = |from: usize| {
+        written
+            .get(from..from + 2)
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(1)
+    };
+    let time = written.get(11..16).unwrap_or_default().to_string();
+    let month = MONTHS[(part(5).clamp(1, 12)) - 1];
+    (format!("{} {month} {time}", part(8)), time)
+}
+
+/// So many seconds this computer's clock is ahead of UTC at `unix`.
+#[cfg(unix)]
+pub(crate) fn local_offset(unix: i64) -> i64 {
+    let at = unix as libc::time_t;
+    // SAFETY: `tm` is plain data that `localtime_r` fills in; both pointers are valid for the
+    // call, and the result is checked before use.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let filled = unsafe { !libc::localtime_r(&at, &mut tm).is_null() };
+    match filled {
+        true => tm.tm_gmtoff as i64,
+        false => 0,
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn local_offset(_unix: i64) -> i64 {
+    0
+}
+
 /// A system time as unix seconds.
 pub(crate) fn unix_of(time: SystemTime) -> i64 {
     match time.duration_since(UNIX_EPOCH) {

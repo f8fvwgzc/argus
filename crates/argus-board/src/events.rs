@@ -13,6 +13,8 @@ const LINE_MAX: usize = 4 * 1024 * 1024;
 /// What a line means for a run.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Event {
+    /// The tool servers it started with, said by Claude Code only.
+    Servers(Vec<String>),
     /// The thread the run is in.
     Thread(String),
     /// The model has the prompt and works on it.

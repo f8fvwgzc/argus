@@ -12,6 +12,7 @@
 
 use crate::above::{self, Above, Shorter};
 use crate::command::{names_raw, normalise, only_shows, purpose, Normalised, Purpose};
+use crate::is_own_prompt;
 use crate::keep::Keep;
 use crate::long::{self, Words};
 use crate::notes::behind::{BehindCounts, SameCode, Told};
@@ -131,6 +132,25 @@ pub struct Options {
     /// shows what else stands out. Not one that was cut by a version before 0.5.0: it
     /// keeps its bytes.
     pub definitions_first: bool,
+}
+
+impl Options {
+    /// For a request that goes to the model as its program wrote it, but for the outputs that
+    /// are shortened: no pack, no template, no note and no line. What was added to it before
+    /// stays, byte for byte.
+    pub fn add_nothing(&mut self) {
+        self.inject_context = false;
+        self.enhance = None;
+        (self.batch_line, self.focus_line) = (false, false);
+        for notes in [
+            &mut self.working_map,
+            &mut self.profile_notes,
+            &mut self.table_notes,
+            &mut self.duplicate_notes,
+        ] {
+            *notes = Trial::Off;
+        }
+    }
 }
 
 /// How the schema of a graph is read.
@@ -1603,8 +1623,8 @@ impl Session {
         if graph.is_none() && opts.inject_context && user_text.len() <= 8000 {
             self.saved.contexts_no_graph += 1;
         }
-        // The board put its brief into the message before the client had it.
-        if argus_board::is_board_prompt(user_text) {
+        // Argus put its brief into the message before the client had it.
+        if is_own_prompt(user_text) {
             self.saved.context_tokens += context_in(user_text).map_or(0, count);
         }
         let decided = graph.and_then(|graph| self.decide_context(graph, id, request, &words, before, opts));
@@ -1694,6 +1714,11 @@ impl Session {
     ) -> Option<Decided> {
         // A message of the issue board can bring its own (`brief`).
         if !opts.inject_context || user_text.len() > 8000 || context_in(user_text).is_some() {
+            return None;
+        }
+        // Others read what an agent answers for a team's workspace, and wrote a part of what it
+        // is asked: nothing that this computer knows is put beside that.
+        if argus_mate::is_mate_prompt(user_text) {
             return None;
         }
         let Some(measured) = self.measured(graph, id, user_text, before, opts) else {

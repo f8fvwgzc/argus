@@ -240,7 +240,7 @@ impl AskView {
         // The chosen project, on the pages that are about it.
         let here = match state.place.section.rail() {
             Rail::Projects | Rail::Repository => state.chosen_project(),
-            Rail::Dashboard | Rail::Settings => None,
+            Rail::Dashboard | Rail::Workspaces | Rail::Settings => None,
         };
         let here = here.filter(|_| opened).and_then(|id| state.project(id));
         let active = state.projects_sorted().into_iter().map(|p| p.root.as_str());

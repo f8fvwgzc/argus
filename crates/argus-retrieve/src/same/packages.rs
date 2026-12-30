@@ -1,6 +1,7 @@
 //! Which package a file belongs to, and whether one package can use another.
 //! Read from the manifests on disk when two files are not in one package.
 
+use argus_core::inside::read_inside;
 use argus_core::lang;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -62,6 +63,10 @@ pub(super) enum Way {
     /// Its package depends on that of the other, directly or through others.
     Depends,
     None,
+}
+
+fn text_inside(root: &Path, path: &Path) -> Option<String> {
+    String::from_utf8(read_inside(root, path).ok()?).ok()
 }
 
 fn folder(path: &str) -> &str {
@@ -183,7 +188,7 @@ impl<'a> Packages<'a> {
     fn workspace_of(&self, folder: &str) -> Vec<String> {
         let mut at = folder;
         let text = loop {
-            if let Ok(text) = std::fs::read_to_string(self.root.join(at).join("go.work")) {
+            if let Some(text) = text_inside(self.root, &Path::new(at).join("go.work")) {
                 break text;
             }
             if at.is_empty() {
@@ -218,7 +223,7 @@ impl<'a> Packages<'a> {
 
     fn read(&self, folder: &str, family: &str) -> Option<Manifest> {
         let file = self.manifest_in(folder, family)?;
-        let text = std::fs::read_to_string(self.root.join(folder).join(&file)).ok()?;
+        let text = text_inside(self.root, &Path::new(folder).join(&file))?;
         let of_folder = || folder.rsplit('/').next().unwrap_or("").to_string();
         let name = match file.rsplit('.').next().unwrap_or("") {
             "toml" => line_value(&text, "name", "="),

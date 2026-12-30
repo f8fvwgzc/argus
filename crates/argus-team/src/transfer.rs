@@ -2,18 +2,20 @@
 //!
 //! The receiver asks, by the user's click on Fetch. The owner gives only a branch that is
 //! in its own list of shared branches, at the commit it was shared at, and only to a
-//! participant or the admin of that workspace. One transfer at a time on each computer,
-//! at most 200 MB and 10 minutes, with the free room of the disk looked at first. The
-//! receiver writes the bytes into a file of its own, lets `argus-projects` check and
-//! fetch it into a ref the receiver names itself (`refs/argus/team/<member>/<branch>`),
-//! and the file is gone afterwards. Nothing here touches a working tree.
+//! participant or the admin of that workspace. A computer fetches one branch at a time and
+//! gives three at a time; one that asks when no place is free asks again by itself a few
+//! times. A transfer has at most 200 MB and 10 minutes, with the free room of the disk
+//! looked at first. The receiver writes the bytes into a file of its own, lets
+//! `argus-projects` check and fetch it into a ref the receiver names itself
+//! (`refs/argus/team/<member>/<branch>`), and the file is gone afterwards. Nothing here
+//! touches a working tree.
 
 use crate::host::Host;
 use crate::proto::{Fetch, FetchAnswer};
 use crate::records::{shared_record, Fetched, Rows, SharedRec};
 use crate::team::{Inner, Transfer, ADMIN, PARTICIPANT};
 use crate::text::random_hex;
-use crate::{repo, Fingerprint, Stream};
+use crate::{repo, ByteReader, Fingerprint, Stream};
 use anyhow::{anyhow, bail, Context, Result};
 use argus_projects::bundle::{
     bundle_create, bundle_fetch, check_branch, check_team_ref, have_ids, is_commit_id, BUNDLE_MAX, HAVE_MAX, TEAM_REFS,
@@ -29,20 +31,44 @@ use std::time::Instant;
 
 /// Room that must stay free on a disk beside what a transfer needs.
 const SPARE: u64 = 64 * 1024 * 1024;
+/// Branches the others may fetch from here at a time.
+const SERVED: usize = 3;
+/// How many times an owner that had no place is asked once more.
+const RETRIES: u32 = 3;
 
-/// Gives the one place for a transfer back, and takes the bundle file away.
+/// A place for a transfer. Dropped, it gives the place back and takes the bundle file away.
 struct Slot {
     inner: Arc<Inner>,
+    /// For a branch that leaves this computer. The others are for one that comes.
+    out: bool,
     file: Option<PathBuf>,
 }
 
 impl Slot {
-    fn take(inner: &Arc<Inner>) -> Option<Slot> {
+    /// The one place for a branch this computer fetches.
+    fn incoming(inner: &Arc<Inner>) -> Option<Slot> {
         let free = !inner.busy.swap(true, SeqCst);
-        free.then(|| Slot {
+        free.then(|| Slot::of(inner, false))
+    }
+
+    /// A place for a branch somebody fetches from here.
+    fn outgoing(inner: &Arc<Inner>) -> Option<Slot> {
+        let mut now = inner.serving.load(SeqCst);
+        while now < SERVED {
+            match inner.serving.compare_exchange(now, now + 1, SeqCst, SeqCst) {
+                Ok(_) => return Some(Slot::of(inner, true)),
+                Err(other) => now = other,
+            }
+        }
+        None
+    }
+
+    fn of(inner: &Arc<Inner>, out: bool) -> Slot {
+        Slot {
             inner: inner.clone(),
+            out,
             file: None,
-        })
+        }
     }
 }
 
@@ -51,12 +77,15 @@ impl Drop for Slot {
         if let Some(file) = &self.file {
             let _ = std::fs::remove_file(file);
         }
-        self.inner.busy.store(false, SeqCst);
+        match self.out {
+            true => drop(self.inner.serving.fetch_sub(1, SeqCst)),
+            false => self.inner.busy.store(false, SeqCst),
+        }
     }
 }
 
 /// The folder for bundles on their way, private to the user.
-fn tmp_dir(data_dir: &Path) -> Result<PathBuf> {
+pub(crate) fn tmp_dir(data_dir: &Path) -> Result<PathBuf> {
     let dir = data_dir.join(crate::identity::FOLDER).join("tmp");
     std::fs::create_dir_all(&dir).context("cannot make the folder for a transfer")?;
     #[cfg(unix)]
@@ -68,12 +97,12 @@ fn tmp_dir(data_dir: &Path) -> Result<PathBuf> {
 }
 
 /// A name no file has yet in that folder.
-fn new_path(data_dir: &Path, front: &str) -> Result<PathBuf> {
+pub(crate) fn new_path(data_dir: &Path, front: &str) -> Result<PathBuf> {
     Ok(tmp_dir(data_dir)?.join(format!("{front}-{}.bundle", random_hex::<8>())))
 }
 
 /// A new private file at `path`.
-fn new_file(path: &Path) -> Result<File> {
+pub(crate) fn new_file(path: &Path) -> Result<File> {
     let mut options = File::options();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -84,7 +113,7 @@ fn new_file(path: &Path) -> Result<File> {
     options.open(path).context("cannot write the file of a transfer")
 }
 
-fn enough_room(dir: &Path, needed: u64) -> bool {
+pub(crate) fn enough_room(dir: &Path, needed: u64) -> bool {
     // A disk that does not say how much room it has is not trusted with a transfer.
     repo::free_bytes(dir).is_some_and(|free| free >= needed.saturating_add(SPARE))
 }
@@ -93,7 +122,7 @@ fn enough_room(dir: &Path, needed: u64) -> bool {
 /// word of a fixed list, never a text.
 fn refusal(why: Option<&str>, branch: &str) -> String {
     match why {
-        Some("busy") => "The other computer is sending or fetching another branch. Try again in a moment.".to_string(),
+        Some("busy") => "The other computer is busy with other branches. Try again in a moment.".to_string(),
         Some("not_shared") => format!("{branch} is no longer shared with you."),
         Some("moved") => {
             format!("{branch} has other commits now than when it was shared. Ask its owner to share it again.")
@@ -103,9 +132,17 @@ fn refusal(why: Option<&str>, branch: &str) -> String {
     }
 }
 
+fn too_long(branch: &str) -> String {
+    format!("{branch} took too long to arrive and was given up. Try again.")
+}
+
 /// Copy `from` into `to`, and give up when that takes longer than `limit`: a receiver
-/// that reads a little now and then does not hold the one place for ever.
-fn send_within(from: &mut impl Read, to: &mut impl Write, limit: std::time::Duration) -> std::io::Result<()> {
+/// that reads a little now and then does not hold its place for ever.
+pub(crate) fn send_within(
+    from: &mut impl Read,
+    to: &mut impl Write,
+    limit: std::time::Duration,
+) -> std::io::Result<()> {
     let started = Instant::now();
     let mut part = vec![0u8; 64 * 1024];
     loop {
@@ -140,10 +177,10 @@ impl Inner {
                     space.name_of(&owner)
                 );
             }
-            (owner, found, space.slug_of(&owner), space.rec.project_id.clone())
+            (owner, found, space.slug_of(&owner), space.first_project()?)
         };
         let project = Inner::project(&**host, &project_id)?;
-        let Some(slot) = Slot::take(self) else {
+        let Some(slot) = Slot::incoming(self) else {
             bail!("Another branch is on its way. Wait until it is done.");
         };
         self.progress(workspace, shared, Some(("fetching", 0, None)));
@@ -200,6 +237,31 @@ impl Inner {
         }
     }
 
+    /// Ask `owner` for a branch: its answer, and the stream the bytes come on. An owner that
+    /// has no place for one more transfer is asked again after a while, a few times.
+    fn ask_owner(&self, owner: &Fingerprint, ask: &Fetch, branch: &str) -> Result<(ByteReader, FetchAnswer)> {
+        let lost = || anyhow!("The connection was lost while the branch was on its way.");
+        let mut left = RETRIES;
+        loop {
+            let stream = self.link.open_stream(owner, ask).map_err(|error| anyhow!("{error}"))?;
+            let Stream { mut reader, writer } = stream;
+            // Nothing more is asked.
+            let _ = writer.finish();
+            let answer = reader
+                .read_answer(self.pace.transfer)
+                .map_err(|error| match error.kind() {
+                    std::io::ErrorKind::TimedOut => anyhow!("{}", too_long(branch)),
+                    _ => lost(),
+                })?;
+            let answer: FetchAnswer = serde_json::from_value(answer.ok_or_else(lost)?).map_err(|_| lost())?;
+            let busy = !answer.ok && answer.why.as_deref() == Some("busy");
+            if !busy || left == 0 || !self.pause(self.pace.retry) {
+                return Ok((reader, answer));
+            }
+            left -= 1;
+        }
+    }
+
     /// Ask the owner, take the bundle into a file and let git fetch it into this
     /// computer's own ref for it.
     #[allow(clippy::too_many_arguments)]
@@ -226,17 +288,10 @@ impl Inner {
             w: workspace.to_string(),
             sid: shared.sid.clone(),
             have: have_ids(&project.root, 64),
+            wait: true,
         };
-        let stream = self
-            .link
-            .open_stream(&owner, &ask)
-            .map_err(|error| anyhow!("{error}"))?;
-        let Stream { mut reader, writer } = stream;
-        // Nothing more is asked.
-        let _ = writer.finish();
+        let (mut reader, answer) = self.ask_owner(&owner, &ask, &shared.branch)?;
         let lost = || anyhow!("The connection was lost while the branch was on its way.");
-        let answer = reader.read_frame().map_err(|_| lost())?.ok_or_else(lost)?;
-        let answer: FetchAnswer = serde_json::from_value(answer).map_err(|_| lost())?;
         if !answer.ok {
             bail!("{}", refusal(answer.why.as_deref(), &shared.branch));
         }
@@ -264,7 +319,7 @@ impl Inner {
                 break;
             }
             if started.elapsed() > self.pace.transfer {
-                bail!("{} took too long to arrive and was given up. Try again.", shared.branch);
+                bail!("{}", too_long(&shared.branch));
             }
             got += n as u64;
             // Not one byte more than was announced, whatever the other side sends.
@@ -308,7 +363,12 @@ impl Inner {
             .name("argus-team-send".to_string())
             .spawn(move || {
                 let Stream { reader, mut writer } = stream;
-                let sent = match inner.bundle_for(&*host, from, header) {
+                // Git can write for minutes. An asker that knows the word is told meanwhile
+                // that the answer comes; any other gets the answer alone.
+                let knows = header.get("wait").and_then(Value::as_bool) == Some(true);
+                let tell = knows.then_some(inner.pace.wait);
+                let bundled = writer.while_working(tell, || inner.bundle_for(&*host, from, header));
+                let sent = match bundled {
                     Err(why) => writer.write_frame(&FetchAnswer {
                         ok: false,
                         why: Some(why.to_string()),
@@ -351,40 +411,45 @@ impl Inner {
         if ask.t != "fetch" || ask.have.len() > HAVE_MAX || !ask.have.iter().all(|id| is_commit_id(id)) {
             return Err("failed");
         }
-        let (shared, project_id) = {
-            let st = self.state();
-            let space = st.spaces.get(&ask.w).ok_or("not_shared")?;
-            // Only a participant or the admin of this workspace gets code, and only from
-            // a member that may share.
-            let role = space
-                .members
-                .get(&from)
-                .filter(|member| !member.left)
-                .map(|member| member.role.as_str());
-            if !matches!(role, Some(PARTICIPANT | ADMIN)) || !space.takes_part() || from == space.me {
-                return Err("not_shared");
-            }
-            let me = space.me.hex();
-            let shared = space.shared.iter().find(|s| s.member == me && s.sid == ask.sid);
-            (shared.cloned().ok_or("not_shared")?, space.rec.project_id.clone())
-        };
-        let mut slot = Slot::take(self).ok_or("busy")?;
+        let (shared, project_id) = self.offered(&from, &ask)?;
+        let mut slot = Slot::outgoing(self).ok_or("busy")?;
         let project = Inner::project(host, &project_id).map_err(|_| "failed")?;
         // `bundle_create` writes the file itself, and only one that is not there yet.
         let path = new_path(&self.data_dir, "out").map_err(|_| "failed")?;
-        if !enough_room(&self.data_dir, BUNDLE_MAX) {
+        // The bundles that are written at the same moment do not fill the disk yet.
+        let together = self.serving.load(SeqCst).max(1) as u64;
+        if !enough_room(&self.data_dir, BUNDLE_MAX.saturating_mul(together)) {
             return Err("failed");
         }
         slot.file = Some(path.clone());
+        #[cfg(test)]
+        std::thread::sleep(self.pace.slow_bundle);
         let bundled = bundle_create(&project.root, &shared.branch, &ask.have, &path, BUNDLE_MAX);
         let bundled = bundled.map_err(|error| match format!("{error}").contains("too large") {
             true => "too_large",
             false => "failed",
         })?;
+        // Git took its time: is it still on offer, and to this member?
+        let (shared, _) = self.offered(&from, &ask)?;
         // Only the commit the owner looked at when sharing leaves this computer.
         if bundled.head != shared.head {
             return Err("moved");
         }
         Ok((slot, bundled.head, bundled.bytes))
+    }
+
+    /// The offer `ask` names and its project, when `from` may have it: only a participant or
+    /// the admin of this workspace gets code, and only from a member that may share.
+    fn offered(&self, from: &Fingerprint, ask: &Fetch) -> Result<(SharedRec, String), &'static str> {
+        let st = self.state();
+        let space = st.spaces.get(&ask.w).ok_or("not_shared")?;
+        let member = space.members.get(from).filter(|member| !member.left);
+        let role = member.map(|member| member.role.as_str());
+        if !matches!(role, Some(PARTICIPANT | ADMIN)) || !space.takes_part() || *from == space.me {
+            return Err("not_shared");
+        }
+        let me = space.me.hex();
+        let shared = space.shared.iter().find(|s| s.member == me && s.sid == ask.sid);
+        Ok((shared.cloned().ok_or("not_shared")?, space.rec.project_id.clone()))
     }
 }

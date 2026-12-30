@@ -163,6 +163,17 @@ pub fn composer(
     actions: Vec<AnyElement>,
     p: &Palette,
 ) -> AnyElement {
+    composer_saying(input, note.map(IntoElement::into_any_element), left, actions, p)
+}
+
+/// [`composer`] whose note is more than a quiet line: words in another colour, or with a button.
+pub fn composer_saying(
+    input: &Entity<TextareaState>,
+    note: Option<AnyElement>,
+    left: Vec<AnyElement>,
+    actions: Vec<AnyElement>,
+    p: &Palette,
+) -> AnyElement {
     column(boxed(text_area(input).into_any_element(), note, left, actions, p)).into_any_element()
 }
 
@@ -187,7 +198,7 @@ pub fn composer_with(
         .into_any_element();
     let accent = p.accent;
     column(
-        boxed(area, note, left, actions, p)
+        boxed(area, note.map(IntoElement::into_any_element), left, actions, p)
             .drag_over::<ExternalPaths>(move |style, _, _, _| style.border_color(accent))
             .on_drag_move(point_again)
             .on_drop(move |files: &ExternalPaths, window, cx| on_drop(files.paths(), window, cx)),
@@ -206,7 +217,7 @@ fn point_again(files: &DragMoveEvent<ExternalPaths>, window: &mut Window, cx: &m
 
 fn boxed(
     area: AnyElement,
-    note: Option<SharedString>,
+    note: Option<AnyElement>,
     left: Vec<AnyElement>,
     actions: Vec<AnyElement>,
     p: &Palette,

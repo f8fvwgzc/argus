@@ -29,14 +29,21 @@ mod agents;
 pub mod bundle;
 pub mod checkout;
 mod codex;
+pub mod commit;
 mod git;
+pub mod lane;
+pub mod live;
 mod lock;
+mod place;
 mod projects;
+pub mod publish;
+pub mod quiet;
 mod review;
 mod rollout;
 mod series;
 pub mod services;
 mod sessions;
+mod standing;
 mod stored;
 mod util;
 
@@ -44,10 +51,12 @@ pub use codex::{
     compact_limit, has_own_settings, model_reviews, own_model, own_model_provider, project_starts_graph_tools,
     provider_key, starts_graph_tools, trusted_by, trusts, COMPACT_LIMIT,
 };
+pub use commit::inside;
 pub use lock::writer_locked;
 pub use series::usage_series;
 pub use services::Service;
 pub use sessions::client_of;
+pub use standing::{standing, Standing};
 pub use stored::{NoShelf, Shelf, Stored, NAME_MAX, SERVICE_NAME_MAX};
 pub use util::one_line;
 
@@ -55,6 +64,8 @@ use actions::{Hands, Step};
 use anyhow::{anyhow, bail, Result};
 use argus_core::programs::find_program;
 use argus_core::terminal;
+pub use git::normalize_remote;
+use place::{Place, CHANGED};
 use projects::{Project, Resolved, Snapshot};
 use rollout::{feed, Trace};
 use serde_json::{json, Value};
@@ -344,11 +355,7 @@ impl Projects {
         let Some(_taken) = Taken::take(&self.taken, &dir) else {
             bail!("the step before is not done yet in this worktree, wait for it");
         };
-        let now = now_ms();
-        let chat = sessions.iter().any(|s| {
-            let at = project.worktree_of(&s.summary.cwd);
-            s.client() == "argus" && s.at_work(now) && at.is_some_and(|w| Path::new(&w.entry.path) == dir)
-        });
+        let chat = chats_at_work(&sessions).any(|s| chat_works_in(s, Some(project), &dir));
         if let Some(who) = chat.then(|| "a chat".to_string()).or_else(|| busy(&dir)) {
             bail!("{who} is at work in this worktree: wait until that is done, or stop it first");
         }
@@ -367,6 +374,19 @@ impl Projects {
         }
         let done = done?;
         Ok(json!({ "ok": true, "text": done.text, "url": done.url }))
+    }
+
+    /// Whether a chat of Argus is at work in the checkout `dir` right now, as [`Projects::act`]
+    /// asks before a step there.
+    pub fn chat_in(&self, ctx: &Context, dir: &Path) -> bool {
+        let home = home_of(ctx);
+        let sessions = self.sessions(home);
+        let chats: Vec<&Session> = chats_at_work(&sessions).collect();
+        if chats.is_empty() {
+            return false;
+        }
+        let snap = self.snapshot(home, ctx, &sessions, SNAPSHOT_TTL);
+        chats.iter().any(|s| chat_works_in(s, snap.project_of(s), dir))
     }
 
     /// Every project whose folder exists.
@@ -644,7 +664,9 @@ impl Projects {
         Ok(json!({ "head": head, "commits": commits, "wip": wip }))
     }
 
-    /// The worktree `path` of project `id`, as git names it.
+    /// The worktree `path` of project `id`, as git names it. Refused when the file `.git` in it
+    /// leads to another repository than the project's: whoever works there can write it, and a
+    /// step would start what the settings of that one name.
     fn worktree(
         &self,
         home: &Path,
@@ -659,6 +681,10 @@ impl Projects {
             let project = snap.project(id).ok_or_else(|| anyhow!("no such project: {id}"))?;
             if let Some(found) = project.worktree(path).filter(|w| !w.missing) {
                 let dir = PathBuf::from(&found.entry.path);
+                // One that the user moved has no note of the new place, and git finds its way.
+                if Place::known(Path::new(&project.root), &dir).is_ok_and(|place| !place.points_back()) {
+                    bail!("{CHANGED}");
+                }
                 return Ok((sessions, snap, dir));
             }
             // Git says why it takes a folder for no repository: that may belong
@@ -856,6 +882,22 @@ impl Projects {
             .collect();
         json!({ "at": now / 1000, "sessions": rows })
     }
+}
+
+/// The chats of Argus that have a turn going on.
+fn chats_at_work(sessions: &[Session]) -> impl Iterator<Item = &Session> {
+    let now = now_ms();
+    sessions.iter().filter(move |s| s.client() == "argus" && s.at_work(now))
+}
+
+/// Whether the checkout that the chat `s` of `project` works in is `dir`: its folder is in there,
+/// and in no other checkout that lies deeper. `dir` itself is in no list yet when it was made a
+/// moment ago.
+fn chat_works_in(s: &Session, project: Option<&Project>, dir: &Path) -> bool {
+    let (dir, cwd) = (canonical_root(dir), canonical_root(Path::new(&s.summary.cwd)));
+    let known = project.and_then(|project| project.worktree_of(&s.summary.cwd));
+    let known = known.map(|at| canonical_root(Path::new(&at.entry.path)));
+    cwd.starts_with(&dir) && known.is_none_or(|at| at == dir || !at.starts_with(&dir))
 }
 
 /// Per-project numbers from its sessions.

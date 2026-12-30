@@ -20,10 +20,11 @@
 #                     running daemon or of its start at login, at first any folder;
 #                     --workspace / allows any again)
 #   --force           replace an openai_base_url that points somewhere else
-#   --purge           with --uninstall: also delete ~/.argus and ~/.lge (graphs, usage log, the
-#                     issues and reviews, the worktrees of chats and issues), the outputs of commands
-#                     that Argus kept and the pictures pasted into chats. Worktrees with work that is
-#                     not committed stay, and the script names them
+#   --purge           with --uninstall: also delete ~/.argus and ~/.lge (graphs, usage log, issues,
+#                     reviews and workspaces, the worktrees of chats and issues and the copies of
+#                     workspace branches), the outputs of commands that Argus kept and the pictures
+#                     pasted into chats. Worktrees and copies with work that is not committed stay,
+#                     and the script names them
 #
 # A LaunchAgent installed earlier (--autostart), lge's too, is kept, with this run's port.
 # To go back to lge:  argus daemon uninstall; argus daemon stop
@@ -210,8 +211,9 @@ with open(path, "w", encoding="utf-8", newline="") as f:
 PY
 }
 
-# The worktrees that Argus made for chats and issues and that hold work which is nowhere else, one a
-# line: changes that are not committed, or commits on no branch. One git cannot read counts as well.
+# The worktrees that Argus made for chats and issues, and the copies of workspace branches, that hold
+# work which is nowhere else, one a line: changes that are not committed, or commits on no branch. One
+# git cannot read counts as well.
 unsaved_worktrees() {
   local DIR
   for DIR in "$DATA"/worktrees/*/*/; do

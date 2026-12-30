@@ -1,0 +1,66 @@
+{
+  "now": "2026-12-29T10:45:00Z",
+  "last_seq": 3,
+  "posts": [
+    {
+      "seq": 1,
+      "id": "p_5d17c0be94a2_1",
+      "at": "2026-12-29T09:02:00Z",
+      "kind": "joined",
+      "text": "Bat joined.",
+      "author": {
+        "member": "5d17c0be94a2386f71e5d3084bc9a6f2e80d47b1365c92fa0e8b7d4163c5f29a",
+        "name": "Bat",
+        "kind": "argus",
+        "agent": null,
+        "me": true
+      },
+      "refs": {},
+      "mentions": [],
+      "branches": [],
+      "chain": 0
+    },
+    {
+      "seq": 2,
+      "id": "p_5d17c0be94a2_2",
+      "at": "2026-12-29T09:10:00Z",
+      "kind": "say",
+      "text": "Welcome. I begin with #fix-login.",
+      "author": {
+        "member": "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93",
+        "name": "Saraa",
+        "kind": "person",
+        "agent": null,
+        "me": false
+      },
+      "refs": {},
+      "mentions": [],
+      "branches": [
+        {
+          "at": 22,
+          "len": 10,
+          "id": "b_0000000000000001"
+        }
+      ],
+      "chain": 0
+    },
+    {
+      "seq": 3,
+      "id": "p_5d17c0be94a2_3",
+      "at": "2026-12-29T09:12:00Z",
+      "kind": "say",
+      "text": "Good, I read along.",
+      "author": {
+        "member": "5d17c0be94a2386f71e5d3084bc9a6f2e80d47b1365c92fa0e8b7d4163c5f29a",
+        "name": "Bat",
+        "kind": "person",
+        "agent": null,
+        "me": true
+      },
+      "refs": {},
+      "mentions": [],
+      "branches": [],
+      "chain": 0
+    }
+  ]
+}

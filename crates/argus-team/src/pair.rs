@@ -6,6 +6,10 @@
 //! to the right computer and only inside the encrypted link. A right code does not admit
 //! anybody: it makes a request that waits for the admin's click.
 //!
+//! An invite can be for several computers and stay open longer ([`Terms`]), and it can carry
+//! the role its computers get. Then the click is made beforehand: the request names that
+//! role, and the layer above decides it at once, in the way of the click.
+//!
 //! Everything here is kept in memory only. Nothing here does I/O; the clock is handed in.
 
 use std::{
@@ -26,10 +30,11 @@ use crate::{
 pub const PREFIX: &str = "argus-team:";
 /// The characters of a code.
 pub const CODE_CHARS: usize = 6;
-/// How long an invite stays open.
+/// How long an invite stays open unless its [`Terms`] say otherwise.
 pub const INVITE_LIFE: Duration = Duration::from_secs(600);
-/// This many wrong codes void an invite.
-pub const WRONG_CODES: u32 = 5;
+/// This many wrong codes void an invite, from all computers together. One computer is
+/// locked out long before ([`ADDRESS_FAILURES`]), so a team's typing errors do not end it.
+pub const WRONG_CODES: u32 = 20;
 /// This many failures from one address inside [`FAILURE_WINDOW`] lock the address.
 pub const ADDRESS_FAILURES: usize = 5;
 pub const FAILURE_WINDOW: Duration = Duration::from_secs(60);
@@ -339,14 +344,41 @@ fn is_direction_mark(c: char) -> bool {
         | '\u{2060}'..='\u{2069}' | '\u{feff}')
 }
 
+/// What an invite allows. The default is an invite for one person.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Terms {
+    /// How many computers may come in with it. One that comes back does not count again.
+    pub uses: u32,
+    /// How long it stays open.
+    pub life: Duration,
+    /// The role its computers get without the admin's click, in the words of the layer
+    /// above. `None`: every request waits for the admin.
+    pub admit: Option<String>,
+}
+
+impl Default for Terms {
+    fn default() -> Terms {
+        Terms {
+            uses: 1,
+            life: INVITE_LIFE,
+            admit: None,
+        }
+    }
+}
+
 /// What the host's person gets after the click on Invite.
 #[derive(Clone)]
 pub struct Invite {
-    /// The link text. It is given out once, here.
+    /// The link text.
     pub link: String,
     /// The code, to be told apart from the link.
     pub code: String,
     pub expires_at: SystemTime,
+    /// See [`Terms::uses`].
+    pub uses: u32,
+    pub uses_left: u32,
+    /// See [`Terms::admit`].
+    pub admit: Option<String>,
 }
 
 impl fmt::Debug for Invite {
@@ -354,6 +386,19 @@ impl fmt::Debug for Invite {
         // The link and the code are never printed.
         f.debug_struct("Invite").finish_non_exhaustive()
     }
+}
+
+/// What can be told of an open invite again and again. The link and the code are given again
+/// only when the host's person asks for them ([`Pairing::shown`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InviteState {
+    pub expires_at: SystemTime,
+    /// For how many computers it was made.
+    pub uses: u32,
+    /// How many more computers may come in with it.
+    pub uses_left: u32,
+    /// See [`Terms::admit`].
+    pub admit: Option<String>,
 }
 
 /// A computer that gave the right code and waits for the admin.
@@ -369,6 +414,8 @@ pub struct JoinRequest {
     /// The UDP port the joiner's link listens on.
     pub port: u16,
     pub asked_at: SystemTime,
+    /// The role the invite it came with lets it in with, without a click ([`Terms::admit`]).
+    pub admit: Option<String>,
 }
 
 impl fmt::Debug for JoinRequest {
@@ -404,10 +451,18 @@ impl fmt::Debug for JoinDecision {
 struct OpenInvite {
     id: InviteId,
     code: [u8; CODE_CHARS],
+    /// The code as its person reads it, and the link text.
+    typed: String,
+    link: String,
     workspace_id: String,
     expires: Instant,
     expires_at: SystemTime,
     wrong: u32,
+    uses: u32,
+    uses_left: u32,
+    /// The computers that gave its code. One that comes back uses up nothing.
+    used_by: Vec<Fingerprint>,
+    admit: Option<String>,
 }
 
 enum RequestState {
@@ -432,6 +487,9 @@ struct Failures {
 #[derive(Default)]
 pub struct Pairing {
     invites: Vec<OpenInvite>,
+    /// Those whose last place was taken: closed for everybody. One opens again when a computer
+    /// it let in goes before its time is over.
+    full: Vec<OpenInvite>,
     requests: Vec<Request>,
     failures: HashMap<IpAddr, Failures>,
 }
@@ -447,32 +505,61 @@ pub struct Verdict {
 impl Pairing {
     /// Opens an invite for a workspace. An older open invite of that workspace is void.
     /// Returns the invite id, the code and when it ends.
-    pub fn open(&mut self, workspace_id: &str, now: Instant) -> (InviteId, String, SystemTime) {
+    pub fn open(&mut self, workspace_id: &str, terms: &Terms, now: Instant) -> (InviteId, String, SystemTime) {
         self.prune(now);
-        self.invites.retain(|invite| invite.workspace_id != workspace_id);
+        self.close(workspace_id);
         let (id, code) = (InviteId::fresh(), fresh_code());
-        let expires_at = SystemTime::now() + INVITE_LIFE;
+        let expires_at = SystemTime::now() + terms.life;
         self.invites.push(OpenInvite {
             id,
             code: read_code(&code).expect("a fresh code is a code"),
             workspace_id: workspace_id.to_string(),
-            expires: now + INVITE_LIFE,
+            expires: now + terms.life,
             expires_at,
+            typed: code.clone(),
+            link: String::new(),
             wrong: 0,
+            uses: terms.uses.max(1),
+            uses_left: terms.uses.max(1),
+            used_by: Vec::new(),
+            admit: terms.admit.clone(),
         });
         (id, code, expires_at)
+    }
+
+    /// Keeps the link text of the invite `id`, for [`Pairing::shown`].
+    pub fn note_link(&mut self, id: &InviteId, link: &str) {
+        if let Some(invite) = self.invites.iter_mut().find(|invite| invite.id.same(id)) {
+            invite.link = link.to_string();
+        }
+    }
+
+    /// The workspace's open invite with its link and its code, for the person who made it.
+    pub fn shown(&mut self, workspace_id: &str, now: Instant) -> Option<Invite> {
+        self.prune(now);
+        let invite = self.invites.iter().find(|invite| invite.workspace_id == workspace_id)?;
+        Some(Invite {
+            link: invite.link.clone(),
+            code: invite.typed.clone(),
+            expires_at: invite.expires_at,
+            uses: invite.uses,
+            uses_left: invite.uses_left,
+            admit: invite.admit.clone(),
+        })
     }
 
     /// Closes the workspace's open invite. True when there was one.
     pub fn close(&mut self, workspace_id: &str) -> bool {
         let before = self.invites.len();
         self.invites.retain(|invite| invite.workspace_id != workspace_id);
+        self.full.retain(|invite| invite.workspace_id != workspace_id);
         self.invites.len() != before
     }
 
     /// Closes every open invite (the link went off: the address in them may not hold).
     pub fn close_all(&mut self) {
         self.invites.clear();
+        self.full.clear();
     }
 
     /// Forgets everything about a workspace.
@@ -482,13 +569,42 @@ impl Pairing {
             .retain(|request| request.public.workspace_id != workspace_id);
     }
 
-    /// When the workspace's open invite ends, if it has one.
-    pub fn open_until(&mut self, workspace_id: &str, now: Instant) -> Option<SystemTime> {
+    /// Forgets the answer a computer got for a workspace: it is off the list again, by its
+    /// own word or by the admin's, and a "joined" of before would lead it to a closed door.
+    /// A request that still waits stays: that one is the admin's to decide. Its place in the
+    /// invite is free again, also when it was the last one.
+    pub fn forget_answer(&mut self, workspace_id: &str, fingerprint: &Fingerprint) {
+        let let_in = |invite: &OpenInvite| invite.workspace_id == workspace_id && invite.used_by.contains(fingerprint);
+        if let Some(at) = self.full.iter().position(let_in) {
+            self.invites.push(self.full.remove(at));
+        }
+        for invite in self
+            .invites
+            .iter_mut()
+            .filter(|invite| invite.workspace_id == workspace_id)
+        {
+            if invite.used_by.contains(fingerprint) {
+                invite.used_by.retain(|used| used != fingerprint);
+                invite.uses_left += 1;
+            }
+        }
+        self.requests.retain(|request| {
+            matches!(request.state, RequestState::Waiting)
+                || request.public.workspace_id != workspace_id
+                || request.public.fingerprint != *fingerprint
+        });
+    }
+
+    /// How the workspace's open invite stands, if it has one.
+    pub fn open_now(&mut self, workspace_id: &str, now: Instant) -> Option<InviteState> {
         self.prune(now);
-        self.invites
-            .iter()
-            .find(|invite| invite.workspace_id == workspace_id)
-            .map(|invite| invite.expires_at)
+        let invite = self.invites.iter().find(|invite| invite.workspace_id == workspace_id)?;
+        Some(InviteState {
+            expires_at: invite.expires_at,
+            uses: invite.uses,
+            uses_left: invite.uses_left,
+            admit: invite.admit.clone(),
+        })
     }
 
     /// True while any invite is open. Only then does a stranger get a hearing.
@@ -498,7 +614,7 @@ impl Pairing {
     }
 
     /// True when this certificate has a request that waits or was decided: it may come back
-    /// and ask although the invite is used up.
+    /// and ask although no invite is open any more.
     pub fn knows(&mut self, fingerprint: &Fingerprint, now: Instant) -> bool {
         self.prune(now);
         self.requests
@@ -617,7 +733,7 @@ impl Pairing {
         };
 
         // A computer that is known for this invite gets the state of its request, whatever
-        // else it sent: the invite itself is used up.
+        // else it sent: it asks a second time, or the invite is used up.
         if let Some(request) = self
             .requests
             .iter()
@@ -667,19 +783,19 @@ impl Pairing {
             };
         }
 
-        // One use: the invite is gone whatever the admin decides.
-        let invite = self.invites.remove(index);
         if self.requests.len() >= MAX_REQUESTS {
             self.requests.remove(0);
         }
+        let invite = &mut self.invites[index];
         let public = JoinRequest {
             id: format!("j_{}", hex(&random::<8>())),
-            workspace_id: invite.workspace_id,
+            workspace_id: invite.workspace_id.clone(),
             name: clean_name(name, NAME_CHARS),
             fingerprint,
             address,
             port,
             asked_at: SystemTime::now(),
+            admit: invite.admit.clone(),
         };
         self.requests.push(Request {
             public: public.clone(),
@@ -687,6 +803,14 @@ impl Pairing {
             state: RequestState::Waiting,
             until: now + REQUEST_LIFE,
         });
+        // One use less, whatever the admin decides. After the last one the invite is closed.
+        if !invite.used_by.contains(&fingerprint) {
+            invite.used_by.push(fingerprint);
+            invite.uses_left -= 1;
+        }
+        if invite.uses_left == 0 {
+            self.full.push(self.invites.remove(index));
+        }
         Verdict {
             answer: Some(GuestAnswer::Waiting),
             request: Some(public),
@@ -694,7 +818,12 @@ impl Pairing {
     }
 
     fn prune(&mut self, now: Instant) {
-        self.invites.retain(|invite| invite.expires > now);
+        // The time on the wall too: `Instant` stands still while a computer sleeps, and an
+        // invite must not be open longer than its person was told.
+        let clock = SystemTime::now();
+        for invites in [&mut self.invites, &mut self.full] {
+            invites.retain(|invite| invite.expires > now && invite.expires_at > clock);
+        }
         self.requests.retain(|request| request.until > now);
     }
 }
@@ -730,6 +859,11 @@ mod tests {
             name: "Bat".to_string(),
             port: 8788,
         }
+    }
+
+    /// An invite for one person.
+    fn open(pairing: &mut Pairing, workspace: &str, now: Instant) -> (InviteId, String, SystemTime) {
+        pairing.open(workspace, &Terms::default(), now)
     }
 
     fn wrong_code(code: &str) -> String {
@@ -833,9 +967,9 @@ mod tests {
         let now = Instant::now();
         let mut pairing = Pairing::default();
         assert!(!pairing.any_open(now));
-        let (invite, code, _) = pairing.open("w_1", now);
+        let (invite, code, _) = open(&mut pairing, "w_1", now);
         assert!(pairing.any_open(now));
-        assert!(pairing.open_until("w_1", now).is_some());
+        assert!(pairing.open_now("w_1", now).is_some());
 
         let bat = fingerprint(1);
         let verdict = pairing.judge(&join(&invite, &code), bat, ip("192.168.1.31"), false, now);
@@ -894,7 +1028,7 @@ mod tests {
     fn a_refusal_reaches_the_joiner() {
         let now = Instant::now();
         let mut pairing = Pairing::default();
-        let (invite, code, _) = pairing.open("w_1", now);
+        let (invite, code, _) = open(&mut pairing, "w_1", now);
         let request = pairing
             .judge(&join(&invite, &code), fingerprint(1), ip("10.0.0.5"), false, now)
             .request
@@ -906,13 +1040,13 @@ mod tests {
     }
 
     #[test]
-    fn five_wrong_codes_void_the_invite_and_lock_the_address() {
+    fn five_wrong_codes_lock_the_address_and_twenty_void_the_invite() {
         let now = Instant::now();
         let mut pairing = Pairing::default();
-        let (invite, code, _) = pairing.open("w_1", now);
+        let (invite, code, _) = open(&mut pairing, "w_1", now);
         let wrong = wrong_code(&code);
         let address = ip("192.168.1.66");
-        for tried in 1..=WRONG_CODES {
+        for tried in 1..=ADDRESS_FAILURES as u32 {
             assert!(!pairing.locked(address, now), "before try {tried}");
             let verdict = pairing.judge(&join(&invite, &wrong), fingerprint(6), address, false, now);
             assert_eq!(
@@ -923,27 +1057,170 @@ mod tests {
             );
             assert!(verdict.request.is_none());
         }
-        assert!(!pairing.any_open(now), "the invite is void");
         assert!(pairing.locked(address, now));
         assert!(
             !pairing.locked(ip("192.168.1.67"), now),
             "other addresses are not touched"
         );
-
-        // The right code no longer helps, from any address.
-        let late = pairing.judge(&join(&invite, &code), fingerprint(7), ip("192.168.1.67"), false, now);
-        assert!(late.answer.is_none() && late.request.is_none());
-
         // The lock ends after a minute.
         assert!(pairing.locked(address, now + LOCK_TIME - Duration::from_secs(1)));
         assert!(!pairing.locked(address, now + LOCK_TIME));
+
+        // One person's typing errors do not end the invite for the others.
+        assert_eq!(pairing.open_now("w_1", now).unwrap().uses_left, 1);
+        // Fifteen more, from other addresses: now it is void.
+        for tried in 6..=WRONG_CODES {
+            let address: IpAddr = Ipv4Addr::new(192, 168, 1, 100 + tried as u8).into();
+            let verdict = pairing.judge(&join(&invite, &wrong), fingerprint(6), address, false, now);
+            assert_eq!(
+                verdict.answer,
+                Some(GuestAnswer::WrongCode {
+                    left: WRONG_CODES - tried
+                })
+            );
+        }
+        assert!(!pairing.any_open(now), "the invite is void");
+        // The right code no longer helps, from any address.
+        let late = pairing.judge(&join(&invite, &code), fingerprint(7), ip("192.168.1.67"), false, now);
+        assert!(late.answer.is_none() && late.request.is_none());
+    }
+
+    #[test]
+    fn an_invite_for_a_team_lets_so_many_computers_ask() {
+        let now = Instant::now();
+        let mut pairing = Pairing::default();
+        let terms = Terms {
+            uses: 2,
+            life: Duration::from_secs(3600),
+            admit: Some("viewer".to_string()),
+        };
+        let (invite, code, expires_at) = pairing.open("w_1", &terms, now);
+        let stands = InviteState {
+            expires_at,
+            uses: 2,
+            uses_left: 2,
+            admit: Some("viewer".to_string()),
+        };
+        assert_eq!(pairing.open_now("w_1", now), Some(stands));
+
+        let from = |n: u8| -> IpAddr { Ipv4Addr::new(192, 168, 1, n).into() };
+        let first = pairing.judge(&join(&invite, &code), fingerprint(1), from(31), false, now);
+        assert_eq!(first.request.unwrap().admit.as_deref(), Some("viewer"));
+        assert_eq!(pairing.open_now("w_1", now).unwrap().uses_left, 1);
+        // The same computer once more: no second request, and no place used up.
+        let again = pairing.judge(&join(&invite, &code), fingerprint(1), from(31), false, now);
+        assert_eq!(again.answer, Some(GuestAnswer::Waiting));
+        assert!(again.request.is_none());
+        assert_eq!(pairing.open_now("w_1", now).unwrap().uses_left, 1);
+
+        // It stays open for its hour, longer than an invite for one person.
+        let later = now + INVITE_LIFE + Duration::from_secs(1);
+        let second = pairing.judge(&join(&invite, &code), fingerprint(2), from(32), false, later);
+        assert!(second.request.is_some());
+        assert_eq!(pairing.open_now("w_1", later), None, "the last one closed it");
+        let third = pairing.judge(&join(&invite, &code), fingerprint(3), from(33), false, later);
+        assert!(third.answer.is_none() && third.request.is_none());
+        assert_eq!(pairing.waiting(later).len(), 2);
+
+        // A request keeps the role of its own invite: a later invite changes nothing in it.
+        let plain = open(&mut pairing, "w_1", later);
+        let fourth = pairing.judge(&join(&plain.0, &plain.1), fingerprint(4), from(34), false, later);
+        assert_eq!(fourth.request.unwrap().admit, None);
+        let roles: Vec<Option<String>> = pairing.waiting(later).into_iter().map(|r| r.admit).collect();
+        assert_eq!(roles, [Some("viewer".to_string()), Some("viewer".to_string()), None]);
+    }
+
+    #[test]
+    fn an_invite_ends_by_the_clock_on_the_wall_too() {
+        let now = Instant::now();
+        let mut pairing = Pairing::default();
+        open(&mut pairing, "w_1", now);
+        // The computer slept: the wall clock went on, and the running clock stood still.
+        pairing.invites[0].expires_at = SystemTime::now() - Duration::from_secs(1);
+        assert!(!pairing.any_open(now));
+        assert_eq!(pairing.open_now("w_1", now), None);
+    }
+
+    #[test]
+    fn a_computer_that_is_off_the_list_can_ask_again() {
+        let now = Instant::now();
+        let mut pairing = Pairing::default();
+        let terms = Terms {
+            uses: 2,
+            ..Terms::default()
+        };
+        let (invite, code, _) = pairing.open("w_1", &terms, now);
+        let (bat, tomo, address) = (fingerprint(1), fingerprint(2), ip("192.168.1.31"));
+        let ask = join(&invite, &code);
+        let admitted = |pairing: &mut Pairing, member: Fingerprint| {
+            let request = pairing.judge(&ask, member, address, false, now).request.unwrap();
+            let data = json!({"w": "w_1"});
+            pairing.decide(&request.id, JoinDecision::Admit { data }, now).unwrap();
+        };
+        admitted(&mut pairing, bat);
+        let known = pairing.judge(&ask, bat, address, false, now);
+        assert!(matches!(known.answer, Some(GuestAnswer::Joined { .. })));
+
+        // Another workspace or another computer: this answer stays.
+        pairing.forget_answer("w_2", &bat);
+        pairing.forget_answer("w_1", &tomo);
+        assert!(pairing.knows(&bat, now));
+        // Off the list: the old "joined" is not told again. The invite is still open, and
+        // the way back in uses up no place of the others.
+        pairing.forget_answer("w_1", &bat);
+        assert!(!pairing.knows(&bat, now));
+        let back = pairing.judge(&ask, bat, address, false, now);
+        assert_eq!(back.answer, Some(GuestAnswer::Waiting));
+        assert!(back.request.is_some());
+        assert_eq!(pairing.open_now("w_1", now).unwrap().uses_left, 1);
+
+        // A request that waits is the admin's to decide and is not forgotten.
+        pairing.forget_answer("w_1", &bat);
+        assert_eq!(pairing.waiting(now).len(), 1);
+    }
+
+    #[test]
+    fn the_last_place_of_an_invite_is_free_again_when_its_computer_goes() {
+        let now = Instant::now();
+        let mut pairing = Pairing::default();
+        let (invite, code, _) = open(&mut pairing, "w_1", now);
+        let (bat, tomo, address) = (fingerprint(1), fingerprint(2), ip("192.168.1.31"));
+        let ask = join(&invite, &code);
+        let request = pairing.judge(&ask, bat, address, false, now).request.unwrap();
+        let data = json!({"w": "w_1"});
+        pairing.decide(&request.id, JoinDecision::Admit { data }, now).unwrap();
+        // Used up: it is closed, and nobody else learns that it was there.
+        assert!(!pairing.any_open(now) && pairing.shown("w_1", now).is_none());
+        assert_eq!(pairing.judge(&ask, tomo, address, true, now).answer, None);
+
+        // It picked the wrong project and went: the same link lets it in again.
+        pairing.forget_answer("w_1", &tomo);
+        assert!(!pairing.any_open(now), "somebody else's goodbye opens nothing");
+        pairing.forget_answer("w_1", &bat);
+        assert_eq!(pairing.open_now("w_1", now).unwrap().uses_left, 1);
+        assert!(pairing.judge(&ask, bat, address, false, now).request.is_some());
+        assert!(!pairing.any_open(now));
+
+        // Closed by the admin it stays closed.
+        let request = pairing.waiting(now).remove(0);
+        pairing.decide(&request.id, JoinDecision::Refuse, now).unwrap();
+        pairing.close("w_1");
+        pairing.forget_answer("w_1", &bat);
+        assert!(!pairing.any_open(now));
+        // And so it does after its time.
+        let (invite, code, _) = open(&mut pairing, "w_1", now);
+        pairing.judge(&join(&invite, &code), tomo, address, true, now);
+        let late = now + INVITE_LIFE;
+        assert!(!pairing.any_open(late));
+        pairing.forget_answer("w_1", &tomo);
+        assert!(!pairing.any_open(late));
     }
 
     #[test]
     fn a_wrong_code_counts_only_with_a_right_invite_id() {
         let now = Instant::now();
         let mut pairing = Pairing::default();
-        let (invite, code, _) = pairing.open("w_1", now);
+        let (invite, code, _) = open(&mut pairing, "w_1", now);
         // A neighbour without the link guesses invite ids: the invite is not used up, and
         // the answer is silence, the same as when no invite is open.
         let guess = InviteId([3; 16]);
@@ -991,18 +1268,18 @@ mod tests {
         let mut pairing = Pairing::default();
         let address = ip("192.168.1.40");
         let guess = InviteId([3; 16]);
-        pairing.open("w_1", now);
+        open(&mut pairing, "w_1", now);
         for _ in 0..30 {
             pairing.judge(&join(&guess, "AAAAAA"), fingerprint(4), address, true, now);
         }
         assert!(!pairing.locked(address, now));
         // A member's wrong codes still void the invite it has the link of.
-        let (invite, code, _) = pairing.open("w_2", now);
+        let (invite, code, _) = open(&mut pairing, "w_2", now);
         let wrong = wrong_code(&code);
         for _ in 0..WRONG_CODES {
             pairing.judge(&join(&invite, &wrong), fingerprint(4), address, true, now);
         }
-        assert!(pairing.open_until("w_2", now).is_none());
+        assert!(pairing.open_now("w_2", now).is_none());
         assert!(!pairing.locked(address, now));
     }
 
@@ -1010,8 +1287,8 @@ mod tests {
     fn an_invite_ends_after_ten_minutes_and_a_new_one_voids_the_old() {
         let now = Instant::now();
         let mut pairing = Pairing::default();
-        let (old, old_code, _) = pairing.open("w_1", now);
-        let (new, new_code, _) = pairing.open("w_1", now);
+        let (old, old_code, _) = open(&mut pairing, "w_1", now);
+        let (new, new_code, _) = open(&mut pairing, "w_1", now);
         assert!(pairing
             .judge(&join(&old, &old_code), fingerprint(1), ip("10.0.0.1"), false, now)
             .answer
@@ -1025,7 +1302,7 @@ mod tests {
             .is_none());
 
         // Closing by hand.
-        let (third, third_code, _) = pairing.open("w_1", late);
+        let (third, third_code, _) = open(&mut pairing, "w_1", late);
         assert!(pairing.close("w_1"));
         assert!(!pairing.close("w_1"));
         assert!(pairing
@@ -1062,6 +1339,9 @@ mod tests {
             link: link.to_text(),
             code: "ABC123".to_string(),
             expires_at: SystemTime::now(),
+            uses: 1,
+            uses_left: 1,
+            admit: None,
         };
         let printed = format!("{invite:?}");
         assert!(
@@ -1071,7 +1351,7 @@ mod tests {
 
         let now = Instant::now();
         let mut pairing = Pairing::default();
-        let (invite, code, _) = pairing.open("w_1", now);
+        let (invite, code, _) = open(&mut pairing, "w_1", now);
         let ask = join(&invite, &code);
         let printed = format!("{ask:?}");
         assert!(

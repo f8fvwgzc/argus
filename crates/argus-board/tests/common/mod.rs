@@ -149,6 +149,10 @@ impl Host for TestHost {
         self.dir.join("codex-home")
     }
 
+    fn home(&self) -> Option<PathBuf> {
+        Some(self.dir.join("home"))
+    }
+
     fn providers(&self) -> &Providers {
         &self.providers
     }

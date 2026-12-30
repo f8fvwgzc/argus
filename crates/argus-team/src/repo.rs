@@ -3,6 +3,9 @@
 //! here only reads. An id from another computer is checked before git sees it.
 
 use crate::host::{Worktree, CHANGED_FILES};
+use crate::look::FolderSeen;
+use crate::records::RemoteRec;
+use crate::team::tree_name;
 use crate::text::clean_path;
 use argus_core::process::{own_group, Collected};
 use argus_core::programs::clean_env;
@@ -61,6 +64,57 @@ pub fn root_commit(root: &Path) -> Option<String> {
     listed.lines().filter(|id| is_commit_id(id)).min().map(str::to_string)
 }
 
+/// Every commit the history of the repository in `root` began with, on any of its branches.
+pub(crate) fn root_commits(root: &Path) -> Vec<String> {
+    let listed = git(root, &["rev-list", "--max-parents=0", "--all"], WALK).unwrap_or_default();
+    listed
+        .lines()
+        .filter(|id| is_commit_id(id))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Where the branches of the repository in `root` are pushed to: `origin`, or its only remote.
+/// The address is without a user name or password.
+pub(crate) fn remote_of(root: &Path) -> Option<RemoteRec> {
+    let listed = git(root, &["remote"], LOOK)?;
+    let names: Vec<&str> = listed.lines().collect();
+    let name = match names.as_slice() {
+        [one] => *one,
+        names => *names.iter().find(|name| **name == "origin")?,
+    };
+    let url = git(root, &["remote", "get-url", "--push", "--", name], LOOK)?;
+    Some(RemoteRec {
+        name: name.to_string(),
+        url: argus_projects::normalize_remote(&url),
+    })
+}
+
+/// The same, and `None` when git did not answer.
+pub(crate) fn remote_now(root: &Path) -> Option<Option<RemoteRec>> {
+    git(root, &["remote"], LOOK).map(|_| remote_of(root))
+}
+
+/// How the main folder of `project` stands.
+pub(crate) fn folder_seen(project: &ProjectInfo) -> FolderSeen {
+    let root = &project.root;
+    let branch = git(root, &["symbolic-ref", "--short", "--quiet", "HEAD"], LOOK).unwrap_or_default();
+    let against = project.default_branch.as_ref().map(|(_, against)| against.clone());
+    let behind = against.as_ref().and_then(|against| {
+        let range = format!("HEAD..{against}");
+        git(root, &["rev-list", "--count", "--end-of-options", &range, "--"], LOOK)?
+            .parse()
+            .ok()
+    });
+    let changed = git(root, &["status", "--porcelain", "--untracked-files=normal"], LOOK).unwrap_or_default();
+    FolderSeen {
+        branch,
+        against,
+        behind: behind.unwrap_or(0),
+        dirty: u32::try_from(changed.lines().count()).unwrap_or(u32::MAX),
+    }
+}
+
 /// Whether the history of the repository in `root` has the commit `id`: the checked-out
 /// commit builds on it, or the history of one of its branches began with it. A commit
 /// that only lies in the repository, with no branch that leads to it, does not count.
@@ -102,6 +156,24 @@ pub(crate) fn worktree_on(root: &Path, branch: &str) -> Option<String> {
     None
 }
 
+/// The worktrees of `project` by the names the others know them by: that of the folder, with a
+/// number behind it where another one has it already. Programs for agents call every worktree
+/// of a repository like the repository.
+pub(crate) fn by_name(project: &ProjectInfo) -> Vec<(String, &Path)> {
+    let mut out: Vec<(String, &Path)> = Vec::new();
+    for dir in project.worktrees.iter().take(32) {
+        let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let name = tree_name(name);
+        let is_free = |name: &String| !out.iter().any(|(known, _)| known == name);
+        let numbered = (2..).map(|n| format!("{name} ({n})"));
+        let name = std::iter::once(name.clone()).chain(numbered).find(is_free);
+        out.push((name.unwrap_or_default(), dir));
+    }
+    out
+}
+
 /// The worktrees of `project` as presence tells them: folder name, branch, head, and the
 /// names of the files git tracks that differ from the last commit, relative to the
 /// repository. Files git does not track yet count in `changed_count` and `dirty` only.
@@ -110,21 +182,21 @@ pub fn worktrees_of(project: &ProjectInfo) -> Vec<Worktree> {
         return Vec::new();
     }
     let mut out = Vec::new();
-    for dir in project.worktrees.iter().take(32) {
-        let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
+    for (name, dir) in by_name(project) {
+        let Ok(seen) = argus_projects::standing(&project.root, dir) else {
             continue;
         };
-        let Some(branch) = git(dir, &["rev-parse", "--abbrev-ref", "HEAD"], LOOK) else {
+        // Before the first commit there is nothing to tell.
+        let Some(head) = seen.head else {
             continue;
         };
-        let head = git(dir, &["rev-parse", "--verify", "--quiet", "HEAD"], LOOK).unwrap_or_default();
-        let mut changed = argus_projects::checkout::changed_files(dir);
+        let mut changed = seen.changed;
         changed.sort();
         changed.dedup();
         let changed_count = changed.len();
         // A file git does not track yet is counted and not named: its name is the choice
         // of whoever made it, an agent too, and nobody clicked to send it.
-        let mut tracked = argus_projects::checkout::changed_tracked_files(dir);
+        let mut tracked = seen.tracked;
         tracked.sort();
         tracked.dedup();
         let changed_files: Vec<String> = tracked
@@ -133,13 +205,14 @@ pub fn worktrees_of(project: &ProjectInfo) -> Vec<Worktree> {
             .take(CHANGED_FILES)
             .collect();
         out.push(Worktree {
-            name: name.to_string(),
-            // A checkout that is on no branch says `HEAD`.
-            branch: if branch == "HEAD" { String::new() } else { branch },
+            name,
+            branch: seen.branch.unwrap_or_default(),
             head: if is_commit_id(&head) { head } else { String::new() },
             dirty: changed_count > 0,
             changed_files,
             changed_count,
+            lane: None,
+            open: false,
         });
     }
     out
@@ -147,7 +220,7 @@ pub fn worktrees_of(project: &ProjectInfo) -> Vec<Worktree> {
 
 /// The bytes a user may still write on the disk that holds `dir`.
 #[cfg(unix)]
-pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
+pub fn free_bytes(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt as _;
     let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
@@ -165,7 +238,7 @@ pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn free_bytes(_dir: &Path) -> Option<u64> {
+pub fn free_bytes(_dir: &Path) -> Option<u64> {
     None
 }
 

@@ -22,6 +22,9 @@ paragraph that starts with 'For the team:'";
 pub const BLOCK_POSTS_CHARS: usize = 24_000;
 /// The most posts the first block of a conversation has.
 pub const FIRST_POSTS: usize = 30;
+/// So much of an agent's post is quoted. It answers somebody else's question at length, and
+/// every conversation about an issue would pay for all of it.
+const AGENT_CHARS: usize = 600;
 /// The most overlaps and members a block lists.
 const LIST_MAX: usize = 20;
 
@@ -67,8 +70,13 @@ pub fn fence(body: &str) -> String {
 
 /// `body` inside the fence with `word`, under the sentence of Argus.
 pub fn fence_with(word: &str, body: &str) -> String {
+    format!("{SENTENCE}\n{}", between(word, body))
+}
+
+/// `body` between the two marks with `word` alone: who asks has a sentence of its own for it.
+pub fn between(word: &str, body: &str) -> String {
     let body = safe_body(word, body);
-    format!("{SENTENCE}\n<team-{word}>\n{}\n</team-{word}>", body.trim_matches('\n'))
+    format!("<team-{word}>\n{}\n</team-{word}>", body.trim_matches('\n'))
 }
 
 /// A member as a block names it.
@@ -182,21 +190,40 @@ fn overlap_line(overlap: &OverlapLine) -> String {
     )
 }
 
-/// The newest of `posts` that fit into `chars` characters, oldest first, and how many were left out.
-fn newest(posts: &[PostLine], most: usize, chars: usize) -> (&[PostLine], usize) {
-    let mut room = chars;
-    let mut first = posts.len();
-    for (at, post) in posts.iter().enumerate().rev() {
-        // What the block writes: a line break is three characters there, and `</` one more.
-        let breaks = 2 * post.text.matches('\n').count() + post.text.matches("</").count();
-        let length = post.text.chars().count() + breaks + post.name.chars().count() + 40;
-        if length > room || posts.len() - at > most {
-            break;
-        }
-        room -= length;
-        first = at;
+/// `text`, or its beginning when it is longer than `most` characters.
+fn beginning(text: &str, most: usize) -> String {
+    match text.chars().count() > most {
+        true => text.chars().take(most).chain(['…']).collect(),
+        false => text.to_string(),
     }
-    (&posts[first..], first)
+}
+
+/// The posts of `posts` that have room in `chars` characters, at most `most`, oldest first,
+/// and how many were left out. What people wrote has the room first, the newest before the
+/// older: a talk between agents does not push it out.
+fn newest(posts: &[PostLine], most: usize, chars: usize) -> (Vec<PostLine>, usize) {
+    let mut room = chars;
+    let mut kept: Vec<(usize, PostLine)> = Vec::new();
+    for people in [true, false] {
+        let of_these = |post: &PostLine| (post.by == "person") == people;
+        for (at, post) in posts.iter().enumerate().rev().filter(|(_, post)| of_these(post)) {
+            let text = match post.by.as_str() {
+                "agent" => beginning(&post.text, AGENT_CHARS),
+                _ => post.text.clone(),
+            };
+            // What the block writes: a line break is three characters there, and `</` one more.
+            let breaks = 2 * text.matches('\n').count() + text.matches("</").count();
+            let length = text.chars().count() + breaks + post.name.chars().count() + 40;
+            if length > room || kept.len() >= most {
+                break;
+            }
+            room -= length;
+            kept.push((at, PostLine { text, ..post.clone() }));
+        }
+    }
+    kept.sort_by_key(|(at, _)| *at);
+    let left_out = posts.len() - kept.len();
+    (kept.into_iter().map(|(_, post)| post).collect(), left_out)
 }
 
 /// The TEAM block of a turn, fenced with `word`.
@@ -249,7 +276,7 @@ pub fn block(view: &View, since: Option<i64>, word: &str) -> Option<Block> {
         if left_out > 0 {
             body.push_str(&format!("({left_out} older posts are left out.)\n"));
         }
-        for post in posts {
+        for post in &posts {
             let who = who(post);
             let said = match post.kind.as_str() {
                 "say" => who,
@@ -258,11 +285,8 @@ pub fn block(view: &View, since: Option<i64>, word: &str) -> Option<Block> {
             // A line of a post never begins like the line of another one.
             let text = post.text.replace('\n', "\n  ");
             body.push_str(&format!("- {said}: {text}\n"));
-            let mut one: String = post.text.split_whitespace().collect::<Vec<_>>().join(" ");
-            if one.chars().count() > 500 {
-                one = one.chars().take(500).chain(['…']).collect();
-            }
-            plain.push(format!("{said}: {one}"));
+            let one: String = post.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            plain.push(format!("{said}: {}", beginning(&one, 500)));
             count += 1;
         }
     }
@@ -445,6 +469,39 @@ mod tests {
         let later = block(&view, Some(0), WORD).unwrap();
         assert!(later.sent.chars().count() < 30_000);
         assert!(later.sent.contains("older posts are left out"));
+    }
+
+    #[test]
+    fn long_answers_of_agents_do_not_push_out_what_people_wrote() {
+        let mut posts = vec![post(1, "Saraa", "Please keep the old totals.")];
+        posts.extend((2..60).map(|seq| PostLine {
+            by: "agent".into(),
+            agent: Some("codex".into()),
+            kind: "note".into(),
+            ..post(seq, "Tomo", &format!("{seq} {}", "word ".repeat(770)))
+        }));
+        let view = View {
+            workspace: "cart".into(),
+            members: vec![MemberLine::default()],
+            posts,
+            last_seq: 60,
+            ..View::default()
+        };
+        for since in [None, Some(0)] {
+            let sent = block(&view, since, WORD).unwrap().sent;
+            assert!(sent.contains("- Saraa: Please keep the old totals.\n"), "{sent}");
+            // The newest answers are there with their beginnings.
+            let answers: Vec<&str> = sent.lines().filter(|line| line.contains("Tomo's agent")).collect();
+            assert!(
+                answers.last().unwrap().contains(": 59 word") && answers.len() >= 29,
+                "{sent}"
+            );
+            assert!(answers
+                .iter()
+                .all(|line| line.chars().count() < AGENT_CHARS + 60 && line.ends_with('…')));
+            assert!(sent.chars().count() < BLOCK_POSTS_CHARS + 1_500);
+            assert!(sent.contains("older posts are left out.)"));
+        }
     }
 
     #[test]

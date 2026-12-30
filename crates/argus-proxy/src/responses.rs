@@ -19,6 +19,7 @@ use crate::command::{
     is_read_only, names_raw, normalise, only_reads, patch_paths, purpose, script_edits, script_plan, Purpose,
     ScriptPlan,
 };
+use crate::is_own_prompt;
 use crate::notes::behind::Edit;
 use crate::notes::{self, Did, NewOutput, Step};
 use crate::rules::{Mode, RuleId};
@@ -60,8 +61,11 @@ pub struct Seen {
     /// The same message cut to [`ROUTED_CHARS`], for the router: a task whose
     /// scope is named after its first 200 characters is routed by all of it.
     pub first_user_text: String,
-    /// The first typed message is the prompt of a run of the issue board.
-    pub board_run: bool,
+    /// The first typed message is the prompt of a run that Argus itself started: of the issue
+    /// board or for a team's workspace.
+    pub own_run: bool,
+    /// It is the prompt of a turn for a team's workspace.
+    pub workspace_turn: bool,
     /// The request carries a conversation already under way: an item other
     /// than a user, developer or system message and the tools and settings
     /// that come with one (reasoning, a tool call or its output, a compaction
@@ -341,6 +345,10 @@ fn is_a_plan_in_a_file(framed: &str) -> bool {
 /// What the user asked with the typed message `item`, whose text is `text`: its
 /// [`request_text`], without the frame that Codex or the board wrote around it.
 fn asked<'a>(item: &Value, text: &'a str) -> Cow<'a, str> {
+    // What teammates wrote is a part of it, and can have the marks of a frame in it.
+    if argus_mate::is_mate_prompt(text) {
+        return Cow::Borrowed(text);
+    }
     let request = request_text(text);
     let words = in_a_frame(item, &request).map(Cow::into_owned);
     match words.or_else(|| argus_board::message_in(&request).map(str::to_string)) {
@@ -2283,7 +2291,8 @@ pub fn inspect(body: &Value) -> Seen {
             seen.has_history = true;
         }
         if typed == 1 {
-            seen.board_run = argus_board::is_board_prompt(&text);
+            seen.own_run = is_own_prompt(&text);
+            seen.workspace_turn = argus_mate::is_mate_prompt(&text);
         }
         if seen.first_user_raw.is_empty() {
             seen.first_user_raw = text.trim().chars().take(200).collect();
@@ -2539,7 +2548,7 @@ fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Grap
                 if let Some((text, _)) = &typed_raw {
                     if let Some(brief) = crate::session::context_in(text) {
                         briefed = true;
-                        if argus_board::is_board_prompt(text) {
+                        if is_own_prompt(text) {
                             brief_tokens += argus_retrieve::budget::count(brief) as i64;
                         }
                     }

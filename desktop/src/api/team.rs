@@ -3,18 +3,24 @@
 //! not know is left alone, and a kind or a state it does not know is plain text that the views
 //! draw quietly.
 //!
-//! A **workspace** belongs to one project and is shared by the computers of one network. The
-//! engine holds the link; the app only asks the engine on this computer (`team/...` under the
-//! API prefix) and never speaks to another computer itself.
+//! A **workspace** is shared by the computers of one network: people, their agents, repositories
+//! and branches, and one chat. The engine holds the link; the app only asks the engine on this
+//! computer (`team/...` under the API prefix) and never speaks to another computer itself. The
+//! types of the repositories, the branches and the agents are in [`super::workspace`].
 //!
 //! Times are RFC 3339 texts ([`unix_of`] reads one). A member is known by the fingerprint of its
 //! device: 64 hex characters. Names, branch names and the texts of posts come from other
 //! computers: never log them, and never draw them as markdown.
 
-use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+use serde_json::{Map, Value, json};
 
 use super::client::encode_component;
 use super::models::wire;
+use super::workspace::{
+    AgentRow, Branch, BranchMention, MemberAgent, Mention, MyAgent, Paused, PullRef, Repo, RepoRow, WorkRef, agent,
+};
 
 /// A member who invites, admits and removes. One for each workspace.
 pub const ADMIN: &str = "admin";
@@ -53,6 +59,16 @@ pub mod post {
     pub const SHARED: &str = "shared";
     pub const JOINED: &str = "joined";
     pub const LEFT: &str = "left";
+    /// A branch of the workspace was made, closed or opened again.
+    pub const BRANCH: &str = "branch";
+    /// A pull request was opened, merged or closed.
+    pub const PULL: &str = "pull";
+    /// Changes of two members touch the same lines, or that is settled.
+    pub const CONFLICT: &str = "conflict";
+    /// A run of an agent ended early.
+    pub const AGENT: &str = "agent";
+    /// A repository was added, renamed or removed.
+    pub const REPO: &str = "repo";
 }
 
 /// The states of a transfer and of a request to join.
@@ -86,6 +102,9 @@ wire! {
         pub joins: Vec<JoinRequest>,
         /// What this computer asked to join.
         pub joining: Vec<Joining>,
+        /// The first name of the person, to begin a form with. An engine that knows no branches
+        /// of a workspace does not send it: [`TeamLink::is_older`].
+        pub suggested_name: Option<String>,
     }
 
     /// An address of this computer.
@@ -101,7 +120,8 @@ wire! {
     pub struct WorkspaceRow {
         pub id: String,
         pub name: String,
-        /// The project of THIS computer it belongs to.
+        /// The project of THIS computer that stands for its first repository; empty when that one
+        /// is not connected here.
         pub project_id: String,
         /// The role of this computer in it.
         pub role: String,
@@ -114,6 +134,21 @@ wire! {
         /// The admin left: nobody can be admitted or removed any more. An engine that says
         /// this only in the workspace itself leaves it out here.
         pub closed: bool,
+        pub repos: Vec<RepoRow>,
+        /// How many of its branches are open.
+        pub branches: i64,
+        /// How many conflicts wait for this member.
+        pub conflicts: i64,
+        /// How many computers wait to be let in.
+        pub joins: i64,
+        /// The number of the newest post that names this member.
+        pub named_seq: i64,
+        /// How many things wait for this member: conflicts, and posts its agent cannot answer.
+        pub needs: i64,
+        /// How many more members it can have.
+        pub free: Option<i64>,
+        /// The agent of this computer in it.
+        pub agent: Option<AgentRow>,
     }
 
     /// Someone who asks to join, on the admin's computer.
@@ -139,12 +174,16 @@ wire! {
         pub why: Option<String>,
         /// The project of this computer the request was sent for, when the engine says it.
         pub project_id: Option<String>,
+        /// Whether the host answered since the request was made. An engine that does not say it
+        /// leaves it out: then nobody knows whether the host is there.
+        pub reached: Option<bool>,
     }
 
     /// `GET team/workspaces/<id>`.
     pub struct Workspace {
         pub id: String,
         pub name: String,
+        /// The project of this computer that stands for its first repository, or nothing.
         pub project_id: String,
         /// The role of this computer.
         pub role: String,
@@ -168,12 +207,27 @@ wire! {
         /// The admin left the workspace: its members stay, and nobody can be admitted or
         /// removed any more.
         pub closed: bool,
+        pub repos: Vec<Repo>,
+        /// The open ones, then those that were closed lately, each the newest first.
+        pub branches: Vec<Branch>,
+        /// The agent of this computer.
+        pub agent: Option<MyAgent>,
+        /// Somebody paused all agents.
+        pub agents_paused: Option<Paused>,
+        /// The other members see what this one changes in its own worktrees too.
+        pub show_open: bool,
     }
 
     /// `workspace.invite`.
     pub struct InviteState {
         pub open: bool,
         pub expires_at: String,
+        /// For how many computers it is, how many more it lets in, and how many it let in.
+        pub uses: i64,
+        pub uses_left: i64,
+        pub used: i64,
+        /// The role it lets somebody in with; none: the admin is asked.
+        pub admit: Option<String>,
     }
 
     /// A member of a workspace with what its computer tells about itself.
@@ -191,9 +245,18 @@ wire! {
         pub running: Vec<Running>,
         /// The member left the workspace and is still on its list.
         pub left: bool,
+        /// The name one writes behind `@`: `saraa`.
+        pub handle: String,
+        /// What the Argus of the member said it is: 1, or 2 when it knows branches and agents.
+        /// 0: an engine that does not say it.
+        pub version: i64,
+        /// It is no viewer.
+        pub takes_part: bool,
+        /// What the member tells about its agent.
+        pub agent: Option<MemberAgent>,
     }
 
-    /// A worktree of the project on a member's computer. No absolute path, no title.
+    /// A worktree of a repository on a member's computer. No absolute path, no title.
     pub struct MemberWorktree {
         /// The name of its folder.
         pub name: String,
@@ -203,6 +266,10 @@ wire! {
         /// At most 200 names, relative to the repository.
         pub changed_files: Vec<String>,
         pub changed_count: i64,
+        /// The id of its repository in the workspace.
+        pub repo: Option<String>,
+        /// The member shows what it changes in it.
+        pub open: bool,
     }
 
     /// A run on a member's computer.
@@ -214,6 +281,8 @@ wire! {
         /// The task that is worked on, counted from 1, of `of`; 0 of 0 without a list.
         pub task: i64,
         pub of: i64,
+        /// The id of its repository in the workspace.
+        pub repo: Option<String>,
     }
 
     /// A branch a member shared: it can be fetched from that member's computer.
@@ -257,6 +326,8 @@ wire! {
         /// The worktree of this computer the file is changed in.
         pub worktree: String,
         pub members: Vec<OverlapMember>,
+        /// The id of its repository in the workspace.
+        pub repo: Option<String>,
     }
 
     /// `overlap.members[]`.
@@ -293,11 +364,16 @@ wire! {
         pub seq: i64,
         pub id: String,
         pub at: String,
-        /// `"say" | "note" | "started" | "done" | "shared" | "joined" | "left"`.
+        /// One of [`post`]. What Argus says itself is a finished sentence in `text`.
         pub kind: String,
         pub text: String,
         pub author: Author,
         pub refs: Refs,
+        /// Who is named in `text`, and which branches: places in it, counted in characters.
+        pub mentions: Vec<Mention>,
+        pub branches: Vec<BranchMention>,
+        /// How many agents in a row answered each other up to this post; 0: a person's.
+        pub chain: i64,
     }
 
     /// Who a post is by.
@@ -322,6 +398,13 @@ wire! {
         pub files: Option<i64>,
         /// The id of a shared branch.
         pub shared: Option<String>,
+        /// The posts it answers, by their ids.
+        pub re: Vec<String>,
+        /// The branch of the workspace it is about, by its id.
+        pub lane: Option<String>,
+        /// What was done, for each repository.
+        pub work: Vec<WorkRef>,
+        pub pull: Vec<PullRef>,
     }
 
     /// Answer of `POST team/workspaces` and of what changes a workspace.
@@ -335,11 +418,20 @@ wire! {
         pub link: String,
         pub code: String,
         pub expires_at: String,
+        /// See [`InviteState`].
+        pub uses: i64,
+        pub uses_left: i64,
+        pub used: i64,
+        pub admit: Option<String>,
     }
 
     /// Answer of `POST team/join`.
     pub struct JoinAnswer {
         pub join: JoinState,
+        /// The id of the workspace, when this computer is in it already.
+        pub workspace: Option<String>,
+        /// What the person should know then.
+        pub notice: Option<String>,
     }
 
     /// `join` of [`JoinAnswer`].
@@ -371,17 +463,69 @@ wire! {
         pub ok: bool,
     }
 
-    /// `status.team`: the link in two numbers, for the places that do not ask for more.
+    /// `status.team`: the link in a few numbers, for the places that do not ask for more.
     pub struct TeamStatus {
         pub on: bool,
         pub online: i64,
+        /// How many computers wait for the admin of this one to let them into a workspace. An
+        /// engine that does not count them leaves it out.
+        pub joins: i64,
+        /// How many things wait for the person: conflicts, and workspaces where posts wait and
+        /// the own agent cannot run.
+        pub needs: i64,
+        /// How many runs for workspaces go on here now.
+        pub working: i64,
+        /// For each workspace the number of the newest post that names this member.
+        pub named: BTreeMap<String, i64>,
     }
 }
 
 impl TeamLink {
-    /// The workspace of a project of this computer.
+    /// The workspace of a project of this computer: the one it was made with or joined for,
+    /// else the one it stands for a repository of. A project is in one workspace at most.
     pub fn workspace_of(&self, project: &str) -> Option<&WorkspaceRow> {
-        self.workspaces.iter().find(|w| w.project_id == project)
+        if project.is_empty() {
+            return None;
+        }
+        let first = self.workspaces.iter().find(|w| w.project_id == project);
+        first.or_else(|| self.workspaces.iter().find(|w| w.repo_of(project).is_some()))
+    }
+
+    /// The link in the numbers of the status, from the list of its workspaces: for the places
+    /// that show them while the status is not known.
+    pub fn counted(&self) -> TeamStatus {
+        let at_work = |row: &&WorkspaceRow| row.agent.as_ref().is_some_and(|mine| mine.state == agent::WORKING);
+        TeamStatus {
+            on: self.on,
+            online: self.workspaces.iter().map(|row| row.online).max().unwrap_or(0),
+            joins: self.joins.len() as i64,
+            needs: self.workspaces.iter().map(|row| row.needs).sum(),
+            working: self.workspaces.iter().filter(at_work).count() as i64,
+            named: self
+                .workspaces
+                .iter()
+                .map(|row| (row.id.clone(), row.named_seq))
+                .collect(),
+        }
+    }
+
+    /// The engine knows workspaces, and neither their repositories nor their branches nor the
+    /// agents: it is older than this app.
+    pub fn is_older(&self) -> bool {
+        self.suggested_name.is_none()
+    }
+}
+
+impl WorkspaceRow {
+    /// The repository a project of this computer stands for.
+    pub fn repo_of(&self, project: &str) -> Option<&RepoRow> {
+        let is = |repo: &&RepoRow| repo.project_id.as_deref() == Some(project);
+        self.repos.iter().filter(|_| !project.is_empty()).find(is)
+    }
+
+    /// How many of its repositories are connected on this computer.
+    pub fn connected(&self) -> usize {
+        self.repos.iter().filter(|repo| repo.project_id.is_some()).count()
     }
 }
 
@@ -391,8 +535,60 @@ impl Workspace {
         !self.removed && (self.role == ADMIN || self.role == PARTICIPANT)
     }
 
+    /// The agent of this computer in the workspace; as it is before anybody chose something
+    /// when the engine says nothing about it.
+    pub fn my_agent(&self) -> MyAgent {
+        self.agent.clone().unwrap_or_else(|| MyAgent {
+            per_hour: 10,
+            per_day: 40,
+            draft: true,
+            ..Default::default()
+        })
+    }
+
     pub fn is_admin(&self) -> bool {
         self.role == ADMIN
+    }
+
+    /// The member that is this computer.
+    pub fn own(&self) -> Option<&Member> {
+        self.members.iter().find(|member| member.me)
+    }
+
+    pub fn member(&self, id: &str) -> Option<&Member> {
+        self.members.iter().find(|member| member.id == id)
+    }
+
+    pub fn repo(&self, id: &str) -> Option<&Repo> {
+        self.repos.iter().find(|repo| repo.id == id)
+    }
+
+    /// The name of a repository, also of one that was removed while a copy of a branch is in it;
+    /// its id when nobody knows a name.
+    pub fn repo_name<'a>(&'a self, id: &'a str) -> &'a str {
+        let removed = || {
+            let mut repos = self.branches.iter().flat_map(|branch| &branch.repos);
+            repos
+                .find(|repo| repo.repo == id && repo.name.is_some())?
+                .name
+                .as_deref()
+        };
+        let listed = self.repo(id).map(|repo| repo.name.as_str());
+        listed.or_else(removed).unwrap_or(id)
+    }
+
+    /// The names of repositories, in their order.
+    pub fn repo_names(&self, ids: &[String]) -> Vec<String> {
+        ids.iter().map(|id| self.repo_name(id).to_string()).collect()
+    }
+
+    pub fn branch(&self, id: &str) -> Option<&Branch> {
+        self.branches.iter().find(|branch| branch.id == id)
+    }
+
+    /// The branches people and agents work on now.
+    pub fn open_branches(&self) -> impl Iterator<Item = &Branch> {
+        self.branches.iter().filter(|branch| branch.is_open())
     }
 
     /// The state of a member as the app shows it, from what the engine says and from the link
@@ -527,7 +723,7 @@ impl LinkPatch {
     }
 
     pub fn body(&self) -> Value {
-        let mut body = serde_json::Map::new();
+        let mut body = Map::new();
         if let Some(on) = self.on {
             body.insert("on".into(), on.into());
         }
@@ -549,14 +745,53 @@ pub fn nothing() -> Value {
     json!({})
 }
 
-/// Body of `POST team/workspaces`.
-pub fn new_workspace_body(project: &str, name: &str) -> Value {
-    json!({ "project_id": project, "name": name })
+/// Body of `POST team/workspaces`: its name, the name of the person in it, and the projects of
+/// this computer whose repositories it begins with, the first one before the others.
+pub fn new_workspace_body(name: &str, your_name: &str, projects: &[String]) -> Value {
+    json!({ "name": name, "your_name": your_name, "project_ids": projects })
+}
+
+/// Body of `POST team/workspaces/<id>/invite`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct InviteTerms {
+    /// For how many computers.
+    pub uses: Option<i64>,
+    /// How long it stays open.
+    pub minutes: Option<i64>,
+    /// Whoever has the link and the code is let in with this role; none: the admin is asked.
+    pub admit: Option<&'static str>,
+}
+
+impl InviteTerms {
+    pub fn body(&self) -> Value {
+        let mut body = Map::new();
+        if let Some(uses) = self.uses {
+            body.insert("uses".into(), uses.into());
+        }
+        if let Some(minutes) = self.minutes {
+            body.insert("minutes".into(), minutes.into());
+        }
+        if let Some(role) = self.admit {
+            body.insert("admit".into(), role.into());
+        }
+        Value::Object(body)
+    }
+}
+
+/// Body of `POST team/workspaces/<id>/invite` that asks for the one that is open again.
+pub fn show_invite_body() -> Value {
+    json!({ "show": true })
 }
 
 /// Body of `POST team/workspaces/<id>`: whether the agents of this computer read the workspace.
 pub fn agents_read_body(read: bool) -> Value {
     json!({ "agents_read": read })
+}
+
+/// Body of `POST team/workspaces/<id>`: whether the members who take part see what is changed in
+/// the connected folders of this computer, also what is not committed.
+pub fn show_open_body(show: bool) -> Value {
+    json!({ "show_open": show })
 }
 
 /// Body of `POST team/workspaces/<id>`: another name (the admin).
@@ -565,8 +800,8 @@ pub fn rename_body(name: &str) -> Value {
 }
 
 /// Body of `POST team/join`. The code is typed by the user and goes nowhere else.
-pub fn join_body(link: &str, code: &str, name: &str, project: &str) -> Value {
-    json!({ "link": link, "code": code, "name": name, "project_id": project })
+pub fn join_body(link: &str, code: &str, name: &str) -> Value {
+    json!({ "link": link, "code": code, "name": name })
 }
 
 /// Body of `POST team/joins/<id>` that admits. Nobody is admitted as an admin: a role that is
@@ -741,14 +976,26 @@ mod tests {
             json!({ "on": false, "port": 8790, "address": "192.168.1.20", "device_name": "Mac of Bat" })
         );
         assert_eq!(
-            new_workspace_body("p1", "cart-demo"),
-            json!({ "project_id": "p1", "name": "cart-demo" })
+            new_workspace_body("shop", "Bat", &["p1".into(), "p2".into()]),
+            json!({ "name": "shop", "your_name": "Bat", "project_ids": ["p1", "p2"] })
         );
+        assert_eq!(InviteTerms::default().body(), json!({}));
+        let team = InviteTerms {
+            uses: Some(8),
+            minutes: Some(1440),
+            admit: Some(PARTICIPANT),
+        };
+        assert_eq!(
+            team.body(),
+            json!({ "uses": 8, "minutes": 1440, "admit": "participant" })
+        );
+        assert_eq!(show_invite_body(), json!({ "show": true }));
         assert_eq!(agents_read_body(false), json!({ "agents_read": false }));
+        assert_eq!(show_open_body(true), json!({ "show_open": true }));
         assert_eq!(rename_body("cart"), json!({ "name": "cart" }));
         assert_eq!(
-            join_body("argus-team:ab", "ABC123", "Saraa", "p1"),
-            json!({ "link": "argus-team:ab", "code": "ABC123", "name": "Saraa", "project_id": "p1" })
+            join_body("argus-team:ab", "ABC123", "Saraa"),
+            json!({ "link": "argus-team:ab", "code": "ABC123", "name": "Saraa" })
         );
         assert_eq!(refuse_body(), json!({ "admit": false }));
         assert_eq!(remove_body(), json!({ "remove": true }));
@@ -879,6 +1126,25 @@ mod tests {
     }
 
     #[test]
+    fn who_was_reached_and_how_many_wait_are_read_and_missing_from_an_engine_that_does_not_say_them() {
+        let link: TeamLink = from_value(&json!({ "joining": [
+            { "id": "j_1", "state": "waiting", "host": "192.168.1.20:8788", "reached": false },
+            { "id": "j_2", "state": "waiting", "reached": true },
+            { "id": "j_3", "state": "waiting" },
+        ] }));
+        let reached: Vec<Option<bool>> = link.joining.iter().map(|joining| joining.reached).collect();
+        assert_eq!(
+            reached,
+            [Some(false), Some(true), None],
+            "not said is not the same as no"
+        );
+        let status: TeamStatus = from_value(&json!({ "on": true, "online": 2, "joins": 1 }));
+        assert_eq!((status.on, status.online, status.joins), (true, 2, 1));
+        let before: TeamStatus = from_value(&json!({ "on": true, "online": 2 }));
+        assert_eq!(before.joins, 0, "nobody is known to wait");
+    }
+
+    #[test]
     fn online_is_counted_in_one_way_and_this_computer_only_while_its_link_listens() {
         let member = |id: &str, state: &str, me: bool, left: bool| Member {
             id: id.into(),
@@ -923,5 +1189,20 @@ mod tests {
         }));
         assert_eq!(link.workspace_of("p2").map(|w| w.id.as_str()), Some("w_2"));
         assert!(link.workspace_of("p3").is_none());
+    }
+
+    #[test]
+    fn a_project_finds_the_workspace_it_stands_for_a_repository_of() {
+        let link: TeamLink = from_value(&json!({ "workspaces": [
+            { "id": "w_1", "project_id": "", "repos": [{ "id": "r_1", "project_id": null }, { "id": "r_2", "project_id": "p2" }] },
+            { "id": "w_2", "project_id": "p3", "repos": [{ "id": "r_3", "project_id": "p3" }] },
+        ] }));
+        let of = |project: &str| link.workspace_of(project).map(|w| w.id.as_str());
+        assert_eq!((of("p2"), of("p3"), of("p1")), (Some("w_1"), Some("w_2"), None));
+        // The first repository of w_1 is not connected here: that is no project.
+        assert_eq!(of(""), None);
+        assert_eq!(link.workspaces[0].repo_of("p2").map(|r| r.id.as_str()), Some("r_2"));
+        assert!(link.workspaces[0].repo_of("").is_none());
+        assert_eq!((link.workspaces[0].connected(), link.workspaces[1].connected()), (1, 1));
     }
 }

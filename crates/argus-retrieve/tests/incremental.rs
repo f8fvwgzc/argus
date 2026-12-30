@@ -1178,12 +1178,12 @@ fn a_go_work_and_a_go_mod_that_a_gitignore_names_are_followed() {
 #[test]
 fn a_file_behind_a_link_and_an_ignore_file_that_git_ignores_are_followed() {
     let mut folder = Folder::new();
-    folder.write(".gitignore", ".ignore\n");
+    folder.write(".gitignore", ".ignore\n.kept/\n");
     folder.write("app.ts", &functions(&["app"]));
     folder.write("old/old.ts", &functions(&["old"]));
     folder.write("old/.ignore", "*\n");
-    let shared = folder.dir.path().join("shared.ts");
-    std::fs::write(&shared, functions(&["one"])).unwrap();
+    folder.write(".kept/shared.ts", &functions(&["one"]));
+    let shared = folder.root().join(".kept/shared.ts");
     std::os::unix::fs::symlink(&shared, folder.root().join("shared.ts")).unwrap();
     folder.git(&["init", "-q"]);
     folder.git(&["add", "."]);

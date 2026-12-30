@@ -287,6 +287,7 @@ only when all of these hold (in brackets, what the page counts when that check f
   board brings its brief (`brief.rs`: the code the issue is about, remembered facts and
   earlier runs) in the same `<argus_context>` frame. Nothing inside a brief can end that
   frame: a tag of that name in a fact or a title loses its `<`;
+- it is not a turn that your agent does for a team's workspace (see "Turns for a workspace");
 - the message is at most 8,000 bytes, and fewer than 6 packs stand before it in the
   request ("at the limit"): one that a compaction took away makes room for another;
 - the message writes the name of a symbol as code (`check()`, `next_status`, "the Button"; the
@@ -703,6 +704,19 @@ What you type in Codex's Plan mode goes out as typed too, and it still gets its 
 changes nothing there, and Codex sets the order and the form of a plan; the templates ask for a
 change and a report of it. For the same reason a conversation that begins in Plan mode has no focus
 line, in either half of its test.
+
+### Turns for a workspace
+
+A teammate's post can start a turn of your agent (`docs/TEAM.md`). Others wrote a part of its prompt, and others
+read its answer. So the proxy adds nothing that this computer knows: no pack, no template, no note, no focus or
+batch line and no recorded profile. What was added to a request before stays, byte for byte. Tool outputs are
+shortened in it as in every conversation, and its tokens are counted like those of others. Such a turn is no part
+of the A/B comparison, and its reasoning effort is not lowered.
+
+What the graph knows about the question is in the prompt already: the agent of the workspace asks for it, and
+only the code is in it, neither remembered facts nor earlier work. A run in a branch gets nothing of a repository
+that it has a copy of: the graph is that of your own checkout, and the branch can have other code. Its graph tools have an address of their own,
+see "Run it".
 
 ## Long sessions
 
@@ -1596,6 +1610,10 @@ the most frequent one, in the same memory as `argus memory retain`
 (``Use `right` instead of `wrong` (class; seen N times).``, commands cut to 200
 characters, from sessions that worked inside the repository).
 
+With a team workspace the same database has its members, posts, drafts, repositories and branches, what you
+allowed your agent there, and its runs: when, for which posts, how it ended and the tokens, not what it was told.
+The files of the link are listed in `docs/TEAM.md`, 17.
+
 The whole text of an output that `long_output` cut is kept for two days in a file only you can open,
 see "Getting back what was left out"; with the rule `off` or in `shadow` new ones are not. With `argus
 codex wrap on`, the whole output of a shortened command is kept the same way, see "The closing line and the
@@ -1607,14 +1625,14 @@ Codex reads a picture from its file. One that you paste into a chat in Argus.app
 `~/Library/Caches/io.github.f8fvwgzc.argus/pictures`; when you paste another one, those older than 30
 days are deleted.
 
-Nothing else of a conversation is written to disk. Codex's credentials are passed through and
+Nothing else of a conversation is written to disk by the proxy. Codex's credentials are passed through and
 never stored or logged. `argus ab` writes its own files in its work dir; see `docs/AB.md`.
 
 ## The page's API
 
 | Endpoint | What it does |
 |---|---|
-| `GET /argus/api/status` | Settings, folders, `saved` (what the conversations live in this daemon saved, each change counted once, with `since`, the unix time the daemon started), `wrapped` (what `argus wrap` shortened, over every stored session: `commands`, `tokens_before`, `tokens_after`, and `opened`, how often Codex opened a whole output), `compaction` (the limit at which Codex compacts, see "The compaction limit"), sessions (the newest 50 ordinary and 10 background ones; with their background label, `argus ab` arm, requests and mean input per request, null when unknown, pack counts, the reasoning effort of the last request, `effort`, and the reasoning the provider withheld, `withheld_reasoning`, when there is any), rules with their counts and rates, cohorts, `proof` (what Argus and its tests save, and what thinking costs, see "Does Argus save?"; made at most every 30 seconds, and at once after a change of the settings or with a new conversation), `holdout` (the medians per session, for older apps), `whatif_available` (whether "What if Codex compacted sooner?" may have something to show), cache monitor, fixed prefix, unused tools, packs (over the sessions not held out, with what held-out ones would have added, and the tokens sent split into those of sessions whose packs no count covers and those of background sessions), background requests by label (with their input tokens), long sessions (with when each ran) |
+| `GET /argus/api/status` | Settings, folders, `saved` (what the conversations live in this daemon saved, each change counted once, with `since`, the unix time the daemon started), `wrapped` (what `argus wrap` shortened, over every stored session: `commands`, `tokens_before`, `tokens_after`, and `opened`, how often Codex opened a whole output), `compaction` (the limit at which Codex compacts, see "The compaction limit"), sessions (the newest 50 ordinary and 10 background ones; with their background label, `argus ab` arm, requests and mean input per request, null when unknown, pack counts, the reasoning effort of the last request, `effort`, and the reasoning the provider withheld, `withheld_reasoning`, when there is any), rules with their counts and rates, cohorts, `proof` (what Argus and its tests save, and what thinking costs, see "Does Argus save?"; made at most every 30 seconds, and at once after a change of the settings or with a new conversation), `holdout` (the medians per session, for older apps), `whatif_available` (whether "What if Codex compacted sooner?" may have something to show), cache monitor, fixed prefix, unused tools, packs (over the sessions not held out, with what held-out ones would have added, and the tokens sent split into those of sessions whose packs no count covers and those of background sessions), background requests by label (with their input tokens), long sessions (with when each ran), and `team` (the link's switch, `on`; how many teammates are connected, `online`; how many people wait to be let in, `joins`; how many other things wait for you, `needs`; how many runs for workspaces go on, `working`; and by workspace the newest post that names you, `named`) |
 | `POST /argus/api/settings` | Changes only the keys the JSON body names. `clear_demotion: "<rule>"` re-enables a demoted rule; `demoted` and `rule_since` in a body are ignored; an unknown rule id is ignored, an unknown mode is an error. `ab_arm` (`"on"`, `"off"` or `""`) is set by `argus ab`. Saving clears an unreadable-file warning |
 | `POST /argus/api/discover` | Replays the Codex sessions of the last 30 days through every rule, in memory |
 | `GET /argus/api/sessions/<thread-id>/requests` | The traces of one conversation, oldest first: per request its status, whether it was retried, the usage, the tokens Argus added and removed, and its three largest new tool outputs (command cut to 120 characters, tokens, whether Argus shortened it; no output text). Keyed by Codex's `thread-id` header, else the `prompt_cache_key`; the last 500 requests of the last 200 conversations, in memory |
@@ -1628,6 +1646,7 @@ never stored or logged. `argus ab` writes its own files in its work dir; see `do
 | `POST /argus/api/profiles/import` | `{"path", "repo", "title"}`: reads the file at the absolute `path` on this computer. `repo` must be a git repository or a folder Argus has a graph of. Only from this computer |
 | `DELETE /argus/api/profiles/<id>` | Deletes a profile. Only from this computer |
 | `POST`/`DELETE /argus/api/repos` | Adds or removes a folder |
+| `/argus/api/team`, `/argus/api/team/…` | The team link, its workspaces, their chats, repositories and branches, and your agent in them: `docs/TEAM.md`, 19. Only from this computer, the reading calls too |
 
 A request whose `Host` is not a loopback name or the configured host is refused, and so
 is one that a page of another site sends (its `Origin` is not this computer, or the browser
@@ -1636,14 +1655,20 @@ for `/mcp`; only where the daemon listens for other machines too (a container) d
 take any `Host`. Codex and Claude Code send no `Origin`.
 
 On a Mac, a program that runs in a sandbox is refused what only the user may ask for: every request to
-the chats, the Board, the reviews and the AI providers that does more than read,
+the chats, the Board, the workspaces, the reviews and the AI providers that does more than read,
 `POST projects/<id>/git`, and making, naming or forgetting a project (`POST projects`, `PATCH` and
 `DELETE projects/<id>`). Codex runs its commands in a sandbox, and one that has the network could
 otherwise answer the question about itself. Codex itself is refused the same: when its network proxy
-is on, the request of a command comes from there. Argus asks macOS which program has the other end of
-the connection; when that cannot be told, the request is refused too. Another proxy on this Mac hides
-who asks: do not let Codex's commands use one that reaches this address. On Linux, where Argus.app
-does not run, nothing looks at this.
+is on, the request of a command comes from there. So is every program that this daemon started, itself
+or through another one: an agent can run with no sandbox at all. It gets 403 with a sentence that says
+why. Argus asks macOS which program has the other end of the connection and where that program comes
+from; when that cannot be told, the request is refused too.
+
+Three ways around this stay. Another proxy on this Mac hides who asks: do not let Codex's commands use
+one that reaches this address. A program can have macOS start another one for it (`open`, `launchctl`),
+and that one does not come from the daemon. And with a daemon that you started in a terminal, a program
+that an agent left behind there, all its parents gone, looks like one of yours; the installed Argus is started by
+macOS and does not have this. On Linux, where Argus.app does not run, nothing looks at this.
 
 ## Run it
 
@@ -1732,6 +1757,12 @@ answered from another checkout of the same project, and the answer says so; with
 graph it says that the folder is still being indexed. A graph of another project is never
 used, and a fact to remember always waits for the folder's own graph. The list of the tools does
 not wait: Codex leaves out a server that has not named its tools one second after a turn began.
+
+A turn for a workspace can have several repositories: `/mcp?repo=<folder>&also=<folder>&also=<folder>&memory=off`.
+A call that names a file by its full path is about the folder that holds it; any other call is about `repo`, and
+its answer begins with a `note:` that says so when there is more than one folder. With `memory=off` the tools
+`recall_memory` and `retain_memory` are neither listed nor answered, and `analyze_change_impact` leaves out files
+whose names say that they hold secrets.
 
 An answer, or the source of a function, that the same conversation already got and that did
 not change is answered with one line that says so. This needs to know that the first answer

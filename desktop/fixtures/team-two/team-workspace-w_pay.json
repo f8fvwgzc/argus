@@ -1,0 +1,72 @@
+{
+ "now": "2026-12-29T10:45:00Z",
+ "id": "w_pay",
+ "name": "pay-demo",
+ "project_id": "b2c3d4e5f6071829",
+ "role": "admin",
+ "admin": "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93",
+ "me": "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93",
+ "agents_read": true,
+ "invite": null,
+ "members": [
+  {
+   "id": "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93",
+   "name": "Saraa",
+   "role": "admin",
+   "me": true,
+   "state": "online",
+   "last_seen": "2026-12-29T10:44:58Z",
+   "worktrees": [
+    {
+     "name": "payments-api",
+     "branch": "main",
+     "head": "5b7d9f1a3c5e7082946b8d0f2a4c6e8091b3d5f7",
+     "dirty": false,
+     "changed_files": [],
+     "changed_count": 0
+    }
+   ],
+   "running": []
+  },
+  {
+   "id": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+   "name": "Bat",
+   "role": "participant",
+   "me": false,
+   "state": "away",
+   "last_seen": "2026-12-29T10:12:40Z",
+   "worktrees": [
+    {
+     "name": "payments-api-refunds",
+     "branch": "feat/refund-notice",
+     "head": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+     "dirty": true,
+     "changed_files": [
+      "internal/refund/notice.go",
+      "internal/refund/notice_test.go"
+     ],
+     "changed_count": 2
+    }
+   ],
+   "running": []
+  }
+ ],
+ "shared": [
+  {
+   "id": "s_pay",
+   "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+   "member_name": "Bat",
+   "mine": false,
+   "branch": "feat/refund-notice",
+   "head": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+   "files": 2,
+   "shared_at": "2026-12-29T10:11:05Z",
+   "fetched": null,
+   "transfer": null,
+   "worktree": null
+  }
+ ],
+ "overlaps": [],
+ "drafts": [],
+ "last_seq": 6
+}

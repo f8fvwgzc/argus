@@ -11,16 +11,20 @@
 //! commit. The server process owns the database: before answering it re-indexes
 //! a working tree that changed.
 
+mod closed;
 mod mentions;
 mod namesakes;
 
+pub use crate::closed::{without_memory, MEMORY_CLOSED, MEMORY_TOOLS};
 use crate::mentions::Looked;
 use crate::namesakes::{without_source, Namesake, Namesakes, ANSWERED};
 use anyhow::{bail, Result};
+use argus_core::inside::{inside, is_file_inside};
 use argus_core::{content_hash, Hit, NodeLabel, NodeRec};
 use argus_memory::{
     recall, refresh_pages, retain, search_pages, Asked, Outcome, RecallOptions, RetainInput, Said, BRANCH_TAG,
 };
+use argus_projects::commit::looks_secret;
 use argus_retrieve::budget::{count, truncate_lines, DEFAULT_TOOL_BUDGET};
 use argus_retrieve::definitions;
 use argus_retrieve::members;
@@ -542,6 +546,8 @@ pub struct Server {
     /// The folder the agent works in, when the caller knows it: a relative
     /// path the agent gives is read from there first.
     cwd: Option<PathBuf>,
+    /// See [`Server::set_for_others`].
+    for_others: bool,
     /// The files of the repository as last listed, and when.
     listing: RefCell<Option<(Instant, Arc<Vec<String>>)>>,
     /// When the call being answered started.
@@ -747,6 +753,12 @@ struct ToShow {
     after: String,
 }
 
+/// Said for a file that is there: a program asks for it that may be shut out of it, and the
+/// answer goes to a model in any case.
+fn file_is_secret(file: &str) -> String {
+    format!("{file}: a file with this name often holds passwords or keys, so Argus does not open it.\n")
+}
+
 fn file_is_gone(file: &str) -> String {
     format!("{file}: this file is gone, or it cannot be read.\n")
 }
@@ -872,6 +884,7 @@ impl Server {
             session_order: VecDeque::new(),
             current: None,
             cwd: None,
+            for_others: false,
             listing: RefCell::new(None),
             call_started: Instant::now(),
             passing: false,
@@ -1515,7 +1528,8 @@ impl Server {
             tried.extend(self.cwd_rel().map(|c| c.join(path)));
             tried.push(path.to_path_buf());
         }
-        let rel = tried.into_iter().find(|r| normal(r) && self.root.join(r).is_dir())?;
+        let is_folder = |r: &PathBuf| normal(r) && inside(&self.root, r).is_some_and(|real| real.is_dir());
+        let rel = tried.into_iter().find(is_folder)?;
         let prefix = format!("{}/", rel.to_string_lossy().replace('\\', "/"));
         let mut files: Vec<String> = self
             .store
@@ -1856,6 +1870,12 @@ impl Server {
         self.cwd = cwd;
     }
 
+    /// Whether other people read what the agent makes of the next answers: then no line of a
+    /// file that often holds passwords or keys is in them, also not without its value.
+    pub fn set_for_others(&mut self, on: bool) {
+        self.for_others = on;
+    }
+
     /// The agent's working folder relative to the root, when it is under it.
     fn cwd_rel(&self) -> Option<PathBuf> {
         let cwd = self.cwd.as_ref()?;
@@ -1870,12 +1890,13 @@ impl Server {
     /// relative to the folder the agent works in, to the root, or written from
     /// another folder or checkout (an absolute path, `src/x.py` said from a
     /// sub-folder, a bare file name): then the files whose path ends with it,
-    /// one under the agent's folder first. Never a path outside the root.
+    /// one under the agent's folder first. Never a path outside the root, also not one that a
+    /// link in it leads to.
     fn resolve_file(&self, file: &str) -> Result<String> {
         let given = clean_target(file).text;
         let path = Path::new(&given);
         let normal = |p: &Path| !p.as_os_str().is_empty() && p.components().all(|c| matches!(c, Component::Normal(_)));
-        let exists = |rel: &Path| normal(rel) && self.root.join(rel).is_file();
+        let exists = |rel: &Path| normal(rel) && is_file_inside(&self.root, rel);
         let as_str = |p: &Path| p.to_string_lossy().replace('\\', "/");
         let cwd_rel = self.cwd_rel();
         if path.is_absolute() {
@@ -2073,6 +2094,9 @@ impl Server {
             Ok(rel) => rel,
             Err(e) => return Ok(format!("{e}\n")),
         };
+        if looks_secret(&rel) {
+            return Ok(file_is_secret(&rel));
+        }
         let Some(now) = self.file_now(&rel)? else {
             return Ok(file_is_gone(&rel));
         };
@@ -2255,6 +2279,7 @@ impl Server {
             .or_else(|| file.and_then(|f| clean_target(f).lines));
         if let Some(file) = file {
             match self.resolve_file(file) {
+                Ok(rel) if looks_secret(&rel) => out.push_str(&file_is_secret(&rel)),
                 Ok(rel) => {
                     let now = self.file_now(&rel)?;
                     let total = now.as_ref().map_or(0, |now| now.text().lines().count());

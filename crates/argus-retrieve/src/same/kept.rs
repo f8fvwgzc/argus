@@ -12,6 +12,7 @@
 
 use super::function::{is_code, read_file, without_functions, FileKept};
 use anyhow::{bail, Result};
+use argus_core::inside::read_inside;
 use argus_store::GraphStore;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -115,7 +116,7 @@ pub(super) fn files(
         for path in others {
             let of_graph = known.get(path).map_or(String::new(), |(_, hash)| hash.clone());
             let is_now = |hash: &str| state.files.get(path).is_some_and(|k| k.file.hash == hash);
-            match std::fs::read(root.join(path)) {
+            match read_inside(root, path) {
                 Ok(src) if is_now(&argus_core::content_hash(&src)) => {}
                 Ok(_) => missing.push((path.clone(), of_graph)),
                 Err(_) => {
@@ -155,7 +156,7 @@ fn read_all(shelf: &Shelf, root: &Path, missing: Vec<(String, String)>) {
     let _reading = Reading(shelf);
     super::parallel::each(&missing, |(path, of_graph)| {
         // A file that is gone, or that breaks the reader, has no functions.
-        let src = std::fs::read(root.join(path)).unwrap_or_default();
+        let src = read_inside(root, path).unwrap_or_default();
         let file = std::panic::catch_unwind(|| read_file(path, &src))
             .unwrap_or_else(|_| without_functions(path, argus_core::content_hash(&src)));
         let kept = Kept {

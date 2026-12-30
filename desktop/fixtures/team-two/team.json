@@ -1,0 +1,65 @@
+{
+ "now": "2026-12-29T10:45:00Z",
+ "on": true,
+ "port": 8788,
+ "address": "192.168.1.24",
+ "addresses": [
+  {
+   "ip": "192.168.1.24",
+   "name": "en0",
+   "kind": "lan"
+  },
+  {
+   "ip": "100.64.0.7",
+   "name": "utun4",
+   "kind": "vpn"
+  }
+ ],
+ "suggested_name": "Saraa",
+ "device_name": "Mac of Saraa",
+ "fingerprint": "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93",
+ "listening": true,
+ "error": null,
+ "workspaces": [
+  {
+   "id": "w_cart",
+   "name": "cart-demo",
+   "project_id": "0718293a4b5c6d7e",
+   "role": "participant",
+   "members": 3,
+   "online": 2,
+   "last_seq": 15
+  },
+  {
+   "id": "w_pay",
+   "name": "pay-demo",
+   "project_id": "b2c3d4e5f6071829",
+   "role": "admin",
+   "members": 2,
+   "online": 1,
+   "last_seq": 6
+  }
+ ],
+ "joins": [
+  {
+   "id": "j_pay",
+   "workspace": "w_pay",
+   "workspace_name": "pay-demo",
+   "name": "Tomo",
+   "fingerprint": "d09b5f37a2e84c16b3f70d9e15c8a42670e3b1f9d4a86c2507b9e1d38f4a6c52",
+   "address": "192.168.1.31",
+   "asked_at": "2026-12-29T10:44:20Z"
+  }
+ ],
+ "joining": [
+  {
+   "id": "g_docs",
+   "workspace_name": "docs",
+   "project_id": "c3d4e5f60718293a",
+   "host": "192.168.1.44:8788",
+   "state": "waiting",
+   "reached": false,
+   "why": null
+  }
+ ]
+}

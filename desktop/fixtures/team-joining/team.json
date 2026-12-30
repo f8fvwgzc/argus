@@ -15,6 +15,7 @@
    "kind": "vpn"
   }
  ],
+ "suggested_name": "Saraa",
  "device_name": "Mac of Saraa",
  "fingerprint": "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93",
  "listening": true,
@@ -25,22 +26,37 @@
   {
    "id": "g_1",
    "workspace_name": "cart-demo",
+   "project_id": "0718293a4b5c6d7e",
    "host": "192.168.1.20:8788",
    "state": "waiting",
+   "reached": true,
+   "why": null
+  },
+  {
+   "id": "g_4",
+   "workspace_name": "pay-demo",
+   "project_id": "b2c3d4e5f6071829",
+   "host": "192.168.1.31:8788",
+   "state": "waiting",
+   "reached": false,
    "why": null
   },
   {
    "id": "g_2",
    "workspace_name": "docs",
+   "project_id": "c3d4e5f60718293a",
    "host": "192.168.1.44:8788",
    "state": "refused",
+   "reached": true,
    "why": null
   },
   {
    "id": "g_3",
    "workspace_name": "billing",
+   "project_id": "d4e5f60718293a4b",
    "host": "192.168.1.52:8788",
    "state": "failed",
+   "reached": false,
    "why": "No answer from 192.168.1.52:8788. Is that computer on this network, and its team link on?"
   }
  ]

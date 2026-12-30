@@ -39,7 +39,7 @@ the window**.
 │ ▣  │ argus-demo  … │ argus-demo        …  │ Group the trace events                  │
 │ ⑂  │ ▥ Board     7 │ 9 sessions           │ main · 12 minutes                       │
 │ ▦  │ ▭ Conversat… 2│ Today ────────────── ├─────────────────────────────────────────┤
-│    │ ◉ Reviews   3 │ Group the trace ev…  │                                         │
+│ ⚇  │ ◉ Reviews   3 │ Group the trace ev…  │                                         │
 │    │ ⌄ Projects    │ ▢ main     ● running │      what is read, text at most 720 px  │
 │    │   All projects│ Add a retry budget…  │                                         │
 │ ⌕  │   argus-demo  │ ▢ main     ● waiting │                                         │
@@ -51,15 +51,17 @@ the window**.
 ```
 
 - **Rail** (52 px, `ui/rail.rs`): icons, each with a tooltip that names the place and its key. From the top
-  Projects ⌘1, Repository ⌘2 and Dashboard ⌘3; at the foot the button for light and dark, Search ⌘K, Settings ⌘,
-  and a 6 px dot for the engine. The button for light and dark is a moon while the app is light ("Switch to
+  Projects ⌘1, Repository ⌘2, Dashboard ⌘3 and Workspaces ⌘4; at the foot the button for light and dark, Search
+  ⌘K, Settings ⌘, and a 6 px dot for the engine. The button for light and dark is a moon while the app is light ("Switch to
   dark") and a sun while it is dark ("Switch to light"). A click sets the opposite of what shows now and saves
   it as the choice of Settings > Appearance (`Appearance::switched`); a choice that followed macOS becomes Light
   or Dark.
   Its top 44 px are empty: the traffic lights are there. A button is 34 px; the chosen one stands on `surface`
   with a `hairline` ring. A 6 px dot on Projects, in the accent, says that a session, the run of an issue, a
   review or a chat is at work; it is amber as soon as a chat waits for an answer, and the tooltip says how many
-  chats wait and work. The engine's dot is green while Argus runs, amber while it connects or while the proxy is
+  chats wait and work. Workspaces has the amber dot while somebody waits to be let in, a post names the person at
+  this computer or something else waits for them, else the dot of work while an agent of this computer runs in a workspace; its
+  tooltip says what: "Tomo wants to join cart-demo", "4 things wait for you", "1 agent works". The engine's dot is green while Argus runs, amber while it connects or while the proxy is
   being started, stopped or restarted, red when the proxy does not answer or its settings cannot be read. Its tooltip says
   what the status line of the sidebar says, and a click opens the page of Settings that puts it right.
 - **Window buttons**, right of the traffic lights: hide or show the sidebar (⌘B), back and forward (⌘[ ⌘]). Back
@@ -76,23 +78,25 @@ the window**.
 - **List column** (336 px, ⌘\ hides it): only Projects > Conversations and Projects > Reviews have one. Below
   1,200 px of window width it gives way once a chat, a session or a review is open, and ⌘\ brings it back until
   the app quits.
-- **Content**: the rest. The board, the pages of the Dashboard and the pages of Settings have a 44 px strip at
-  their top with the place in words, the name of the icon and then the page ("Projects / Board"), on a soft
+- **Content**: the rest. The board, the pages of the Dashboard, of a workspace and of Settings have a 44 px strip
+  at their top with the place in words, the name of the icon and then the page ("Projects / Board"), on a soft
   gradient (`page_grad`) that ends on a line; the window moves by it. The page of an issue has its header in that
   strip, and a view of the repository names its place in the opening line of its header ("Repository /
   Worktrees"). One light line stands between the rail, the sidebar, the list column and the content.
 
 | Icon | Title of the sidebar | Rows | Groups | List column | Content |
 |---|---|---|---|---|---|
-| Projects ⌘1 | the chosen project, or "All projects" | Board (open issues), Conversations ("2 live": sessions that run or wait), Reviews (their number), Team ("2 online": the members of the project's workspace who are online, with a dot before it while a post is not read; nothing while the project has no workspace) | Projects ("All projects", then every project with its number of sessions and a dot while it runs or waits); "New project"; Services (only for a project that has them); Deleted folders | Conversations: a control "Chats, Sessions, Live" and the list of that kind. Reviews: the reviews, newest first. Board and Team: none | the board or an issue (section 8); a chat or the page that starts one (section 14); a session; a live session as it happens; a review's chat or the page that starts one (section 9); the workspace of the project, or the way to one (section 15) |
+| Projects ⌘1 | the chosen project, or "All projects" | Board (open issues), Conversations ("2 live": sessions that run or wait), Reviews (their number) | Projects ("All projects", then every project with its number of sessions and a dot while it runs or waits); "New project"; Services (only for a project that has them); Deleted folders | Conversations: a control "Chats, Sessions, Live" and the list of that kind. Reviews: the reviews, newest first. Board: none | the board or an issue (section 8); a chat or the page that starts one (section 14); a session; a live session as it happens; a review's chat or the page that starts one (section 9) |
 | Repository ⌘2 | the chosen project, or "Repository" | Worktrees (their number), Branches, Changes, Tables, Flame graph | Projects (every project with its number of worktrees); "New project"; Deleted folders | none | that view of the chosen project's repository; "Pick a project" while none is chosen |
 | Dashboard ⌘3 | "Dashboard" | Dashboard | Activity: Sessions, Prompts. Savings: Savings, Rules, Replay, Cache. Graph: Folders | none | that page |
+| Workspaces ⌘4 | the name of the workspace that shows with its menu "…" (My agent, Pause all agents, Invite, Rename, Leave); "Workspaces" while none does | Chat (a dot while a post is not read, amber when one names the person here), Branches (how many are open, amber while one of them waits for the person here), Repositories (their number, "1 of 4" while not all are connected here), People ("2 online"); none without a workspace | Workspaces: one row each, with an amber dot while something waits there for the person here, else a dot while a post is not read; then the requests to join of this computer that still wait. "New workspace"; "Join with a link" | none | that part of the workspace, or the page that makes or joins one (section 15) |
 | Settings ⌘, | "Settings" | none | AI: AI providers, Code review. Projects: Board, Team link. Engine: Proxy, Codex, Tokens. App: Appearance, Updates | none | that page |
 
 **Places.** Where the user is, is one value, `state::Place`: the icon and page (`Section`), the project, the part
-of Projects (`ProjectPart`: Board, Conversations, Reviews, Team), the kind of conversation (`ConvKind`: Chats, Sessions,
+of Projects (`ProjectPart`: Board, Conversations, Reviews), the kind of conversation (`ConvKind`: Chats, Sessions,
 Live), the open issue, chat, session, live session and review, the view of the repository (`RepoTab`), the service
-the project is narrowed to, and the page of Settings (`SettingsPage`). Every move goes through `AppState::go`, which
+the project is narrowed to, the workspace and its part (`WorkspacePart`: Chat, Branches, Repositories, People), and
+the page of Settings (`SettingsPage`). Every move goes through `AppState::go`, which
 keeps the place that is left for Back (50 steps). The question "is this on the screen" is asked in one place, the
 `shows_*` functions of `AppState`; no view compares sections itself.
 
@@ -101,6 +105,10 @@ keeps the place that is left for Back (50 steps). The question "is this on the s
   again. Choosing another project closes the issue, chat, session and review that were open and forgets the
   service. The menu "…" behind the title has Rename, Services and, for a project the user made, Remove from
   Argus (section 4).
+- **The workspace is a choice of its own.** People share it, so it is not a part of a project: choosing a project
+  does not change it, and choosing a workspace does not change the project. Another workspace shows on the part that
+  was open. A workspace that is gone gives way to the first one of the list, and "New workspace" and "Join with a
+  link" open what was made or joined on its chat.
 - **Projects of one name** (two clones named "repo") are told apart by the folder above each, dim, at the
   right of the row before the number: "repo  client-a", "repo  client-b". It takes as many folders as it needs
   ("one/app", "two/app"). Projects of one name in ONE folder (two neighbours the user gave the same name) have
@@ -123,9 +131,11 @@ keeps the place that is left for Back (50 steps). The question "is this on the s
 - **Folded groups.** A click on the name of a group folds it and opens it again. Which groups are folded is kept
   in the preferences (`sidebar_folded`, the name of the group and yes or no) and holds for both icons. A file
   from before 0.7.0 has no such key: then every group is open but "Deleted folders".
-- **Remembered**: the icon, the part, the kind of conversation, the project, the view of the repository and the
-  window's frame (`~/.argus/desktop.json`). Settings is never the place the app opens on. A file of 0.5.5 that
-  names "board", "chat", "live", "reviews" or "projects" opens the place that took its role. Conversations opens
+- **Remembered**: the icon, the part, the kind of conversation, the project, the view of the repository, the
+  workspace and its part, and the window's frame (`~/.argus/desktop.json`). Settings is never the place the app
+  opens on, and a key that this version does not know opens the first place. A file of 0.5.5 that
+  names "board", "chat", "live", "reviews" or "projects" opens the place that took its role. A file of 0.8.0 that
+  names the part "team" opens Workspaces, on the workspace of its project when it has one. Conversations opens
   on Sessions until Chats was opened once, because the list of chats starts Codex.
 - ⌘N starts a chat from every place: Projects > Conversations > Chats, on the page that starts one.
 - **Search** (⌘K, or its icon in the rail): a panel over the window with the tabs Sessions, Issues, Reviews,
@@ -202,11 +212,12 @@ keeps the place that is left for Back (50 steps). The question "is this on the s
     link is written (`src/app.py:12`, `file://…`), is shown in the Finder and never opened. Any other address is plain
     text: the words can come from a page that the agent read. The tooltip of a link says where it leads.
   - **The words of a third party** (a teammate, or a teammate's agent; `Block::Said`) stand at the left in a bubble with
-    a hairline and the ground of a card, under a line with who said it ("Bat", "Bat's Codex" with the mark of an agent)
-    and the time. They are shown as they were written: no markdown, and nothing in them is a link, because they come
-    from another computer. A speaker is named once for what they say in a row; the name comes again after five minutes
+    a hairline and the ground of a card, under a line with who said it ("Bat", "Bat's agent" with the mark of an agent and
+    its program) and the time. The words of a person are shown as they were written. The answer of an agent is markdown.
+    In both only `@name` of a member and `#name` of a branch of the workspace are links, and they lead to pages of the
+    app: an address, a link or a picture a teammate wrote stays plain text, because it comes from another computer. A speaker is named once for what they say in a row; the name comes again after five minutes
     of silence, after another speaker, after a fact and under a new day. The right side stays for the person at this
-    computer: an agent of this computer is at the left too, as "Your Codex".
+    computer: an agent of this computer is at the left too, as "Your agent".
   - A fact that Argus wrote down (somebody joined, a task started, a branch was shared) is one slim quiet line, and a
     centred pill names the day where it changes ("Today", "Yesterday", "Dec 3").
   - What the team said since the turn before, as the agent of an issue got it (`Block::Team`), is one folded line,
@@ -292,7 +303,8 @@ keeps the place that is left for Back (50 steps). The question "is this on the s
 - **Menu-bar panel** (360 px, `WindowKind::PopUp` under the status item, closes when it loses the focus): the
   proxy's state with Start or Stop, "Saved in today's sessions" (removed less added, each session with all its days; "Added in
   today's sessions" when Argus added more) and sessions finished, the chat that waits for an answer (several share the row),
-  the projects last used with their dots, then a 44 px bar with "Open Argus",
+  what waits in a workspace ("Tomo wants to join cart-demo", "4 things wait for you"; a click opens the workspace), the agents of
+  this computer that work for one ("1 agent works", with Stop, which stops them all), the projects last used with their dots (five, three beside one such row and two beside both), then a 44 px bar with "Open Argus",
   an update and "…". The status item is an eye as a template image. If the panel cannot be placed, the item falls back to an `NSMenu` with the same commands.
 
 ### Design system (binding for every screen)
@@ -436,7 +448,7 @@ up into the head (section 8).
 `page_width(window)` wide, what the rail, the sidebar and its own two sides of 24 px leave: 716 px in the smallest
 window (`PAGE_MIN`; no table and no row of numbers may be wider), 996 px in the default one. Below
 `LIST_GIVES_WAY` 1,200 px the list column gives way to what is open. Text is at most `READING_WIDTH` 720 px wide.
-Native full screen (green button, ⌃⌘F). Keys: ⌘1 Projects, ⌘2 Repository, ⌘3 Dashboard, ⌘, Settings, ⌘K search,
+Native full screen (green button, ⌃⌘F). Keys: ⌘1 Projects, ⌘2 Repository, ⌘3 Dashboard, ⌘4 Workspaces, ⌘, Settings, ⌘K search,
 ⌘N a chat, ⌘[ ⌘] back and forward, ⌘B (and ⌃⌘S) the sidebar, ⌘\ the list, ⌘R refresh, ⌘W closes the window, ⌘Q
 quits, Esc closes what is open. The View menu has the same places and commands. In a dialog Return presses the
 button that has the focus. "Post to GitHub" begins at Cancel, a step of git (Push, Commit) at its button. In a
@@ -461,8 +473,8 @@ a sheet, or the height of a button in one.
 | Width | Constant | Use it for | In the app |
 |---|---|---|---|
 | 360 | `DIALOG_SMALL` | a question with two buttons | every question: remove a project; delete an issue, a context, a graph, a review, a profile, a key; stop Argus; re-enable a rule; of the team: open a teammate's branch in a worktree, leave a workspace, remove a member, reset the identity |
-| 480 | `DIALOG` | a form with a few fields | New project, Rename; of the team: New workspace, Join a workspace, Admit, Invite, Share a branch |
-| 640 | `DIALOG_LARGE` | a list, or a long text | Services, a context, a step of git, Post to GitHub; the members of a workspace; the search panel |
+| 480 | `DIALOG` | a form with a few fields | New project, Rename; of the team: New workspace, Rename workspace, Join a workspace, Admit, Invite, Share a branch |
+| 640 | `DIALOG_LARGE` | a list, or a long text | Services, a context, a step of git, Post to GitHub; the search panel |
 
 - A dialog has a title, a body and a foot. The body scrolls inside when it is long; the title and the foot stay.
   A dialog is at most 600 px high, and never higher than the window less 16 px over and under it: in the smallest
@@ -485,7 +497,7 @@ a sheet, or the height of a button in one.
 
 | Width | Constant | Use it for | In the app |
 |---|---|---|---|
-| 320 | `SHEET_NARROW` | a few facts about what is chosen | none yet as a sheet; the panel at the right of the Team page is this wide (section 15) |
+| 320 | `SHEET_NARROW` | a few facts about what is chosen | none yet as a sheet; the panel at the right of the chat of a workspace is this wide (section 15) |
 | 480 | `SHEET` | one thing to read and to change | a task of the plan of an issue |
 | 640 | `SHEET_WIDE` | a long text | a session with its requests, a prompt before and after |
 
@@ -604,26 +616,32 @@ the close button of a dialog and of a sheet has a name for a screen reader, and 
 | `api/chat.rs` | chats | serde types, bodies and paths for the endpoints in section 14 |
 | `api/team.rs` | team | serde types, bodies and paths for the endpoints in section 15; reads and writes a time of the contract (`unix_of`, `rfc3339`) |
 | `cli.rs` | foundation | finds the CLI (`~/.local/bin/argus`, then `~/.local/bin/lge`, then a path from settings) and runs subcommands with `--json` on the background executor |
-| `state.rs` | foundation | `AppState` entity: polling (status 3 s, projects 5 s while visible), last-good snapshot, errors, seen-marks, prefs (`~/.argus/desktop.json`); where the user is (`Place`, `Rail`, `Section`, `ProjectPart`, `ConvKind`, `RepoTab`, `SettingsPage`), the history of places, and the `shows_*` questions |
+| `state.rs` | foundation | `AppState` entity: polling (status 3 s, projects 5 s while visible), last-good snapshot, errors, seen-marks, prefs (`~/.argus/desktop.json`); where the user is (`Place`, `Rail`, `Section`, `ProjectPart`, `ConvKind`, `RepoTab`, `WorkspacePart`, `SettingsPage`), the history of places, and the `shows_*` questions |
 | `ui/shell.rs` | foundation | the window: rail, sidebar, list column and content, the window buttons, which view a place shows, the fade of a place that comes in, the message card |
 | `ui/overlay.rs` | foundation | everything that lies over a page, in one set of sizes ("Sizes" in section 2): the dialogs (`open`, `inside`, `foot`, `button`), a question (`Question`), a sheet at the right edge (`sheet`), a notice (`Notice`, and the words of the message card), and the heights of a button (`ButtonHeights`) |
 | `ui/motion.rs` | foundation | movement between two places of a page ("Motion" in section 2): where an element was drawn last (`Seen`, `watch`), a way between two places (`Route`, `Pin`, `slot`), a box that goes along it (`fly`: gone at its end; `grow`, `rest`, `shrink`: the panel out of a chip and back), what leaves and is still drawn (`Leaving`, `still_leaving`), and the short fade that takes their place with "Reduce motion" (`REDUCED`) |
-| `ui/rail.rs` | foundation | the rail of icons: the three places, the button for light and dark, Search, Settings, the dot of the engine |
-| `ui/work.rs` | foundation | what the Projects icon shows: the board or an issue, a chat, a session, a live session, a review or the team, each view made when its part is shown and kept |
-| `ui/sidebar.rs` | foundation | what the sidebar lists for each icon of the rail, the menu of the chosen project, and its status line |
+| `ui/rail.rs` | foundation | the rail of icons: the four places with their dots, the button for light and dark, Search, Settings, the dot of the engine |
+| `ui/work.rs` | foundation | what the Projects icon shows: the board or an issue, a chat, a session, a live session or a review, each view made when its part is shown and kept |
+| `ui/sidebar.rs` | foundation | what the sidebar lists for each icon of the rail, the menu of the chosen project or of the workspace, and its status line |
 | `ui/parts.rs` | foundation | the parts every page is built of: sidebar rows, the buttons of the rail, the strip over the content with the place in words, page and reader headers, the buttons of a head (`head_button`, `icon_button`), list rows, the one chip shape and the one dot, badges, cards, empty states |
 | `ui/search.rs`, `ui/ask.rs` | foundation | the ⌘K panel, and its tab "Ask the code" |
 | `ui/reader.rs` | conversations | the header over a conversation and its facts |
 | `ui/widgets.rs`, `ui/icons.rs` | foundation | shared pieces: rows, state dot, section header, empty state, number/byte/percent/time formatters (ported verbatim from the web page's JS); the Lucide icons the default bundle lacks |
 | `ui/overview.rs`, `ui/charts.rs` | foundation | the dashboard of section 2; the map of a year, weekly bars, the bars of a range, the token mix |
-| `ui/chat.rs`, `ui/composer.rs` | conversations | the chat transcript every conversation uses (blocks in, rows measured lazily, follows its end) and the message box |
+| `ui/chat.rs`, `ui/chat/post.rs`, `ui/composer.rs` | conversations | the chat transcript every conversation uses (blocks in, rows measured lazily, follows its end); how a post of a workspace is drawn in it, with its names as links and the links under an answer; the message box |
 | `ui/transcript.rs` | conversations | a Codex session as that transcript: fetches its trace, turns events into blocks |
 | `ui/items.rs` | conversations | the items of a review, an issue or a chat (sections 9, 11 and 14) as that transcript: steps folded, a run as one quiet line, what the team said as one folded line (section 15) |
 | `ui/live.rs` | conversations | the Live list with its menu of what is listed, and the selected session |
 | `ui/chats/mod.rs`, `data.rs`, `list.rs`, `start.rs`, `page.rs`, `words.rs` | chats | section 14: the view of Conversations > Chats; the chats and every change to them (one entity, shared with the menu-bar panel); the list; the page that starts a chat; the open chat; states, facts and groups in words |
 | `ui/chats/follow.rs`, `question.rs`, `model.rs`, `pictures.rs`, `draft.rs` | chats | what of a chat is here already and what to ask for; the card of a question and which key answers; the buttons of access, model and level, and what of them is sent; the pictures of a message; what was typed and not sent |
-| `ui/team/mod.rs`, `data.rs`, `calls.rs`, `words.rs`, `page.rs`, `panel.rs`, `dialogs.rs`, `samples.rs` | team | section 15: the view of Projects > Team; what the engine says about the link, the workspace of the chosen project and its channel, and every change to them (one entity, shared with the sidebar); one call for each line of the contract; what the page says, worked out from the answers (the rows of the channel, which post is mine, what is unread, the state of a shared branch); the page; the panel at its right; what the page asks in a dialog; the sample answers of the fixture switch |
-| `ui/team/dialogs.rs`, `forms.rs`, `invite.rs`, `share.rs`, `members.rs` | team | section 15, "The dialogs": the one way to every dialog of the team (`Ask`, `open`), its questions and the parts its forms share; the forms New workspace, Join and Admit; the link and the code of an invite, held by that dialog alone; which branch to share; the members with a role select and Remove for the admin |
+| `ui/team/mod.rs`, `page.rs`, `start_page.rs` | team | section 15: the view of Workspaces; the frame its pages stand in (the strip, the lines under it, the menu of a workspace, the parts the pages share) and which state it is in (`shape`); the page without a workspace |
+| `ui/team/chat_page.rs`, `branches_page.rs`, `repositories_page.rs`, `people_page.rs` | team | section 15: one page for each part of a workspace, a view of its own each |
+| `ui/team/channel.rs`, `names.rs`, `message_line.rs`, `ask_menus.rs`, `ready_card.rs`, `lines.rs` | team | the parts of the chat: the posts as rows of the transcript with what an answer belongs to and what it did; the names in a text (`@`, `#`) as the engine reads them; who will answer the text in the box, in one line; the menus "Ask an agent" and "Branch"; the card "Finish on this computer"; the lines under the strip |
+| `ui/team/agent_words.rs`, `agent_card.rs`, `agent_form.rs` | team | every sentence about an agent (the button of the strip, the own state, a run that ended, what stands beside a name, the rows over the message box); the card "My agent" of People; the dialog that says what it may do |
+| `ui/team/branches/`, `changes.rs`, `pull.rs`, `new_branch.rs` | team | the branches of a workspace: the list, one branch with who works in it, the changes of one member or of all, a pull request, a new branch |
+| `ui/team/panel.rs`, `members.rs` | team | the panel at the right of the chat, built of the words of the pages; what the admin may change of a member, and the words for it |
+| `ui/team/data.rs`, `calls.rs`, `words.rs`, `samples.rs`, `samples_work.rs` | team | what the engine says about the link, the workspaces and their channels, and every change to them (one entity, shared with the sidebar and the rail); one call for each line of the contract; what the pages say, worked out from the answers; the sample answers of the fixture switch, with what the writes do to them |
+| `ui/team/dialogs.rs`, `forms.rs`, `form_parts.rs`, `new_form.rs`, `join_form.rs`, `repo_form.rs`, `invite.rs`, `share.rs` | team | section 15, "The dialogs": the one way to every dialog of the team (`Ask`, `open`) and its questions; Rename and Admit; the fields several forms have (the own name, the address, the folders); New workspace; Join; Add repositories and Rename a repository; the link and the code of an invite, held by that dialog alone; which branch to share |
 | `ui/team/link_page.rs` | team | Settings > Team link: the switch, the address, the port, the name, the fingerprint, the workspaces, what leaves this computer, Reset identity |
 | `ui/team/overlap.rs` | team | the files of the open issue that a teammate changes too: who asks and when, the words of the line, the line on the issue's page |
 | `ui/board/mod.rs`, `data.rs`, `columns.rs`, `card.rs`, `filter.rs`, `context.rs` | board | section 8: the view of Projects > Board; the board's data, the columns of each project and every change to an issue or a context; the head, the filter row and the columns; a card; what narrows the board; the dialog of a context |
@@ -641,7 +659,7 @@ the close button of a dialog and of a sheet has a name for a screen reader, and 
 | `ui/replay.rs`, `ui/prompts.rs`, `ui/settings.rs` | tabs D | Replay, Prompts, Settings (a place of the main window: its eight pages, incl. proxy, Codex, tokens, updates, appearance) |
 | `ui/projects/mod.rs`, `page.rs`, `project.rs`, `sessions.rs`, `worktrees.rs`, `lanes.rs`, `branches.rs`, `review.rs`, `git.rs` | projects UI | phase-2 views: `sessions.rs` is the list of Conversations > Sessions and `page.rs` the session that is read; `project.rs` is the Repository icon, a short header over one of its five views; `review.rs` is the view called Changes; `git.rs` is Commit, Push and Create pull request in Changes, and their dialogs |
 | `ui/projects/manage.rs`, `service.rs` | projects UI | the four dialogs of a project (make one of a folder, rename it, set its services, remove it from Argus); the services of a monorepo as the sidebar and the lists of conversations use them |
-| `ui/projects/data.rs`, `style.rs`, `fixtures.rs` | projects UI | the selected project's detail and commits shared by its views (fetched off the main thread, notify on change); tokens and formats of these views; the debug-only `ARGUS_DESKTOP_FIXTURES=1` switch that answers from `desktop/fixtures/projects` (a constant `false` in release builds); `ARGUS_DESKTOP_FIXTURES_DIR` puts a small folder in front of it, such as one of `desktop/fixtures/chat-*`, one for each state of the page of a chat. The samples answer the writes of 0.6.0 (columns, an issue, a project) as the engine does and keep the result in memory until the app quits; those of the team are in `ui/team/samples.rs`, with a folder for each state of the Team page (`desktop/fixtures/team-*`) |
+| `ui/projects/data.rs`, `style.rs`, `fixtures.rs` | projects UI | the selected project's detail and commits shared by its views (fetched off the main thread, notify on change); tokens and formats of these views; the debug-only `ARGUS_DESKTOP_FIXTURES=1` switch that answers from `desktop/fixtures/projects` (a constant `false` in release builds); `ARGUS_DESKTOP_FIXTURES_DIR` puts a small folder in front of it, such as one of `desktop/fixtures/chat-*`, one for each state of the page of a chat. The samples answer the writes of 0.6.0 (columns, an issue, a project) as the engine does and keep the result in memory until the app quits; those of the team are in `ui/team/samples.rs`, with a folder for each state of Workspaces (`desktop/fixtures/team-*`) |
 | `ui/projects/tables.rs`, `tables_text.rs`, `diagram.rs`, `diagram_view.rs` | projects UI | section 13, Tables: the page, its words and rows, the layout of the diagram, its canvas |
 | `ui/projects/profiles.rs`, `profile_text.rs`, `flame.rs`, `flame_view.rs` | projects UI | section 13, Flame graph: the page, its words, the layout of the graph, its canvas |
 | `ui/projects/paint.rs`, `plain_table.rs`, `blank.rs` | projects UI | what both use: text and cards on a canvas, a table of texts, a page without an answer |
@@ -2243,120 +2261,227 @@ there. The branch of a new worktree can have other settings: they are looked at 
 
 ## 15. Team: a workspace on one network
 
-A **workspace** is one project that a few computers of one network share. Its members see who is online and on
-which branch, talk in one channel that their agents can read, and pass branches to each other. One computer is
-its admin. Everything goes from engine to engine over the team link (a port of its own, 8788); the app only
-talks to its own engine. How the words of a teammate are drawn: "Conversations" in section 2.
+A **workspace** is a few repositories that the computers of one network share. Its members see who is online and on
+which branch, talk in one chat with each other and with each other's agents, and change code in the branches of the
+workspace at the same time. One computer is its admin. Everything goes from engine to engine over the team link (a
+port of its own, 8788); the app only talks to its own engine. How the words of a teammate are drawn: "Conversations"
+in section 2.
 
-**The link is off until the user turns it on.** Nothing listens and nothing is sent before that. A viewer reads;
-a participant also posts, shares and fetches; only the admin invites, admits and removes. A branch is shared by
-its owner's click and by nothing else, and what a teammate fetched is opened in a worktree of its own, never in
-one of the user's. After a new fetch the engine moves that same worktree forward, and only by the user's click.
+**Three rules.** The link is off until the user turns it on: nothing listens and nothing is sent before that. An agent
+does nothing for a workspace until its owner says what it may do there by itself, for each workspace anew. A viewer
+reads; a participant also writes, asks agents and works in the branches; only the admin invites, admits and removes.
 
-### The page (`ui/team/page.rs`, `panel.rs`)
+### Workspaces (`ui/team/page.rs`, and a file for each page)
 
-Projects > Team, the fourth row under a project. It has no list column. What it shows follows what the engine
-said, and each state has its place:
+Workspaces is the fourth icon of the rail (⌘4). Its sidebar has the four parts of the workspace that shows, Chat,
+Branches, Repositories and People, and under them every workspace of this computer; there is no list column. What
+the content shows follows what the engine said (`page::shape`), and each state has its place:
 
-| What is known | The page |
+| What is known | The content |
 |---|---|
-| no project is chosen | "Pick a project": a workspace belongs to one |
-| the engine does not know `team` | "Team is not here yet", with the sentence every page has for an older engine |
+| the engine is older than the app (it does not know `team`, or its `GET team` has no `suggested_name`) | "Argus needs an update for this", the sentence every page has for an older engine, and "Open Updates" |
 | no answer yet | grey shapes; when the answer did not come, the error with "Try again" |
-| the project has no workspace | a card (480): "This project has no workspace", what a workspace is in two lines, "New workspace" (the main button) and "Join with a link". While the link is off, under a line: "The team link is off" with "Team link settings". Under another line "You asked to join", one row for each request of this computer that still waits, or that was refused or failed in the last five minutes as this app saw it (the engine gives no time): where, and "waiting for the admin", "the admin refused" or why it failed. A request that let this computer in is not listed: its workspace is there. A request the engine names a project for (`project_id`) shows on that project alone, any other on every project without a workspace (`words::asked_to_join`) |
-| the project has a workspace | the workspace, below |
+| this computer has no workspace, or a project without one led here | the page that makes or joins one |
+| a workspace that did not answer yet | grey shapes in the form of its part; when the answer did not come, the error with "Try again" |
+| a workspace | the page of the part that is chosen |
 
 ```text
- Projects / Team / cart-demo                          [Invite] [Share branch] […]
- ┌ Tomo wants to join · 192.168.1.31                        [Admit…] [Refuse] ┐
- └ d09b 5f37 a2e8 4c16 …                                                      ┘
- ──────────────────────────────────────────────────┬──────────────────────────
-                     Yesterday                     │ MEMBERS · 2 online
- Bat  15:03                                        │ ● Bat               Admin
- ╭ Welcome. I take the cart totals. ╮              │   argus/12-… · 3 files
-                    ╭ Good. I am on the saved card ╮│   Codex · issue 12 · task 2 of 5
- Bat started issue 12 · task 1 of 5                │ SHARED BRANCHES
- ╭ Codex wants to tell the team · issue 7 ───────╮ │ fix/price-rounding
- │ the whole text                  [Drop] [Post] │ │ Bat · 2 files       [Fetch]
- ╭ Message to the team                     [Send]╮ │ OVERLAPS
- ╰ Your teammates read this, and the agents they …╯│ ⚠ apps/api/src/checkout/charge.ts
+ shop                   …  │ Workspaces / shop / Chat                     [● My agent works] [Invite]
+                           │ ┌ Your changes in #prices do not fit with what others sent: 1 file …  [Show] ┐
+ Chat                 • 2  │──────────────────────────────────────────────┬──────────────────────────
+ Branches             • 5  │ ╭ Finish on this computer            Later ╮ │ People · 7 online
+ Repositories      2 of 4  │ ╰ docs is here, deployment is not. [Connect]╯│ ● Bat (you)         Admin
+ People          7 online  │ Saraa  10:38                                 │   agent works on #checkout
+ ───────────────────────── │ ╭ @bat-agent please make the button of … ╮   │ Branches
+ ⌄ Workspaces              │ ⚙ Ren's agent  Codex  10:41                  │ #fix-login      ● 1 at work
+   shop                 •  │   answers Saraa: who knows why …             │ #prices        ● Fix needed
+   docs           waiting  │ ╭ The build of web runs the type check … ╮   │ Same file changed by two
+ + New workspace           │ ● Your agent is working on #checkout · 2 min Stop │ ⚠ web src/login.css
+ ⚯ Join with a link        │ ╭ Message to the team   [Ask an agent ⌄] [Branch ⌄]  [Send]╮
 ```
 
-- **The strip** names the place, "Projects / Team / <name of the workspace>". At its right, 28 high: Invite (the
-  admin only), Share branch (not for a viewer), and a menu with Members and Leave. Leave asks first.
-- **Lines under the strip**, each a banner in the warn tone with its buttons (24 high):
-  - what became of the workspace (`words::standing`), before every other line: on a computer the admin removed,
-    "The admin removed this computer from the workspace. Leave it to make or join another." with "Leave workspace"
+- **The sidebar.** The title is the name of the workspace, and "…" behind it is its menu: Invite… (the admin only),
+  My agent… (for a viewer "My agents read this workspace" with a check), Pause all agents or Let the agents work
+  (everybody who takes part), "Show my open changes to members" with a check (who takes part; off until it is switched
+  on; under it "Members then see the lines you changed in the connected folders, also before you commit."), Rename… (the
+  admin only), and Leave…, which asks first. Behind Chat stands a dot in the accent while a
+  post is not read, with the number of the posts that name the user or their agent; behind Branches how many are open,
+  with an amber dot while a change of the user's does not fit with what others sent; behind Repositories how many are
+  connected here ("2 of 4", or "3" when all are); behind People who is online. The tooltip of a row says it in words
+  (`sidebar::part_tip`). A row of the group shows its workspace on the part that is open; its tooltip has the whole
+  name and what the dot stands for. A request of this computer that waits is a dim row ("waiting"), one that ended is
+  there for five minutes ("not in"), and both lead to the page that says how they stand.
+- **The strip** names the place, "Workspaces / <name of the workspace> / <part>". At its right, 28 high: the own agent
+  in two or three words with its dot ("Turn on my agent", "My agent: changes code", "My agent works", "My agent cannot run"
+  in the warn colour), which opens the dialog of the agent and whose tooltip says why (`agent_words::label`, `why`);
+  not for a viewer. Then Invite, for the admin (on People it stands in the head of the page instead), and the menu of
+  the workspace while the sidebar is hidden.
+- **Lines under the strip**, over every part, each a banner in the warn tone with its buttons (24 high). At most three
+  show, and a quiet line counts the rest ("2 more"). In this order:
+  - what became of the workspace (`words::standing`): on a computer the admin removed,
+    "The admin removed this computer from the workspace. Your folders stay on this computer." with "Leave workspace"
     (it asks first); after the admin left, "The admin left this workspace. Nobody can be admitted or removed any
-    more." A removed computer has no message box and no "Share branch", no Fetch and no Post of a draft; a
-    workspace whose admin left keeps its message box and its buttons: the members that stay still post to each
-    other;
+    more." A removed computer has no message box and no button that changes something; a workspace whose admin left
+    keeps them: the members that stay still write to each other;
+  - while the link is off, or on and not listening: what that means, and "Turn on" when nothing but the switch is
+    missing, else "Team link settings";
   - for the admin, one for each request to join: the name, the address, the whole fingerprint in groups of four
     (monospace, so two people can compare it by reading), "Admit…" (the main button: it opens the dialog with the
-    role) and "Refuse";
-  - while the link is off, or on and not listening: why, and "Team link settings".
+    role) and "Refuse". An invite that lets people in by itself makes no such line;
+  - `lines.rs`: the pause of all agents, who made it and when ("Let them work" for everybody who takes part); for each branch where
+    changes of the user do not fit with what others sent, how many files in which repository ("Show" opens the page of
+    the branch); and the folder of the own agent that has changes which were not sent ("Send them", or "Undo them…"
+    after a question). The folder of the user is not that of the agent, and no button here touches it.
+
+**The page without a workspace** (`start_page.rs`): "Work together in one workspace", or "<project> has no workspace
+yet" when the last place of 0.8.0 was the team of a project (`TeamData::lead` shows the workspace of that project as
+soon as the list names one), what a workspace is in two sentences, "New workspace" (the main button)
+and "Join with a link". While the link is off, under a line: "The team link is off" with "Turn on", or "Team link
+settings" while no address is chosen. Under another line "You asked to join", one row for each request of this
+computer that still waits, or that was refused or failed in the last five minutes as this app saw it (the engine
+gives no time): "docs: looking for 192.168.1.44" while the other computer did not answer yet (`reached`), "docs: the
+admin has not let you in yet", "docs: refused" or why it failed; one that ended has "Ask again". A request that let
+this computer in is not listed: its workspace is there (`words::asked_to_join`).
+
+**Chat** (`chat_page.rs`):
+
 - **The channel** is a conversation (`ui/chat.rs`), in the reading column. Others at the left under their name, the
   person at this computer at the right, facts as slim lines, a pill for each day. Which post is at the right is
   decided in one place (`words::is_mine`): the author is this computer and a person. A fact is written here from
   what the post names ("Bat finished issue 12 · task 2 of 5 · 3 files"), but for who joined, left or was removed:
   the author of such a post is the admin's computer and the member is named in its text alone, so the engine's
   sentence is shown as it is ("Tomo joined as a viewer.", "Tomo was removed."). A kind of post that this version
-  does not know is shown with its own text and breaks nothing. With no post: "Nothing was said yet".
-- **The drafts** stand over the message box, one card each: "Codex wants to tell the team · issue 7", the whole
-  text as it would be sent (it scrolls inside after 160 px), "Nothing is sent until you post it.", Drop and Post.
-  An agent never posts by itself.
-- **The message box**: "Message to the team", Send; Enter sends, Shift+Enter adds a line. The line under it says
-  who reads it, in one sentence whatever the own switch is set to: "Your teammates read this, and the agents they
-  let read the channel." (teammates always; the agents of a member only while that member has "My agents read
-  this workspace" on). What could not be sent comes back into the box. A viewer has no box but a quiet card with
-  the reason: "You are a viewer here. A viewer reads the channel and does not post."; a removed computer: "This
-  computer is no longer in the workspace. Nothing can be posted from here."
-- **The panel** at the right is 320 wide (`SHEET_NARROW`), part of the page and not a sheet: it has a line at its
-  left and scrolls by itself. Three headings:
-  - **Members · N online**: a state dot (working: online with an agent that runs; green: online; a ring: away; dim:
-    never seen), the name ("(you)" for this computer), the role at the right. Under the name the branch of the
-    worktree that has changes with "3 files", and a line for each agent that runs: "Codex · issue 12 · task 2 of 5".
-    The tooltip says when an away member was last seen. Online is counted in one way (`Workspace::presence_of`),
-    for N here and for the row of the sidebar: this computer is online only while its link listens and it was not
-    removed, so with the link off it has the ring and not the green dot. A member who left (`left`) has the dim
-    dot, "Left" in the place of the role and nothing under the name.
-  - **Shared branches**: the branch in monospace, then one line as high as its button, so a row never grows when
-    its state changes: "Bat · 2 files" with Fetch; "Fetching · 340 KB" with the button busy; "The fetch failed" in
-    the bad colour with "Try again" and the reason under it; "Bat · 7 files · fetched" with "Open in a worktree";
-    "… · opened" with the name of the worktree under it; one's own: "You · 4 files" with "Stop sharing". A branch
-    whose owner shared it again after more commits (the head that was fetched is not the head on offer) has Fetch
-    again, opened or not, with "New commits since your fetch" under it. A fetch does not move a worktree that
-    stands: after the app fetched over one, the opened row has "Update worktree", which asks the engine to open
-    the branch again; the engine moves the worktree forward, or refuses and says why. The engine does not say at
-    which commit a worktree is, so the button is there only after a fetch of this run of the app
-    (`words::update_offered`). A viewer has no button.
-  - **Overlaps**: a file two members change at once, with the warn mark, and "Also changed by Bat on <branch>".
-  Each heading says in a sentence when it has nothing.
-- **Narrow window.** In the smallest window (1040 wide) the panel keeps its 320 and the channel has what is left,
-  about 440 px; the message box and the drafts are as wide as the channel.
+  does not know is shown with its own text and breaks nothing. With no post: "Nothing was said yet"; in a workspace
+  that nobody else is in: "Only you are here yet", with Invite.
+- **A name in a post** is a link (`channel.rs`, `ui/chat/post.rs`): `@saraa-agent` opens People, `#fix-login` the page of
+  that branch. Only a name that is there is one, and nothing else in the words of a teammate is: an address stays text.
+  The answer of an agent is markdown, without pictures and without links of its own. It has over it whom it answers, with
+  the first words of that post (a click goes to it), and under it its branch, what it changed there ("Show changes") and
+  the pull request.
+- **The card "Finish on this computer"** (`ready_card.rs`) stands over the posts of a member until both of its questions
+  are answered, or for this run of the app until "Later": which repositories of the workspace are here ("web and api are
+  here, deployment is not." with "Connect 2", and "Choose a folder…" for the ones that are not), and what the own agent
+  may do by itself. Nothing is chosen for the user; the button under the choices says "Keep it off" or "Turn on". It
+  takes at most half of the window and scrolls inside; its head and its button stay, and while not everything has room
+  its scroll bar is there all the time. 12 px and a line are between it
+  and the posts, so that a post that scrolls does not touch it.
+- **Status rows** over the message box say what the agents do now, at most four: "Your agent is working on #checkout ·
+  2 min" with Stop, "Tomo's agent waits: Tomo's computer is away. …", "Ren's agent did not run: …" (`agent_words::statuses`).
+  They are worked out from the posts of the last four hours that name an agent and have no answer yet, and from what
+  each engine says of its own agent; no row says that an agent works because it was asked.
+- **The message box**: "Message to the team", Send; Enter sends, Shift+Enter adds a line. `@name` and
+  `#branch` are typed as words, or put into the text by the two menus beside Send (`ask_menus.rs`): "Ask an agent" has
+  every agent with what it may do, an agent that is off dim and with the reason, and "All agents"; "Branch" has the open
+  branches with their repositories, and "New branch…". The line under
+  the text says before it is sent who will answer (`message_line.rs`, "Who will answer" below). There is one box and a
+  text for each workspace: what was typed for one waits while another one shows (`composer::Drafts`), and what could not
+  be sent comes back to the workspace it was for. A viewer has no box but a quiet card with the reason; a removed computer:
+  "This computer is no longer in the workspace. Nothing can be posted from here."
+- **The panel** at the right (`panel.rs`) is 320 wide (`SHEET_NARROW`), part of the page and not a sheet: it has a
+  line at its left and scrolls by itself. It says in short what the other pages show: People with what the agent of
+  each does, Branches (the open ones with how they stand; a click opens the page of the branch) and Same file changed by
+  two. It is there only in a window of 1,200 px or more: in a narrower
+  one the channel has the whole width, and the pages are one click away.
 
-**What is asked, and when** (`ui/team/data.rs`). While the Team page shows: `GET team`, the workspace of the
-chosen project and its channel with `after=<the last post held>`, every second, in one round. While the rows of
-a project show in the sidebar and the page does not: `GET team` every 5 s, for "2 online" and the dot, but only
-while `status.team.on` of the status the app holds anyway is true: the first `GET team` makes the engine write
-its device key, and somebody who never opens this page or Settings > Team link gets none from the app. Else
-nothing. An answer with the same bytes as the one before draws nothing. The channel is only added to, never
-built anew, and a row keeps its number (the post's `seq`; a day line, the number of its day), so nothing jumps:
-the chat follows its foot only while the reader is there, and otherwise offers "Jump to latest".
+**Who will answer** (`message_line.rs`). The line under the message box is worked out from the text while it is typed, by
+the rule of the engine (`argus-team`, `handles`): no agent's name, "The team reads this. No agent starts."; one agent
+that can start, where and on whose account ("Saraa's agent starts when you send this, on Saraa's computer and account.",
+"Saraa's agent works on #fix-login when you send this."); one that only answers while a branch is named, that it will not
+change it; one that cannot start, why, and for the own agent "Turn it on…"; several, up to how many start; a name or a
+branch that nobody has, that it is not there ("Make #new-name…" for a branch). Only names that end in `-agent`, `-codex`
+or `-claude` are reported as unknown, and a name at the very end of the text is not while it is still being written.
+Send is off only while the text is longer than a post may be (4,000 characters): in every other case the post goes to
+the team, whatever the agents do.
+
+**Branches** (`branches_page.rs`): "3 open, 4 closed" under the title, "New branch" at its right (not for a viewer), then
+one list (`branches/list.rs`) with a row of two lines for each open branch, so that a row never grows when its state
+changes: `#fix-login`, its repositories and how it stands at the right ("Fix needed"); under it who works there, how many
+files changed and the pull requests, with the time of the last change. A row opens the page of the branch. Under the list, folded:
+
+- **Closed**: the branches that were closed or merged.
+- **Shared with Argus 0.8.0**: a member with that version shares a branch as a whole. It is fetched and opened here in a worktree
+  of its own, as before: Fetch, "Fetching · 340 KB", "The fetch failed" with "Try again", "Open in a worktree", "Update
+  worktree". What a row says and offers is decided in one place, for the page and for the panel (`branches_page::offer`).
+
+**One branch** (`branches/one.rs`): `#fix-login`, its repositories and who made it, with "Ask an agent" (puts `#fix-login `
+into the message box), "Pull request…" and "…" at the right; the pull requests that are open; what the person at this
+computer has to do, first of all. Then the changes: a choice of whose ("Together", "You", "Saraa's agent", …) and one list of files of
+all repositories, with the lines of the chosen one beside it (`changes.rs`, `ui/projects/diff_pane.rs`). The changes of a
+teammate come from that computer while the page is looked at, before they are sent; until it answers, the page says so.
+Whose changes are open is part of the place, so Back goes to the one before. At the foot the own folder: what is not
+sent, "Show in Finder" and "Send my changes". Files that are never sent, `.env` and the like, wait for nobody: a quiet
+line names them, "1 file stays on this computer: .env", with the reasons in its tooltip, and they are in no other number.
+Those in the folder of the own agent have a line of their own, also after "Undo". What came of a step stays until the next
+one. One dialog makes a branch in
+one or several repositories (`new_branch.rs`), one opens the pull requests, a line for each repository (`pull.rs`); only
+an `https://` address is opened.
+
+**Repositories** (`repositories_page.rs`): "2 of 4 are connected here" under the title, at its right "Add…" (a participant
+and the admin; `repo_form.rs`) and "Connect 2" when several are found. A row for each repository: its name and kind, on
+the right how it is here (`repositories_page::here`): Connected; "Folder missing"; "Found: docs-site" with Connect; "Here in
+2 folders" with a menu of them; "Not on this computer" with "Choose a folder…", and in its place "Argus is looking for
+docs-site on this computer." while the engine has not looked at every project. Under the name its folder and who has it
+("~/src/shop-web · 5 of 8 members have it"; a long path gives way). "…" has Open its board, Open the repository, Rename… and
+Disconnect here (reversible, so it asks nothing: "Members no longer see your branches there. Nothing is deleted.") and, for
+the admin, Remove from the workspace…, which asks first. What the engine refuses stands under the row it is about. No code
+is sent by connecting: a folder is found by its first commits (`candidates`), and the user says which one it is.
+
+**People** (`people_page.rs`): "7 online" under the title, Invite at its right for the admin (the main button while nobody
+else is there), then two groups:
+
+- **My agent** (`agent_card.rs`; not for a viewer): what it may do, what it does now, the runs of this hour and day, with
+  Stop and "Change…" ("Turn on…" while it is off); the posts that wait for it, each with "Leave out" and, when it came
+  too late to be answered by itself, "Answer now"; its last three runs with what they did, or why something was left undone.
+- **Members**: a state dot (working: online with an agent at work; green: online; a ring: away; dim: never seen or left),
+  the name ("(you)" for this computer; its tooltip has the whole fingerprint), `@name`, and "Online" or "Away · last seen
+  09:40"; the member's agent with its dot, its program and what it does ("agent at its limit, goes on at 15:02 · Codex");
+  the worktrees, those with changes first, at most four, the rest counted, and "Show changes" behind one that its owner
+  shows, while that computer is online; the agents of its issues. "Argus 0.8.0: reads
+  and writes the chat only." for a member whose engine is older. At the right "Ask", which puts `@saraa-agent ` into the
+  message box; for the admin a select of the role, which changes it at once, and Remove, which asks first; for the others
+  the role as words. What the engine refuses stands under the member it is about.
+
+**The open changes of a member** (`worktree_page.rs`): "Saraa's changes in web" with the branch and the folder, the way
+back to People at its left and how old the changes are at its right, and under it the same list of files with the lines
+beside it as on the page of a branch (`changes.rs`). It is a place of its own, so Back leads to People. Nothing of it is
+kept: once its owner shows it no longer, "These changes are not here any more" stands there, also in the place of what
+was read before.
+
+Online is counted in one way (`Workspace::presence_of`), for the page, the panel and the sidebar: this computer is
+online only while its link listens and it was not removed, so with the link off it has the ring and not the green dot.
+Each group says in a sentence when it has nothing.
+
+**What is asked, and when** (`ui/team/data.rs`). While a part of a workspace shows: `GET team` and that one workspace,
+and with its chat also the channel with `after=<the last post held>`, every second, in one round. While the page
+without a workspace shows: `GET team` every second. With People also `agent/turns` when the state of the own agent or
+its counts changed. While the page of an issue shows and the status says that the link is on: `GET team` every 10 s,
+for the line about files that others change too. Else nothing: the first `GET team` makes the engine write its device key, and somebody who never opens
+Workspaces or Settings > Team link gets none from the app. What waits for the user is in the status, which the app asks for
+anyway (`status.team`: `joins`, `needs`, `mentions`, `working`): the dot of the rail with its tooltip and two rows
+of the menu-bar panel are made of it (`words::waits`, `waits_words`, `agents_at_work`). Only when `joins` is not 0 that
+panel asks `GET team` once, for the names. An answer with the same bytes as the one before draws nothing.
+
+What came is held per workspace, by its id, for as long as the window lives: a workspace that is shown again is there
+at once, and its channel is read on from the last post held, not from the start. Posts are taken only when they follow
+on what is held, so an answer that arrives late leaves no gap. The last post held comes once more each time: when
+another one has its number now, this computer left the workspace and joined it anew, its channel counts from 1 again,
+and it is read from the start. Else the channel is only added to, never built anew, and a row keeps its number (the
+post's `seq`; a day line, the number of its day), so nothing jumps: the chat follows its foot only while the reader is
+there, and otherwise offers "Jump to latest".
 
 **Unread.** `Prefs::team_seen` keeps, for each workspace, the number of the last post that was read. A post
-counts as read when it arrived while the Team page showed and the reader was at the foot of the channel.
-Unread is `last_seq` less that number; a workspace that was never opened here has nothing unread. The engine
+counts as read when it arrived while the chat of its workspace showed and the reader was at the foot of the channel.
+Unread is `last_seq` less that number; a workspace whose chat was never opened here has nothing unread. The engine
 counts an overlap it notes in `last_seq` too, so what is kept is the larger of the newest post and the
-workspace's `last_seq`: the dot goes while the page is open at its foot.
+workspace's `last_seq`: the dot goes while the chat is open at its foot.
 
 **The row in an issue.** When the agent of an issue is given what the team said since its last turn, the
 conversation of the issue has an item of the kind `team` (below). It is drawn as one folded line, "From the
 team · 3 new", which opens to the lines of the item, shown as they were written. The engine writes at most the
 first 500 characters of a post into such a line and ends it with "…"; the agent got the whole post. When the row
 has such a line it says so under the text (`chat::team_is_cut`): "A line that ends with … is the start of a
-longer post: this row shows its first 500 characters. The agent got the whole post, and the channel on the Team
-page has it."
+longer post: this row shows its first 500 characters. The agent got the whole post, and the Chat of the workspace
+has it."
 
 **The line on an issue's page** (`ui/team/overlap.rs`). While the page of an issue that is still to be done
 shows, and its project has a workspace, the app asks `GET …/overlap?issue=<id>` every 10 s. The engine compares
@@ -2365,14 +2490,14 @@ worktree yet the engine answers nothing, and nothing reads the files a plan name
 files, one line stands under the page's header, 28 high, with the warn mark and dim words: "Bat changes 2 of
 these files on feat/x" (one member and one branch), "Bat changes 2 of these files" (one member, several
 branches), "Bat and Tomo change 3 of these files", "Bat and 2 more change 1 of these files". Its tooltip lists up
-to eight paths. A click opens the Team part of the project. It is a line and never a dialog: nothing waits for
+to eight paths. A click opens Branches of the project's workspace. It is a line and never a dialog: nothing waits for
 an answer and no run is held. A refusal, an older engine and a workspace that is gone show nothing. Only an
 answer that says something else draws; the line takes its room when it comes, which is with the first answer
 after the page opens and again only when a teammate begins or stops changing one of the files.
 
 ### Settings > Team link (`ui/team/link_page.rs`)
 
-The page reads `GET team` through the same entity as the Team page, every 2 s while it shows. Each control sends
+The page reads `GET team` through the same entity as Workspaces, every 2 s while it shows. Each control sends
 one `POST team` with the one thing it changes and shows the engine's answer at once. What the engine refuses
 stands under its control in the bad colour, in the engine's words with the page's name for the field ("The port
 must be a number from 1024 to 65535"), and what was typed stays. A field is filled again from the engine only
@@ -2384,40 +2509,45 @@ while it is not being written in.
 | the state | one line with a dot: "Listening on 192.168.1.20:8788" (green), "Off" (a ring, dim), the engine's error in the bad colour, "On, and not listening yet" |
 | Address | a select of this computer's addresses, each "192.168.1.20 · LAN", "100.64.0.7 · VPN" or "… · this computer only", with the interface as the second line of its menu item |
 | Port | a field (96 wide) and Save; UDP, 1024 to 65535; Enter saves |
-| Name of this computer | a field (220 wide) and Save |
+| Name of this computer | a field (220 wide) and Save. The line under it says that it is also the user's name in a workspace where none was typed |
 | Fingerprint | all 64 characters in monospace in groups of four, on a soft ground, with the chip that copies it |
-| Workspaces | one row each: the name, "shop-mono · Participant · 3 members, 2 online", Leave (it asks first). A workspace this computer was removed from says "shop-mono · The admin removed this computer. Leave it to make or join another."; one whose admin left, "shop-mono · Participant · the admin left · 2 members, 1 online" (known from the workspace when the Team page held it, or from `closed` of the row). With none: where to make one |
-| What leaves this computer | three plain lines: the name here, the branch names, the names of the worktree folders and the names of the changed files go to the members; so do the channel messages and the shared branches; keys, provider settings, chats and prompts are never sent |
+| Workspaces | one row each: the name, "shop-mono · Participant · 3 members, 2 online", Leave (it asks first). A workspace this computer was removed from says "shop-mono · The admin removed this computer. Your folders stay here."; one whose admin left, "shop-mono · Participant · the admin left · 2 members, 1 online" (known from the workspace when it was shown before, or from `closed` of the row). With none: where to make one |
+| What leaves this computer | three plain lines (`link_page::LEAVES`): the name here, the branch names, the names of the worktree folders and the names of the changed files go to the members; so do the messages, the answers of the own agent, the branches one shares, the commits of the workspace's branches and what is changed in the own copies of them; keys, provider settings, chats and prompts are never sent; other changes that are not committed are sent only while "Show my open changes to members" is on; an answer of the agent can quote what it read |
 | Identity | "Reset identity…", the one danger button of the page. It asks first, and the question says that this computer gets another fingerprint and leaves every workspace |
 
 Before the engine answered the page shows grey shapes; an engine from before 0.8.0 gets the sentence of every
 such page; a failure gets a banner with "Try again".
 
-### The dialogs (`ui/team/dialogs.rs`, `forms.rs`, `invite.rs`, `share.rs`, `members.rs`)
+### The dialogs (`ui/team/dialogs.rs` and a file for each larger form)
 
 A page names what it wants (`dialogs::Ask`) and calls `dialogs::open`; every dialog goes through `overlay.rs`.
 Each form shows that it waits (its button turns, Cancel is off), puts what the engine refuses under the field it
 is about, keeps what was typed, and closes with Escape. A refusal that arrives after the dialog was closed is
 said on the card under the page. No dialog starts work of a model, and none stands in the way of a run.
 
+New workspace and Add repositories list the repositories Argus knows on this computer. One that is in another
+workspace, has no commit or has lost its folder is off, with the reason. Nothing is ticked by a guess: only the project the
+dialog was opened for is. "Choose another folder…" makes a project in Argus of a folder and ticks it.
+
 | Dialog | Width | What is in it |
 |---|---|---|
-| New workspace | 480 | Name, filled with the project's name; quiet lines on what the admin does and on what the members see once somebody is admitted (branch names, worktree folder names, the names of the changed files; branch names of issues contain words of the title); a notice while the link is off. "Make workspace" |
-| Join a workspace | 480 | Link and Code in monospace (a code is sent without spaces and hyphens, in capitals), "Your name" filled with the name of this computer, the project as a select of the projects without a workspace, and the notice "Members see your branch names, worktree folder names and the names of your changed files. Branch names of issues contain words of the issue's title." "Ask to join". After it is sent the same dialog says "Waiting for 192.168.1.20:8788 to admit you" with the fingerprint of this computer in two lines of eight groups, and can be closed: the request waits. Let in, it closes and says so; refused or failed, the form is back with the reason and "Ask again". The engine names no field: a refusal is placed by how its sentence begins (`forms::JOIN_SENTENCES`: "The link is damaged", "This is not an Argus team link", "This link …", "This computer is in that workspace" under Link; "The code …" under Code; "Type a name" under the name; "There is no such project", "This project …", "A workspace needs a project" under the project), and any other sentence ("The team link is off. …") stands under the form |
-| Admit to <workspace> | 480 | the name and the address, the whole fingerprint in two lines of eight groups, a line that the name proves nothing and the fingerprint is to be compared, and the role as two radio rows: Viewer (chosen) and Participant, each with what it may do. Refuse at the left, Cancel and Admit at the right |
-| Invite to <workspace> | 480 | the link, whole, in a monospace box in lines of 52 characters, with Copy; the code in the title size in monospace as two halves ("K7M 2QX"), with Copy; "Send the link and the code in two different ways."; when it ends. "Close invite" at the left ends it at the engine, Done closes the dialog. Both live in this dialog alone: no other state of the app, no preference and no log line has them. An invite that was open before cannot be shown again: the dialog says until when it is open and offers "New invite" (which ends the old one) and "Close invite" |
+| New workspace | 480 | Name (left empty, the first ticked repository gives it); "Your name", with what teammates write to reach this person and their agent ("@bat is you, @bat-agent is your agent."); the repositories with a tick each; what members see; while the link is off, at which address it is turned on. "Make workspace" turns the link on first and then makes it; then the chat of the workspace shows |
+| My agent in <workspace> | 480 | "What may it do by itself when somebody asks?": Off, Answers, Changes code, Opens pull requests, each with a sentence that says what it means (`agent_form::CHOICES`), the one that holds chosen; under "Opens pull requests", while that is chosen, "As a draft" with a check; what a run costs and who can start one; which program it runs with, as in Settings or another one; the most runs an hour and a day; "My other agents read this chat". Save |
+| Add repositories | 480 | the same list; "Every member connects their own folder. No code is sent." (while "Show my open changes to members" is on: "The members see the lines you change in yours.") |
+| Rename <repository> | 480 | the name every member sees |
+| Rename workspace | 480 | Name, and "Every member sees the new name." Save |
+| Join a workspace | 480 | Link and Code in monospace (a code is sent without spaces and hyphens, in capitals) and "Your name"; no repository is asked for, the chat asks for it afterwards ("You choose later what the team sees."); while the link is off, at which address it is turned on. "Ask to join". After it is sent the same dialog says how far it is, with the fingerprint of this computer in two lines of eight groups: "Looking for 192.168.1.20…" until that computer answered, after 10 s without an answer also "Nobody answers there. …" with "Try again", then "Found. Waiting for the admin to let you in." It can be closed: the request waits, and Workspaces shows how it stands. Let in, it closes and the chat of the workspace shows; a computer that is a member already gets there too, with the engine's sentence. Refused or failed, the form is back with the reason, and what was typed. The engine names no field: a refusal is placed by how its sentence begins (`forms::JOIN_SENTENCES`), and any other sentence stands under the form |
+| Admit to <workspace> | 480 | the name and the address, the whole fingerprint in two lines of eight groups, a line that the name proves nothing and the fingerprint is to be compared, and the role as two radio rows: Viewer and Participant (chosen), each with what it may do. Refuse at the left, Cancel and Admit at the right |
+| Invite to <workspace> | 480 | first for whom: "The whole team" (every free place, 24 hours; who has the link and the code comes in as a participant, and the dialog says that in a notice) or "One person" (once, 10 minutes, let in by hand). Then the link, whole, in a monospace box with Copy; the code in the title size in monospace as two halves ("K7M 2QX"), with Copy; "Send the link and the code in two different ways."; how many joined and when it ends. "End this invite" at the left ends it at the engine, Done closes the dialog. An invite that is open is shown again by the engine on a click (`{"show":true}`); the link and the code live in this dialog alone: no other state of the app, no preference and no log line has them |
 | Share a branch with <workspace> | 480 | a select of the local branches, those that are shared already last and off; "Head 6b2d4f8a · 6 files changed against origin/main" where the count is known, else "Head 6b2d4f8a · the number of changed files shows on its row once it is shared"; in the warn colour how many files of its worktree have changes that are not committed, which are not shared; one line on what sharing means. "Share branch" |
-| Members of <workspace> | 640 | a card of rows, 44 high: the state dot, the name, the first 16 characters of the fingerprint, and for the admin a select of the role (Viewer, Participant) and Remove, which asks first; for the others, and in the admin's own row, the role as words |
+| Undo the changes of your agent? | 360 | the files in the folder of the agent go back to what the branch has, the own folder stays as it is, and it cannot be taken back |
 | Open this branch in a worktree? | 360 | "This is a teammate's code. Running its tests runs that code on your computer.", the branch, Cancel and Open |
-| Leave this workspace? / Remove <name> from <workspace>? / Reset the identity of this computer? | 360 | what goes, and a red button that Return never presses. Leave says to a member "To come back you need an invite.", and to the admin instead that the workspace is then closed for everybody and cannot be opened again. Remove says: "This computer cuts them off at once. Each other member's computer does so when it next hears from this computer. What they fetched before stays with them." |
+| Leave this workspace? / Remove <name> from <workspace>? / Reset the identity of this computer? | 360 | what goes, and a red button that Return never presses. Leave says to a member "To come back you need an invite.", and to the admin instead that nobody can be let in or removed any more, and that the others go on. Remove says: "This computer cuts them off at once. Each other member's computer does so when it next hears from this computer. What they fetched before stays with them." |
 
 The number of changed files of a branch is known before it is shared only when the branch is checked out in a
 worktree without uncommitted changes (`GET projects/<id>/review`); otherwise the dialog shows the head and says
 that the number shows on the row of the branch once it is shared, where the engine's count is afterwards. The
 dialog never names a count it does not have.
-
-The menu of the Team page has "Members", "My agents read this workspace" (a check; `POST team/workspaces/<id>`
-with `agents_read`) and "Leave".
 
 ### The contract (`api/team.rs`, callers on this machine only)
 
@@ -2428,7 +2558,7 @@ logs hold ids, kinds and sizes, never the text of a post, a name or a title.
 
 | Endpoint | Body → answer |
 |---|---|
-| `GET team` | `{"on","port","address","addresses":[{"ip","name","kind":"lan"\|"vpn"\|"loopback"}],"device_name","fingerprint","listening","error","workspaces":[{"id","name","project_id","role","members","online","last_seq","removed"?,"closed"?}],"joins":[{"id","workspace","workspace_name","name","fingerprint","address","asked_at"}],"joining":[{"id","workspace_name","host","state":"waiting"\|"joined"\|"refused"\|"failed","why","project_id"?}]}` |
+| `GET team` | `{"on","port","address","addresses":[{"ip","name","kind":"lan"\|"vpn"\|"loopback"}],"device_name","fingerprint","listening","error","workspaces":[{"id","name","project_id","role","members","online","last_seq","removed"?,"closed"?}],"joins":[{"id","workspace","workspace_name","name","fingerprint","address","asked_at"}],"joining":[{"id","workspace_name","host","state":"waiting"\|"joined"\|"refused"\|"failed","why","project_id"?,"reached"?}]}`. `reached`: whether the other computer answered since the request was made; an engine that does not say it leaves the field out |
 | `POST team` | `{"on"?,"port"?,"address"?,"device_name"?}` → as `GET team` |
 | `POST team/identity/reset` | `{}` → as `GET team`; it leaves every workspace |
 | `POST team/workspaces` | `{"project_id","name"}` → `{"workspace": Workspace}` |
@@ -2448,7 +2578,26 @@ logs hold ids, kinds and sizes, never the text of a post, a name or a title.
 | `POST team/workspaces/<id>/shared/<sid>/fetch` | `{}` → `{"shared": Shared}`; it starts, and the workspace says how far it is |
 | `POST team/workspaces/<id>/shared/<sid>/open` | `{}` → `{"worktree":"/absolute/path","notice"}` |
 | `GET team/workspaces/<id>/overlap?issue=<issue id>` | `{"overlaps":[Overlap]}` |
-| `GET status` | gains `"team":{"on","online"}` |
+| `GET status` | gains `"team":{"on","online","joins"?}`; `joins`: how many computers wait to be let into a workspace of which this one is the admin |
+
+The branches, repositories, agents and pull requests of a workspace came later, and `api/workspace.rs` has their types and
+calls. All of them are fields that an older engine leaves out: `GET team` gained `suggested_name` (an engine without it is
+too old for Workspaces), `GET team/workspaces/<id>` gained `repos`, `branches`, `agent`, `agents_paused` and more fields of a
+member. An unknown word in any of them is kept as text and shown quietly. Every `POST` of this table answers with the
+workspace as `GET` gives it, where nothing else is said:
+
+| Endpoint under `team/workspaces/<id>/` | Body |
+|---|---|
+| `invite` | `{"uses"?,"minutes"?,"admit"?}`, or `{"show":true}` for the open one → `{"link","code","expires_at","uses","uses_left","used","admit"}` |
+| `repos`, `repos/<rid>` | `{"project_id","name"?,"kind"?}`; `{"project_id":"…"\|null}` connects and disconnects here, `{"name"?}`, `{"remove":true}` |
+| `branches`, `branches/<lid>` | `{"name","repos":[rid],"from"?:{rid:"own branch"}}` → `{"branch","workspace"}`; `{"add":[rid]}`, `{"close":true}`, `{"reopen":true}` |
+| `branches/<lid>/copy`, `remove_copy`, `send`, `undo`, `settle` | `{"repo",…}`: the own folder of the branch in one repository |
+| `branches/<lid>/pull`, `push` | `{"repos":[rid],"title","body"?,"draft"}`, `{"repo"}`: answered at once, the branch says how far it is |
+| `agent` | `{"level"?,"use"?,"per_hour"?,"per_day"?,"draft"?}`; a level is `off`, `answers`, `changes` or `pulls` |
+| `agent/stop`, `agent/go` | `{}`; `{"post":id}` starts it for a post that waits, `{"drop":id}` leaves that post out |
+| `agents` | `{"paused":bool}`, for every member |
+
+`POST team/agents/stop` with `{}` stops every run of a workspace on this computer.
 
 - Member: `{"id":"<fp>","name","role":"admin"|"participant"|"viewer","me","state":"online"|"away"|"never","last_seen","worktrees":[{"name","branch","head","dirty","changed_files","changed_count"}],"running":[{"issue","agent":"codex"|"claude","task","of"}],"left"?}`.
   `left`: the member left and is still on the list.
@@ -2466,17 +2615,23 @@ logs hold ids, kinds and sizes, never the text of a post, a name or a title.
   that meets it does not break: it draws a kind it does not know as the words of the agent, so there the lines show
   as plain text between the steps, without the fold. This is why `text` is plain lines and holds no markdown.
 
+**The answers of the contract** that every part of Argus is tested with are in `fixtures/contract`: `api/workspace_tests.rs` reads
+them with the app's own types. `workspace-full`, `workspace-small`, `workspace-alone`, `workspace-joined`, `workspace-viewer`,
+`workspace-conflict` and `workspace-older` are folders of samples with branches, agents and pull requests.
+
 **Samples.** With `ARGUS_DESKTOP_FIXTURES=1` the default folder is the computer of a participant of one workspace
 with three members, a channel with every kind of post over two days, four shared branches (opened, offered,
 failed, one's own), an overlap and a draft. A folder in front of it (`ARGUS_DESKTOP_FIXTURES_DIR`) gives another
-state: `team-admin` (a request to join, a branch on its way, one fetched), `team-viewer`, `team-off`,
-`team-joining`, `team-error` (the port is taken), `team-new` (nobody else, nothing said), `team-members` (the
+state: `team-admin` (a request to join, a branch on its way, one fetched), `team-two` (two workspaces, a request to
+join the second one, and a request of this computer that waits), `team-viewer`, `team-off`,
+`team-joining` (four requests of this computer: one reached its admin, one did not, one was refused, one failed),
+`team-error` (the port is taken), `team-new` (nobody else, nothing said), `team-members` (the
 admin with a participant and a viewer), `team-removed` (the viewer's computer after the admin removed it),
 `team-closed` (a participant's computer after the admin left, with a branch that was shared again after more
 commits) and `team-older-engine`. In sample mode the rows of the sidebar ask for the team whatever a status says. The samples answer every write of the contract
 as the engine does, with its refusals, and keep the result in memory until the app quits; their times are moved
 by whole days so the newest post is of today or yesterday, and an invite that a sample has open ends seven
-minutes from now. A request to join waits for three more `GET team` and is then let in as a viewer of a
-workspace of two; the code `000000` is the wrong code and fails at once, `111111` is refused by the admin after
+minutes from now. A request to join waits for three more `GET team` (from the second on it has reached the other
+computer) and is then let in as a viewer of a workspace of two; the code `000000` is the wrong code and fails at once, `111111` is refused by the admin after
 the wait. The link and the code of a sample invite are made up and reach no computer. The overlap of an issue is
 the one of its worktree (`iss07shop` works in `shop-mono-7`).

@@ -1,6 +1,7 @@
 //! What two functions that are alike do not have in common.
 
 use super::{parallel, Same};
+use argus_core::inside::read_inside;
 use argus_core::SymbolRec;
 use argus_index::wording::{Word, Wording};
 use serde::{Deserialize, Serialize};
@@ -59,7 +60,7 @@ pub(super) fn all(root: &Path, pairs: &[Same]) -> Vec<Option<Differences>> {
 }
 
 fn read_functions(root: &Path, path: &str, ids: &BTreeSet<&str>) -> Vec<(String, Wording)> {
-    let src = std::fs::read(root.join(path)).unwrap_or_default();
+    let src = read_inside(root, path).unwrap_or_default();
     let src = argus_index::withhold_source(path, &src);
     let parsed = argus_index::parse_file(path, "", &src, "").ok().flatten();
     let Some(parsed) = parsed else { return Vec::new() };

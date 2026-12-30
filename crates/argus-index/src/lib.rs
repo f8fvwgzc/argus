@@ -51,6 +51,7 @@ pub use typescript::parse_typescript;
 pub use withheld::{withhold, withhold_source, ABOUT_NOT_SHOWN, NOT_SHOWN};
 
 use anyhow::{anyhow, Context, Result};
+use argus_core::inside::read_inside;
 use argus_core::{content_hash, lang, ParsedFile};
 use rayon::prelude::*;
 use role::Role;
@@ -83,8 +84,8 @@ pub struct Scan {
     /// The folders that could not be opened, as paths below the root that end with
     /// `/`, each with the reason. What is in them is not among the files.
     pub closed: Vec<(String, String)>,
-    /// What the scan went by and git does not report when it changes: a link, whose file can
-    /// be anywhere, each `.ignore`, and a `go.mod` or `go.work` that a `.gitignore` names.
+    /// What the scan went by and git does not report when it changes: a link, whose file git
+    /// may not know, each `.ignore`, and a `go.mod` or `go.work` that a `.gitignore` names.
     /// Those that count for all files are given when they are not there too.
     pub unreported: Vec<PathBuf>,
 }
@@ -291,6 +292,18 @@ pub fn is_left_out(root: &Path, rel_path: &str) -> bool {
         })
     };
     named_in(".ignore") || (named_in(".gitignore") && !git::tracks(&root.join(rel_path)))
+}
+
+impl ScannedFile {
+    /// The bytes of the file and their hash. A link that leads out of the folder and has taken
+    /// the place of the file since the scan is not followed.
+    pub fn read(&self) -> Result<(Vec<u8>, String)> {
+        let depth = Path::new(&self.rel_path).components().count();
+        let root = self.abs_path.ancestors().nth(depth).unwrap_or(&self.abs_path);
+        let bytes = read_inside(root, &self.abs_path)?;
+        let h = content_hash(&bytes);
+        Ok((bytes, h))
+    }
 }
 
 pub fn hash_file(path: &Path) -> Result<(Vec<u8>, String)> {
@@ -557,7 +570,7 @@ fn on_each<T: Send>(files: &[ScannedFile], threads: usize, work: impl Fn(&Scanne
 
 /// The hash of each file, in the order of `files`, read on `threads` threads.
 pub fn hash_many(files: &[ScannedFile], threads: usize) -> Vec<Result<String>> {
-    on_each(files, threads, |f| hash_file(&f.abs_path).map(|(_, hash)| hash))
+    on_each(files, threads, |f| f.read().map(|(_, hash)| hash))
 }
 
 /// Read, hash and parse `files` on the [`free_cores`]. The result keeps the order of
@@ -565,7 +578,8 @@ pub fn hash_many(files: &[ScannedFile], threads: usize) -> Vec<Result<String>> {
 /// read or parsed gives an `Err`, and a file in an unsupported language is left out.
 pub fn parse_many(files: &[ScannedFile]) -> Vec<(String, Result<ParsedFile>)> {
     let parse = |f: &ScannedFile| {
-        let parsed = hash_file(&f.abs_path)
+        let parsed = f
+            .read()
             .with_context(|| format!("read {}", f.rel_path))
             .and_then(|(bytes, hash)| {
                 let read = || parse_file(&f.rel_path, &f.service, &bytes, &hash);

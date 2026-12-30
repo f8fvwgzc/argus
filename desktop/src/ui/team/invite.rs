@@ -1,21 +1,21 @@
-//! The invite of a workspace: the link and the code the admin passes on.
+//! The invite of a workspace: for whom it is, then the link and the code the admin passes on.
 //!
 //! ```text
-//!  Invite to cart-demo
-//!  Link   ╭ argus-team:O5PWGYLSOQ5GGYLSOQ…                    [Copy] ╮
-//!  Code   K7M 2QX                                             [Copy]
-//!  Send the link and the code in two different ways.
-//!  It works once and ends at 11:02.
-//!  Close invite                                                 Done
+//!  Invite to shop                          then:
+//!  (x) The whole team                      Link   ╭ argus-team:O5PWGYLSOQ…        [Copy] ╮
+//!      For 11 people until tomorrow …      Code   K7M 2QX                         [Copy]
+//!  ( ) One person                          Send the link and the code in two different ways.
+//!      Once, for 10 minutes …              3 joined so far. It ends tomorrow, 14:02.
+//!               Cancel  Make invite        End this invite                          Done
 //! ```
 //!
-//! The link and the code come back from `POST …/invite` alone and live in this dialog only: they
-//! are in no other state of the app, in no preference and in no log line, and they are gone
-//! when the dialog closes. An invite that is open already cannot be shown again; the dialog
-//! says so and offers a new one, which ends the one before.
+//! While an invite is open the dialog begins at the second half: the engine gives the open one
+//! to its admin again. The link and the code live in this dialog only: they are in no other
+//! state of the app, in no preference and in no log line, and they are gone when it closes.
 
 use std::time::Duration;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, FontWeight, IntoElement, ParentElement as _,
     Render, SharedString, Styled as _, Task, Window, div,
@@ -25,10 +25,11 @@ use gpui_component::dialog::DialogId;
 use gpui_component::skeleton::Skeleton;
 use gpui_component::{Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 
-use super::calls;
 use super::data::TeamData;
-use super::dialogs::{label, mono_box, plain, quiet, refused};
-use crate::api::team::{Invite, unix_of};
+use super::dialogs::{label, mono_box, notice, plain, quiet, refused};
+use super::form_parts::one_of;
+use super::{calls, words};
+use crate::api::team::{self, Invite, InviteState, InviteTerms, Workspace, unix_of};
 use crate::theme::{self, Palette};
 use crate::ui::overlay::{self, Width};
 use crate::ui::widgets::{Tone, local_time, unix_now};
@@ -36,11 +37,52 @@ use crate::ui::widgets::{Tone, local_time, unix_now};
 /// How the link and the code should travel.
 pub const TWO_WAYS: &str = "Send the link and the code in two different ways.";
 /// Why.
-pub const TWO_WAYS_WHY: &str = "For example the link in a chat and the code by voice. Whoever has both can ask to \
-                                join, and you still admit them yourself.";
-/// What is said of an invite that was opened before this dialog.
-pub const STANDING: &str = "Its link and its code were shown once, and Argus does not keep them. A new invite ends \
-                            this one.";
+pub const TWO_WAYS_WHY: &str = "For example the link in a chat and the code by voice.";
+/// What an invite for the whole team opens, before it is made and while it is open.
+pub const WHOLE_TEAM: &str = "Anybody on your network with this link and code can join and see the code.";
+/// Why nobody can be invited.
+pub const FULL: &str = "A workspace has at most 12 members.";
+/// The most members a workspace has.
+pub const MOST_MEMBERS: i64 = 12;
+/// How long an invite for the whole team stays open, in minutes.
+pub const A_DAY: i64 = 24 * 60;
+
+/// How many more can be let in: as the engine counts them, else from the members that are there.
+pub fn free_places(free: Option<i64>, workspace: Option<&Workspace>) -> i64 {
+    let here = || {
+        workspace.map_or(1, |workspace| {
+            workspace.members.iter().filter(|m| !m.left).count() as i64
+        })
+    };
+    free.unwrap_or_else(|| MOST_MEMBERS - here()).clamp(0, MOST_MEMBERS)
+}
+
+/// The two choices: for the whole team, or for one person whom the admin lets in.
+pub fn choices(free: i64, ends: &str) -> [(&'static str, SharedString); 2] {
+    let people = match free {
+        1 => "1 more person".to_string(),
+        n => format!("{n} people"),
+    };
+    [
+        (
+            "The whole team",
+            format!("For {people} until {ends}. Who has the link and the code comes in as a participant.").into(),
+        ),
+        ("One person", "Once, for 10 minutes. You let the person in.".into()),
+    ]
+}
+
+/// What the choice `at` asks of the engine.
+pub fn terms(at: usize, free: i64) -> InviteTerms {
+    match at {
+        0 => InviteTerms {
+            uses: Some(free),
+            minutes: Some(A_DAY),
+            admit: Some(team::PARTICIPANT),
+        },
+        _ => InviteTerms::default(),
+    }
+}
 
 /// A code in two halves, as it is read out: `K7M 2QX`.
 pub fn spoken(code: &str) -> String {
@@ -67,31 +109,57 @@ pub fn link_lines(link: &str) -> Vec<String> {
     letters.chunks(LINK_LINE).map(|line| line.iter().collect()).collect()
 }
 
-/// The hour and the minute of a moment on this computer's clock: `11:02`.
-fn clock(at: i64) -> Option<String> {
-    let time = local_time(at as f64)?;
-    Some(format!("{:02}:{:02}", time.hour, time.minute))
+/// How an open invite stands: who came with it, and when it ends. `None`: it has ended.
+pub fn standing(invite: &Invite, now: i64, local: words::Local) -> Option<String> {
+    let ends = unix_of(&invite.expires_at);
+    if ends.is_some_and(|ends| ends <= now) || (invite.uses > 0 && invite.uses_left == 0 && invite.used > 0) {
+        return None;
+    }
+    let ends = ends.and_then(|ends| words::moment(ends, now, local));
+    let ends = ends.map_or_else(|| "It ends by itself.".to_string(), |at| format!("It ends {at}."));
+    Some(match (invite.admit.is_some(), invite.used) {
+        (true, 0) => format!("Nobody joined yet. {ends}"),
+        (true, used) => format!("{used} joined so far. {ends}"),
+        (false, _) => format!("It works once, and you let the person in. {ends}"),
+    })
 }
 
-/// When an invite ends, in a sentence; `None` when it has ended. `at`: the time on the clock.
-pub fn ends_words(expires: Option<i64>, now: i64, at: Option<String>) -> Option<String> {
-    match (expires, at) {
-        (Some(expires), _) if expires <= now => None,
-        (Some(_), Some(at)) => Some(format!("It works once and ends at {at}.")),
-        _ => Some("It works once and ends after 10 minutes.".into()),
+/// The invite the dialog shows, and how it stands by the answers of the workspace.
+#[derive(Default)]
+struct Held {
+    invite: Invite,
+    /// The workspace named it once. An answer from before it was made does not.
+    listed: bool,
+    /// The workspace has none any more, or another one: it was used up or ended, and its link and
+    /// code open nothing.
+    over: bool,
+}
+
+impl Held {
+    /// Takes over how many joined with it, and whether it is still open.
+    fn follow(&mut self, now: Option<&InviteState>) {
+        let this = now.filter(|now| now.open && now.expires_at == self.invite.expires_at);
+        if let Some(now) = this {
+            (self.invite.used, self.invite.uses_left) = (now.used, now.uses_left);
+        }
+        self.listed |= this.is_some();
+        self.over = self.listed && this.is_none();
+    }
+
+    /// [`standing`]; `None`: it has ended.
+    fn standing(&self, now: i64, local: words::Local) -> Option<String> {
+        standing(&self.invite, now, local).filter(|_| !self.over)
     }
 }
 
 /// What the dialog shows.
 enum Shown {
-    /// The invite is asked for.
+    /// For whom an invite is made.
+    Choose,
+    /// The open invite is asked for, or a new one.
     Loading,
     /// The link and the code. They are nowhere else.
-    Open(Invite),
-    /// An invite was open before the dialog: when it ends.
-    Standing(String),
-    /// The invite could not be made.
-    Failed(SharedString),
+    Open(Held),
 }
 
 /// What was copied a moment ago.
@@ -105,6 +173,10 @@ struct InviteView {
     data: Entity<TeamData>,
     workspace: String,
     shown: Shown,
+    /// Which of [`choices`] is chosen.
+    whom: usize,
+    /// Why the invite could not be made or shown.
+    refusal: Option<SharedString>,
     /// The invite is being closed.
     closing: bool,
     copied: Option<Copied>,
@@ -114,33 +186,36 @@ struct InviteView {
     dialog: Option<DialogId>,
 }
 
-/// Opens the invite of a workspace. A workspace without an open invite gets one at once.
+/// Opens the invite of a workspace: the one that is open, or the choice of a new one.
 pub fn open(data: &Entity<TeamData>, workspace: &str, window: &mut Window, cx: &mut App) {
-    let held = data.read(cx).workspace.clone().filter(|w| w.id == workspace);
-    let title = match held.as_ref().map(|w| w.name.trim()) {
+    let row = data.read(cx).row(workspace).cloned();
+    let held = data.read(cx).workspace(workspace).cloned();
+    let title = match row.as_ref().map(|row| row.name.trim()) {
         Some(name) if !name.is_empty() => format!("Invite to {name}"),
         _ => "Invite".to_string(),
     };
-    let standing = held
+    let is_open = held
         .as_ref()
-        .and_then(|w| w.invite.as_ref())
-        .filter(|invite| invite.open && unix_of(&invite.expires_at).is_none_or(|ends| ends > unix_now()))
-        .map(|invite| invite.expires_at.clone());
+        .and_then(|held| held.invite.as_ref())
+        .is_some_and(|invite| invite.open && unix_of(&invite.expires_at).is_none_or(|ends| ends > unix_now()));
     let (data, workspace) = (data.clone(), workspace.to_string());
     let view = cx.new(|cx| {
+        cx.observe(&data, |this: &mut InviteView, _, cx| this.follow(cx))
+            .detach();
         let mut view = InviteView {
             data,
             workspace,
-            shown: Shown::Loading,
+            shown: Shown::Choose,
+            whom: 0,
+            refusal: None,
             closing: false,
             copied: None,
             _copied: None,
             _ends: None,
             dialog: None,
         };
-        match standing {
-            Some(ends) => view.shown = Shown::Standing(ends),
-            None => view.make(cx),
+        if is_open {
+            view.ask(None, cx);
         }
         view
     });
@@ -149,13 +224,22 @@ pub fn open(data: &Entity<TeamData>, workspace: &str, window: &mut Window, cx: &
 }
 
 impl InviteView {
-    /// Asks the engine for an invite: the one answer that has the link and the code.
-    fn make(&mut self, cx: &mut Context<Self>) {
-        self.shown = Shown::Loading;
+    fn free(&self, cx: &App) -> i64 {
+        let data = self.data.read(cx);
+        let free = data.row(&self.workspace).and_then(|row| row.free);
+        free_places(free, data.workspace(&self.workspace).map(|held| &**held))
+    }
+
+    /// Asks the engine for an invite with these terms, or (`None`) for the one that is open.
+    fn ask(&mut self, terms: Option<InviteTerms>, cx: &mut Context<Self>) {
+        (self.shown, self.refusal) = (Shown::Loading, None);
         cx.notify();
         let state = self.data.read(cx).app_state().clone();
         let (data, id) = (self.data.clone(), self.workspace.clone());
-        let task = state.read(cx).call(cx, move |client| calls::invite(client, &id));
+        let task = state.read(cx).call(cx, move |client| match &terms {
+            Some(terms) => calls::invite(client, &id, terms),
+            None => calls::show_invite(client, &id),
+        });
         cx.spawn(async move |this, cx| {
             let answer = task.await;
             data.update(cx, |data, cx| data.refresh(cx));
@@ -170,15 +254,31 @@ impl InviteView {
                                 this.update(cx, |_, cx| cx.notify()).ok();
                             })
                         });
-                        this.shown = Shown::Open(invite);
+                        this.shown = Shown::Open(Held {
+                            invite,
+                            ..Default::default()
+                        });
+                        this.follow(cx);
                     }
-                    Err(error) => this.shown = Shown::Failed(error.to_string().replace('`', "").into()),
+                    Err(error) => {
+                        this.shown = Shown::Choose;
+                        this.refusal = Some(error.to_string().replace('`', "").into());
+                    }
                 }
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Takes over how the open invite stands, as the workspace says it.
+    fn follow(&mut self, cx: &mut Context<Self>) {
+        let now = self.data.read(cx).workspace(&self.workspace).cloned();
+        if let (Shown::Open(held), Some(now)) = (&mut self.shown, now) {
+            held.follow(now.invite.as_ref());
+            cx.notify();
+        }
     }
 
     /// Ends the invite at the engine and closes the dialog.
@@ -212,7 +312,9 @@ impl InviteView {
     }
 
     fn copy(&mut self, what: Copied, cx: &mut Context<Self>) {
-        let Shown::Open(invite) = &self.shown else { return };
+        let Shown::Open(Held { invite, .. }) = &self.shown else {
+            return;
+        };
         let text = match what {
             Copied::Link => invite.link.clone(),
             Copied::Code => invite.code.clone(),
@@ -245,9 +347,29 @@ impl InviteView {
             .into_any_element()
     }
 
-    fn open_body(&self, invite: &Invite, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let expires = unix_of(&invite.expires_at);
-        let ends = ends_words(expires, unix_now(), expires.and_then(clock));
+    /// For whom the invite is, before it is made.
+    fn choose_body(&self, free: i64, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        if free <= 0 {
+            return plain(FULL, p);
+        }
+        let now = unix_now();
+        let ends = words::moment(now + A_DAY * 60, now, &|at| local_time(at as f64));
+        let rows = choices(free, ends.as_deref().unwrap_or("tomorrow"));
+        let choice = one_of("team-invite-for", &rows, Some(self.whom), false, p).on_click(cx.listener(
+            |this, at: &usize, _, cx| {
+                this.whom = *at;
+                cx.notify();
+            },
+        ));
+        v_flex()
+            .gap(theme::MD)
+            .child(choice)
+            .when(self.whom == 0, |s| s.child(notice(WHOLE_TEAM, p)))
+            .children(self.refusal.clone().map(|why| refused(why, p)))
+            .into_any_element()
+    }
+
+    fn open_body(&self, invite: &Invite, stands: Option<String>, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let link = link_lines(&invite.link);
         let code = h_flex()
             .w_full()
@@ -297,10 +419,11 @@ impl InviteView {
                     )
                     .child(quiet(TWO_WAYS_WHY, p)),
             )
-            .child(match ends {
-                Some(ends) => plain(ends, p),
+            .when(invite.admit.is_some(), |s| s.child(notice(WHOLE_TEAM, p)))
+            .child(match stands {
+                Some(stands) => plain(stands, p),
                 None => refused(
-                    "This invite has ended. Close it, and open a new one when you need it.",
+                    "This invite has ended. Close it, and make a new one when you need it.",
                     p,
                 ),
             })
@@ -325,52 +448,30 @@ impl Render for InviteView {
         let close = |label: &'static str| {
             overlay::button("team-invite-done", label).on_click(|_, window, cx| window.close_dialog(cx))
         };
-        let close_invite = |this: &Self, cx: &mut Context<Self>| {
-            overlay::button("team-invite-close", "Close invite")
-                .loading(this.closing)
-                .disabled(this.closing)
-                .on_click(cx.listener(|this, _, window, cx| this.close_invite(window, cx)))
-        };
         let (body, foot) = match &self.shown {
             Shown::Loading => (loading(&p), overlay::foot().child(close("Cancel"))),
-            Shown::Failed(why) => {
-                let body = v_flex()
-                    .gap(theme::SM)
-                    .child(plain("The invite could not be made.", &p))
-                    .child(refused(why.clone(), &p))
-                    .into_any_element();
-                let again = overlay::button("team-invite-again", "Try again")
+            Shown::Choose => {
+                let free = self.free(cx);
+                let body = self.choose_body(free, &p, cx);
+                let make = overlay::button("team-invite-make", "Make invite")
                     .primary()
-                    .on_click(cx.listener(|this, _, _, cx| this.make(cx)));
-                (body, overlay::foot().child(close("Cancel")).child(again))
+                    .disabled(free <= 0)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let terms = terms(this.whom, this.free(cx));
+                        this.ask(Some(terms), cx);
+                    }));
+                (body, overlay::foot().child(close("Cancel")).child(make))
             }
-            Shown::Standing(ends) => {
-                let at = unix_of(ends).and_then(clock);
-                let open = match at {
-                    Some(at) => format!("An invite is open until {at}."),
-                    None => "An invite is open.".to_string(),
-                };
-                let body = v_flex()
-                    .gap(theme::SM)
-                    .child(plain(open, &p))
-                    .child(quiet(STANDING, &p))
-                    .into_any_element();
-                let new = overlay::button("team-invite-new", "New invite")
-                    .primary()
+            Shown::Open(held) => {
+                let stands = held.standing(unix_now(), &|at| local_time(at as f64));
+                let invite = held.invite.clone();
+                let body = self.open_body(&invite, stands, &p, cx);
+                let end = overlay::button("team-invite-close", "End this invite")
+                    .loading(self.closing)
                     .disabled(self.closing)
-                    .on_click(cx.listener(|this, _, _, cx| this.make(cx)));
+                    .on_click(cx.listener(|this, _, window, cx| this.close_invite(window, cx)));
                 let foot = overlay::foot()
-                    .child(close_invite(self, cx))
-                    .child(overlay::gap())
-                    .child(close("Cancel"))
-                    .child(new);
-                (body, foot)
-            }
-            Shown::Open(invite) => {
-                let invite = invite.clone();
-                let body = self.open_body(&invite, &p, cx);
-                let foot = overlay::foot()
-                    .child(close_invite(self, cx))
+                    .child(end)
                     .child(overlay::gap())
                     .child(close("Done").primary());
                 (body, foot)
@@ -383,6 +484,7 @@ impl Render for InviteView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::team::Member;
 
     #[test]
     fn a_code_is_shown_in_two_halves() {
@@ -405,23 +507,127 @@ mod tests {
     }
 
     #[test]
-    fn an_invite_says_when_it_ends_and_that_it_has() {
+    fn an_invite_for_the_team_has_every_free_place_and_one_for_a_person_asks_the_admin() {
+        let team = terms(0, 9);
         assert_eq!(
-            ends_words(Some(1_000), 400, Some("11:02".into())).as_deref(),
-            Some("It works once and ends at 11:02.")
+            (team.uses, team.minutes, team.admit),
+            (Some(9), Some(1440), Some("participant"))
         );
-        assert_eq!(ends_words(Some(1_000), 1_000, Some("11:02".into())), None);
-        assert_eq!(ends_words(Some(1_000), 2_000, None), None);
-        // A time this version cannot read: the rule of every invite.
+        // The one the engine makes by itself: once, 10 minutes, and the admin decides.
+        assert_eq!(terms(1, 9).body(), serde_json::json!({}));
+        let rows = choices(9, "tomorrow, 14:02");
         assert_eq!(
-            ends_words(None, 400, None).as_deref(),
-            Some("It works once and ends after 10 minutes.")
+            rows[0].1,
+            "For 9 people until tomorrow, 14:02. Who has the link and the code comes in as a participant."
         );
+        assert!(
+            choices(1, "tomorrow, 14:02")[0]
+                .1
+                .starts_with("For 1 more person until")
+        );
+        assert!(rows[1].1.contains("You let the person in."));
     }
 
     #[test]
-    fn the_dialog_says_how_the_link_and_the_code_travel() {
+    fn the_free_places_are_the_engines_or_what_twelve_leave() {
+        let member = |left: bool| Member {
+            left,
+            ..Default::default()
+        };
+        let three = Workspace {
+            members: vec![member(false), member(false), member(false), member(true)],
+            ..Default::default()
+        };
+        assert_eq!(free_places(Some(4), Some(&three)), 4);
+        assert_eq!(free_places(None, Some(&three)), 9);
+        assert_eq!(free_places(None, None), 11);
+        assert_eq!(free_places(Some(-1), None), 0);
+    }
+
+    #[test]
+    fn an_open_invite_says_who_came_and_when_it_ends() {
+        let local = |at: i64| {
+            let day = at.div_euclid(86_400);
+            Some(crate::ui::widgets::LocalTime {
+                year: 2026,
+                month: 12,
+                day: 1 + day as u32,
+                hour: (at.rem_euclid(86_400) / 3_600) as u32,
+                minute: (at.rem_euclid(3_600) / 60) as u32,
+                second: 0,
+            })
+        };
+        let invite = |used: i64, left: i64, admit: Option<&str>| Invite {
+            expires_at: "1970-01-02T14:02:00Z".into(),
+            uses: used + left,
+            uses_left: left,
+            used,
+            admit: admit.map(str::to_string),
+            ..Default::default()
+        };
+        let say = |invite: &Invite, now: i64| standing(invite, now, &local);
+        let team = Some("participant");
+        assert_eq!(
+            say(&invite(3, 6, team), 50_000).as_deref(),
+            Some("3 joined so far. It ends tomorrow, 14:02.")
+        );
+        assert_eq!(
+            say(&invite(0, 9, team), 90_000).as_deref(),
+            Some("Nobody joined yet. It ends at 14:02.")
+        );
+        assert_eq!(
+            say(&invite(0, 1, None), 136_500).as_deref(),
+            Some("It works once, and you let the person in. It ends at 14:02.")
+        );
+        // It is over: its time, or its last place.
+        assert_eq!(say(&invite(3, 6, team), 200_000), None);
+        assert_eq!(say(&invite(9, 0, team), 50_000), None);
+    }
+
+    #[test]
+    fn an_invite_that_was_used_or_ended_elsewhere_says_so() {
+        let listed = |ends: &str, used: i64| InviteState {
+            open: true,
+            expires_at: ends.into(),
+            uses: 11,
+            uses_left: 11 - used,
+            used,
+            admit: Some("participant".into()),
+        };
+        let ends = "1970-01-02T14:02:00Z";
+        let mut held = Held {
+            invite: Invite {
+                expires_at: ends.into(),
+                uses: 11,
+                uses_left: 11,
+                admit: Some("participant".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let says = |held: &Held| held.standing(50_000, &|_| None);
+        // The answer that is here is from before the invite was made: nothing ended.
+        held.follow(None);
+        held.follow(Some(&listed("1970-01-01T10:00:00Z", 3)));
+        assert_eq!(says(&held).as_deref(), Some("Nobody joined yet. It ends by itself."));
+        held.follow(Some(&listed(ends, 2)));
+        assert_eq!(says(&held).as_deref(), Some("2 joined so far. It ends by itself."));
+        // It was used up or ended: the workspace has none, or another one.
+        held.follow(None);
+        assert_eq!(says(&held), None);
+        // Somebody left, and the engine gave the place back.
+        held.follow(Some(&listed(ends, 1)));
+        assert!(says(&held).is_some());
+        held.follow(Some(&listed("1970-01-03T08:00:00Z", 0)));
+        assert_eq!(says(&held), None);
+    }
+
+    #[test]
+    fn who_can_come_in_is_said_before_and_while_the_invite_is_open() {
         assert_eq!(TWO_WAYS, "Send the link and the code in two different ways.");
-        assert!(STANDING.contains("does not keep them"));
+        assert_eq!(
+            WHOLE_TEAM,
+            "Anybody on your network with this link and code can join and see the code."
+        );
     }
 }

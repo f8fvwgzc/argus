@@ -1,0 +1,23 @@
+[package]
+name = "argus-mate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "The user's agent in a team's workspace: when it starts, what it is asked, what it may change, and what is posted of its answer."
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+blake3.workspace = true
+# The local time in the sentences for the user.
+libc = "0.2"
+argus-core = { path = "../argus-core" }
+argus-store = { path = "../argus-store" }
+argus-projects = { path = "../argus-projects" }
+argus-providers = { version = "0.9.0", path = "../argus-providers" }
+
+[dev-dependencies]
+tempfile = "3.27.0"

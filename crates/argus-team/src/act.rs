@@ -4,13 +4,14 @@
 
 use crate::fence::{self, Changer, MemberLine, OverlapLine, PostLine, View};
 use crate::host::{Ask, Block, Host, RunEvent};
+use crate::pair::{JoinRequest, Terms};
+use crate::posts::clean_refs;
 use crate::proto::{Admitted, Msg};
 use crate::records::{
     member_record, shared_record, workspace_record, DraftRec, MemberRec, PostRec, Refs, Rows, SharedRec, WorkspaceRec,
 };
 use crate::team::{
-    clean_refs, complain, fact_text, Inner, Pending, Space, State, Team, ADMIN, DRAFTS_MAX, MEMBERS_MAX, PARTICIPANT,
-    VIEWER,
+    complain, Inner, Knock, Pending, Space, State, Team, ADMIN, DRAFTS_MAX, MEMBERS_MAX, PARTICIPANT, VIEWER,
 };
 use crate::text::{clean_line, clean_path, clean_text, random_hex, NAME_CHARS, POST_CHARS};
 use crate::{config, net, repo, Fingerprint, Identity, Invite, InviteLink, JoinDecision, LinkError};
@@ -25,6 +26,19 @@ use std::time::{Duration, Instant};
 
 /// A `started` fact of the same issue and task is not posted again inside this time.
 const STARTED_AGAIN: Duration = Duration::from_secs(600);
+/// For how many computers one invite can be: the admin's own has its place already.
+const INVITE_USES: u64 = MEMBERS_MAX as u64 - 1;
+/// How long an invite can stay open, in minutes.
+const INVITE_MINUTES: std::ops::RangeInclusive<u64> = 10..=1_440;
+
+/// What a pasted link led to.
+pub(crate) enum Asked {
+    /// Its host is asked to let this computer in: the id of the join.
+    Host(String),
+    /// This computer is a member of that workspace already: what was done instead, for the
+    /// person.
+    Member { workspace: String, notice: String },
+}
 
 pub(crate) fn space_mut<'a>(st: &'a mut State, workspace: &str) -> Result<&'a mut Space> {
     st.spaces
@@ -44,6 +58,28 @@ fn admin_only(space: &Space) -> Result<()> {
         bail!("Only the admin of the workspace can do this.");
     }
     Ok(())
+}
+
+/// What kind of invite is asked for. Every key may be missing: then it is an invite for one
+/// person, for 10 minutes, who waits for the admin's click.
+fn terms_of(body: &Value) -> Result<Terms> {
+    let asked = |key: &str| body.get(key).filter(|value| !value.is_null());
+    let mut terms = Terms::default();
+    if let Some(uses) = asked("uses") {
+        let uses = uses.as_u64().filter(|uses| (1..=INVITE_USES).contains(uses));
+        terms.uses = uses.ok_or_else(|| anyhow!("An invite is for 1 to {INVITE_USES} computers."))? as u32;
+    }
+    if let Some(minutes) = asked("minutes") {
+        let minutes = minutes.as_u64().filter(|minutes| INVITE_MINUTES.contains(minutes));
+        let minutes = minutes.ok_or_else(|| anyhow!("An invite stays open for 10 minutes to 24 hours."))?;
+        terms.life = Duration::from_secs(minutes * 60);
+    }
+    terms.admit = match asked("admit").map(Value::as_str) {
+        None => None,
+        Some(Some(role @ (VIEWER | PARTICIPANT))) => Some(role.to_string()),
+        Some(_) => bail!("A member is admitted as viewer or participant."),
+    };
+    Ok(terms)
 }
 
 /// The words of a role in a sentence.
@@ -105,8 +141,10 @@ impl Inner {
         let rebind = next.bind() != st.config.bind();
         st.config = next;
         if renamed {
+            // The name of the computer stands for its user only where the user typed none.
             let name = st.config.device_name.clone();
-            for space in st.spaces.values_mut().filter(|space| space.is_admin()) {
+            let unnamed = |space: &&mut Space| space.is_admin() && space.rec.my_name.is_empty();
+            for space in st.spaces.values_mut().filter(unnamed) {
                 let me = space.me;
                 if let Some(rec) = space.members.get_mut(&me) {
                     rec.name = name.clone();
@@ -147,51 +185,83 @@ impl Inner {
         Ok(())
     }
 
-    /// `POST team/workspaces`: a workspace for a project, with this computer as its admin.
-    pub(crate) fn create(&self, host: &dyn Host, project_id: &str, name: &str) -> Result<String> {
+    /// `POST team/workspaces`: a workspace for the repositories of `project_ids`, with this
+    /// computer as its admin. The first of them is the one an earlier Argus knows.
+    pub(crate) fn create(
+        &self,
+        host: &dyn Host,
+        project_ids: &[String],
+        name: &str,
+        your_name: Option<&str>,
+    ) -> Result<String> {
         let name = clean_line(name, NAME_CHARS);
         if name.is_empty() {
             bail!("Give the workspace a name.");
         }
-        let project = Inner::project(host, project_id)?;
-        let Some(root) = repo::root_commit(&project.root) else {
-            bail!("The project's repository has no commit yet. Make a first commit, then create the workspace.");
-        };
+        let your_name = clean_line(your_name.unwrap_or_default(), NAME_CHARS);
+        let found = Inner::found_all(host, project_ids)?;
         let mut st = self.state();
-        if st.spaces.values().any(|space| space.rec.project_id == project_id) {
-            bail!("This project has a workspace already.");
+        for project_id in project_ids {
+            if let Some((space, _)) = st.place_of(project_id) {
+                match project_ids.len() {
+                    1 => bail!("This project has a workspace already."),
+                    _ => bail!(
+                        "{} is in the workspace {} already.",
+                        found.name_of(project_id),
+                        space.rec.name
+                    ),
+                }
+            }
         }
         let (me, now) = (self.me(), host.now());
         let rec = WorkspaceRec {
             id: format!("w_{}", random_hex::<8>()),
             name,
-            project_id: project_id.to_string(),
+            project_id: found.first_project().to_string(),
             role: ADMIN.to_string(),
             admin: me.hex(),
             me: me.hex(),
-            root,
+            root: found.first_root().to_string(),
             agents_read: true,
             created_at: now,
+            my_name: your_name.clone(),
             ..WorkspaceRec::default()
         };
         let admin = MemberRec {
             id: me.hex(),
-            name: st.config.device_name.clone(),
+            name: match your_name.is_empty() {
+                true => st.config.device_name.clone(),
+                false => your_name,
+            },
             role: ADMIN.to_string(),
             ..MemberRec::default()
         };
-        Rows(host.store()).put(&[workspace_record(&rec, now)?, member_record(&rec.id, &admin, now)?])?;
+        let mut records = vec![workspace_record(&rec, now)?, member_record(&rec.id, &admin, now)?];
         let id = rec.id.clone();
-        let space = Space::new(rec, vec![admin]).ok_or_else(|| anyhow!("The workspace could not be made."))?;
+        let mut space = Space::new(rec, vec![admin]).ok_or_else(|| anyhow!("The workspace could not be made."))?;
+        records.extend(self.fill(&mut space, &found, now)?);
+        Rows(host.store()).put(&records)?;
         self.allow(&space);
         st.spaces.insert(id.clone(), space);
         Ok(id)
     }
 
-    /// `POST team/workspaces/<id>`: the switch for agents (anybody) and the name (the admin).
+    /// `POST team/workspaces/<id>`: the switch for agents (anybody), whether the others may
+    /// look at the open changes here (on: who takes part, off: anybody), and the name (the admin).
     pub(crate) fn update(&self, host: &dyn Host, workspace: &str, body: &Value) -> Result<()> {
         let mut st = self.state();
         let space = space_mut(&mut st, workspace)?;
+        if let Some(show) = body.get("show_open") {
+            let show = show.as_bool();
+            let show = show.ok_or_else(|| anyhow!("`show_open` is true or false."))?;
+            // Who was made a viewer after it can still take it back.
+            if show {
+                space.may_act()?;
+            }
+            space.rec.show_open = show;
+            // The others are told with what is changed.
+            space.own_checked = None;
+        }
         if let Some(read) = body.get("agents_read") {
             space.rec.agents_read = read
                 .as_bool()
@@ -215,14 +285,31 @@ impl Inner {
     }
 
     /// `POST team/workspaces/<id>/invite`: the link text and the code, given out once.
-    pub(crate) fn invite(&self, workspace: &str) -> Result<Invite> {
+    ///
+    /// Without a body it is for one person, for 10 minutes, and the admin lets that person
+    /// in. For a team it can be for more computers (`uses`) and for longer (`minutes`); with
+    /// `admit` the admin's click is made here, and each of them gets that role at once.
+    ///
+    /// With `show` the invite that is open is given again, and nothing about it changes.
+    pub(crate) fn invite(&self, workspace: &str, body: &Value) -> Result<Invite> {
+        if body.get("show").and_then(Value::as_bool) == Some(true) {
+            let mut st = self.state();
+            admin_only(space_mut(&mut st, workspace)?)?;
+            let open = self.link.shown_invite(workspace);
+            return open.ok_or_else(|| anyhow!("There is no open invite. Make a new one."));
+        }
+        let mut terms = terms_of(body)?;
         let mut st = self.state();
         let space = space_mut(&mut st, workspace)?;
         admin_only(space)?;
-        if space.members.len() >= MEMBERS_MAX {
+        let free = MEMBERS_MAX.saturating_sub(space.members.len());
+        if free == 0 {
             bail!("A workspace has at most {MEMBERS_MAX} members.");
         }
-        self.link.open_invite(space.id(), &space.rec.name).map_err(link_error)
+        // Not for more than there are places. The answer says for how many it is.
+        terms.uses = terms.uses.min(free as u32);
+        let opened = self.link.open_invite_with(space.id(), &space.rec.name, &terms);
+        opened.map_err(link_error)
     }
 
     pub(crate) fn close_invite(&self, workspace: &str) -> Result<()> {
@@ -232,31 +319,102 @@ impl Inner {
         Ok(())
     }
 
-    /// `POST team/join`: ask the host of a pasted link. Returns the join's id.
-    pub(crate) fn join(&self, host: &dyn Host, link: &str, code: &str, name: &str, project_id: &str) -> Result<String> {
+    /// `POST team/join`: ask the host of a pasted link to let this computer in. In a
+    /// workspace this computer is in already, the link only says where its host is now. One
+    /// it was taken off is asked for again like any other.
+    /// Without a project its repositories are connected later.
+    pub(crate) fn join(&self, host: &dyn Host, link: &str, code: &str, name: &str, project_id: &str) -> Result<Asked> {
         let link = InviteLink::parse(link).map_err(|error| anyhow!("{error}"))?;
-        Inner::project(host, project_id)?;
-        let mut st = self.state();
-        if st.spaces.contains_key(&link.workspace_id) {
-            bail!("This computer is in that workspace already.");
+        let here = |space: &Space| space.id() == link.workspace_id;
+        {
+            let mut st = self.state();
+            if let Some(space) = st.spaces.values_mut().find(|space| here(space) && space.is_in()) {
+                let notice = self.found_again(host, space, &link)?;
+                if !space.meets_admin() {
+                    let (code, name) = (code.to_string(), name.to_string());
+                    space.knock = Some(Knock { link, code, name });
+                }
+                return Ok(Asked::Member {
+                    workspace: space.id().to_string(),
+                    notice,
+                });
+            }
         }
-        if st.spaces.values().any(|space| space.rec.project_id == project_id) {
+        // Outside the lock: the daemon looks at its projects.
+        if !project_id.is_empty() {
+            Inner::project(host, project_id)?;
+        }
+        let mut st = self.state();
+        if st.place_of(project_id).is_some_and(|(space, _)| !here(space)) {
             bail!("This project has a workspace already. Leave it first, or pick another project.");
         }
         let id = self.link.join(&link, code, name).map_err(link_error)?;
+        // A goodbye that still waits for this host would take the new place away again.
+        if st.drop_farewell(&link.workspace_id) {
+            self.link.drop_workspace(&link.workspace_id);
+        }
         let pending = Pending {
             project_id: project_id.to_string(),
+            name: clean_line(name, NAME_CHARS),
             failed: None,
         };
         st.pending.insert(id.clone(), pending);
-        Ok(id)
+        Ok(Asked::Host(id))
+    }
+
+    /// The link of a workspace this computer is a member of: its host may have moved, so the
+    /// address in the link is taken over, and the host is looked for there at once. The link
+    /// must name the admin this computer knows; its invite and code are used only when that
+    /// host turns out not to know this computer any more ([`Knock`]). The older addresses
+    /// stay behind the new one, because a pasted link can be an old one too. Returns what to
+    /// tell the person.
+    fn found_again(&self, host: &dyn Host, space: &mut Space, link: &InviteLink) -> Result<String> {
+        if link.fingerprint == space.me {
+            bail!("This link was made on this computer.");
+        }
+        let admin = space.admin;
+        let known = space.members.get(&admin).is_some_and(|rec| !rec.left);
+        if link.fingerprint != admin || !known {
+            bail!("This computer is in that workspace already.");
+        }
+        let lab = self.link.lab();
+        let private = link.addresses.iter().filter(|ip| net::is_private_source(**ip, lab));
+        let mut addresses: Vec<String> = private.map(|ip| SocketAddr::new(*ip, link.port).to_string()).collect();
+        let Some(at) = addresses.first().cloned() else {
+            bail!("This link points outside your network. Both computers must be on one Wi-Fi, LAN or VPN.");
+        };
+        let connected = space.meets_admin();
+        if let Some(rec) = space.members.get_mut(&admin) {
+            for older in rec.seen.iter().chain(&rec.addresses) {
+                if !addresses.contains(older) {
+                    addresses.push(older.clone());
+                }
+            }
+            addresses.truncate(4);
+            rec.addresses = addresses;
+            // Where it was seen last is dialled before every other address: that holds only
+            // while the two are connected there.
+            if !connected {
+                rec.seen = None;
+            }
+        }
+        self.keep_member(host, space, &admin);
+        self.allow(space);
+        let name = space.name_of(&admin);
+        Ok(match (connected, self.link.status().listening) {
+            (true, _) => format!("You are in this workspace already, and {name} is connected."),
+            (false, true) => format!("You are in this workspace already. Argus now looks for {name} at {at}."),
+            (false, false) => format!(
+                "You are in this workspace already. Argus looks for {name} at {at} as soon as the team link is on."
+            ),
+        })
     }
 
     /// The host admitted this computer: check that the picked project is the workspace's,
     /// then keep the workspace and let the link connect to its members.
     pub(crate) fn joined(&self, host: &dyn Host, id: &str, data: Value) {
-        let project_id = match self.state().pending.get(id) {
-            Some(pending) if pending.failed.is_none() => pending.project_id.clone(),
+        let (project_id, my_name) = match self.state().pending.get(id) {
+            Some(pending) if pending.failed.is_none() => (pending.project_id.clone(), pending.name.clone()),
             _ => return,
         };
         let Some(status) = self.link.joins().into_iter().find(|join| join.id == id) else {
@@ -270,22 +428,47 @@ impl Inner {
             .collect();
         let taken = self.admitted(host, &project_id, &link, &host_at, data);
         let mut st = self.state();
+        let member = |st: &State, id: &str| st.spaces.get(id).is_some_and(Space::is_in);
+        let elsewhere = |new: &Space| {
+            let place = st.place_of(&new.rec.project_id);
+            place.is_some_and(|(space, _)| space.id() != new.id())
+        };
+        // The host dials whom it let in: a workspace that is here still can be connected
+        // again before this answer comes. Then nothing is left to do.
+        let back = st.spaces.get(&link.workspace_id).filter(|space| space.is_in());
+        if taken.is_ok() && back.is_some_and(|space| space.rec.project_id == project_id) {
+            st.pending.remove(id);
+            return;
+        }
         let space = match taken {
-            Ok(space) if st.spaces.contains_key(space.id()) => {
-                Err(anyhow!("This computer is in that workspace already."))
-            }
-            Ok(space) if st.spaces.values().any(|s| s.rec.project_id == space.rec.project_id) => {
-                Err(anyhow!("This project has a workspace already."))
-            }
+            Ok(space) if member(&st, space.id()) => Err(anyhow!("This computer is in that workspace already.")),
+            Ok(space) if elsewhere(&space) => Err(anyhow!("This project has a workspace already.")),
             other => other,
         };
-        let stored = space.and_then(|space| {
-            let now = host.now();
+        let stored = space.and_then(|mut space| {
+            let (now, rows) = (host.now(), Rows(host.store()));
+            // It was taken off the list and is back: what is kept here goes on.
+            let old = st.spaces.get(space.id());
+            space.rec.my_name = my_name;
+            if let Some(old) = old {
+                space.go_on_from(old);
+                // Its repositories, rules and branches go on too: they belong to that life.
+                self.load_life(host, &mut space);
+            }
             let mut records = vec![workspace_record(&space.rec, now)?];
             for member in space.members.values() {
                 records.push(member_record(space.id(), member, now)?);
             }
-            Rows(host.store()).put(&records)?;
+            rows.put(&records)?;
+            if let Some(old) = old {
+                for id in old.members.keys().filter(|id| !space.members.contains_key(id)) {
+                    let _ = rows.delete_member(space.id(), &id.hex());
+                }
+                let kept: Vec<String> = space.shared.iter().map(SharedRec::id).collect();
+                for shared in old.shared.iter().filter(|shared| !kept.contains(&shared.id())) {
+                    let _ = rows.delete_shared(space.id(), &shared.id());
+                }
+            }
             Ok(space)
         });
         match stored {
@@ -302,7 +485,7 @@ impl Inner {
                     pending.failed = Some(format!("{why}"));
                 }
                 // The host has this computer on its list: tell it that it does not come.
-                if !st.spaces.contains_key(&link.workspace_id) {
+                if !member(&st, &link.workspace_id) {
                     self.farewell(&mut st, &link.workspace_id, link.fingerprint, host_at);
                 }
             }
@@ -323,8 +506,11 @@ impl Inner {
         if admitted.w != link.workspace_id || !is_commit_id(&admitted.root) {
             return Err(unknown());
         }
-        let project = Inner::project(host, project_id)?;
-        if !repo::has_commit(&project.root, &admitted.root) {
+        let copy = match project_id.is_empty() {
+            true => None,
+            false => Some(Inner::project(host, project_id)?),
+        };
+        if copy.is_some_and(|project| !repo::has_commit(&project.root, &admitted.root)) {
             bail!(
                 "This project is not a copy of the workspace's repository: it does not have its first commit. \
                  Pick the right project and ask for another invite."
@@ -475,6 +661,20 @@ impl Inner {
         Ok(())
     }
 
+    /// A computer gave the code of an invite that holds the admin's click already
+    /// ([`Terms::admit`]): it is let in with that role, in the way of the click.
+    pub(crate) fn let_in(&self, host: &dyn Host, request: &JoinRequest) {
+        let Some(role) = &request.admit else {
+            return;
+        };
+        let body = serde_json::json!({ "admit": true, "role": role });
+        if self.decide(host, &request.id, &body).is_err() {
+            // No place is free, or the member could not be stored. The other computer hears
+            // it now and does not wait an hour for a click that nobody is asked for.
+            let _ = self.link.decide_join(&request.id, JoinDecision::Refuse);
+        }
+    }
+
     /// `POST team/workspaces/<id>/members/<fp>`: another role, or off the list.
     pub(crate) fn member(&self, host: &dyn Host, workspace: &str, member: &str, body: &Value) -> Result<()> {
         let mut st = self.state();
@@ -487,6 +687,13 @@ impl Inner {
         }
         let name = space.name_of(&id);
         if body.get("remove").and_then(Value::as_bool) == Some(true) {
+            // It may know the link and the code of the open invite: that one ends, and a
+            // request of its own that waits is refused. It comes back by another invite only.
+            self.link.close_invite(workspace);
+            let own = |request: &&JoinRequest| request.workspace_id == workspace && request.fingerprint == id;
+            for request in self.link.join_requests().iter().filter(own) {
+                let _ = self.link.decide_join(&request.id, JoinDecision::Refuse);
+            }
             self.drop_member(host, space, &id);
             let text = format!("{name} was removed.");
             let _ = self.post_own(host, space, "left", &text, "argus", None, Refs::default());
@@ -504,11 +711,11 @@ impl Inner {
         let record = member_record(workspace, rec, host.now())?;
         Rows(host.store()).put(&[record])?;
         if role == VIEWER {
+            // It may know the link and the code of an invite that lets a participant in.
+            self.link.close_invite(workspace);
             // What a viewer shared is no longer on offer, and its work is not shown.
             self.forget_shares(host, space, &id);
-            if let Some(live) = space.live.get_mut(&id) {
-                live.presence = None;
-            }
+            self.shows_nothing(space, &id);
         }
         self.broadcast(space, &self.members_msg(space));
         Ok(())
@@ -539,7 +746,7 @@ impl Inner {
                     }
                 }
                 self.link.close_invite(id);
-                if Rows(host.store()).forget(id).is_err() {
+                if Rows(host.store()).forget(id, &space.rec.life()).is_err() {
                     complain("a workspace could not be forgotten");
                 }
             }
@@ -600,7 +807,7 @@ impl Inner {
             let mut st = self.state();
             let space = space_mut(&mut st, workspace)?;
             may(space)?;
-            space.rec.project_id.clone()
+            space.first_project()?
         };
         let project = Inner::project(host, &project_id)?;
         let changes = argus_projects::bundle::branch_changes(&project, branch)?;
@@ -658,8 +865,8 @@ impl Inner {
     /// Returns its folder and the notice for the person.
     ///
     /// A worktree that is there from an earlier fetch is moved forward to what was
-    /// fetched last, when that can be done without losing anything; else the call is
-    /// refused and says at which older commit the worktree is, and why.
+    /// fetched last, when that can be done without losing anything and nobody works in it;
+    /// else the call is refused and says at which older commit the worktree is, and why.
     pub(crate) fn open(&self, host: &dyn Host, workspace: &str, shared: &str) -> Result<(String, String)> {
         let (found, project_id, name) = {
             let mut st = self.state();
@@ -668,7 +875,7 @@ impl Inner {
             let found = found.ok_or_else(|| anyhow!("This branch is no longer shared."))?;
             let owner = Fingerprint::parse(&found.member);
             let name = owner.map(|id| space.name_of(&id)).unwrap_or_default();
-            (found, space.rec.project_id.clone(), name)
+            (found, space.first_project()?, name)
         };
         let notice = format!(
             "This worktree holds the code of {name}. Running its tests, its scripts or its build runs code a teammate wrote."
@@ -687,8 +894,15 @@ impl Inner {
         let data_dir = host.data_dir();
         let path = match there {
             Some(path) => {
-                let dir = Path::new(&path);
-                argus_projects::checkout::forward_worktree_to_ref(&project, &fetched.name, &branch, dir, &data_dir)?;
+                let works_in = |folder: &Path| host.works_in(folder);
+                argus_projects::checkout::forward_worktree_to_ref(
+                    &project,
+                    &fetched.name,
+                    &branch,
+                    Path::new(&path),
+                    &data_dir,
+                    &works_in,
+                )?;
                 path
             }
             None => {
@@ -712,10 +926,10 @@ impl Inner {
 
     /// A fact of Argus itself: a run of the board, or a shared branch. Never a model's
     /// words: its sentence is made from `refs` alone, here and again on every computer
-    /// that gets it ([`fact_text`]).
-    fn fact(&self, host: &dyn Host, space: &mut Space, kind: &str, refs: Refs) {
+    /// that gets it ([`Space::fact_text`]).
+    pub(crate) fn fact(&self, host: &dyn Host, space: &mut Space, kind: &str, refs: Refs) {
         let refs = clean_refs(refs);
-        if let Some(text) = fact_text(kind, &refs) {
+        if let Some(text) = space.fact_text(space.me, kind, &refs) {
             let _ = self.post_own(host, space, kind, &text, "argus", None, refs);
         }
     }
@@ -728,8 +942,7 @@ fn run_refs(run: &crate::host::Run, files: Option<usize>) -> Refs {
         task: run.task.map(|(n, _)| n),
         of: run.task.map(|(_, of)| of),
         files: files.map(|files| u32::try_from(files).unwrap_or(u32::MAX)),
-        shared: None,
-        agent: None,
+        ..Refs::default()
     }
 }
 
@@ -748,32 +961,41 @@ impl Team {
         let run = match event {
             RunEvent::Started { run } | RunEvent::TaskDone { run, .. } | RunEvent::Ended { run, .. } => run,
         };
-        let space = st
-            .spaces
-            .values_mut()
-            .find(|space| space.rec.project_id == run.project_id);
-        let Some(space) = space.filter(|space| space.takes_part()) else {
+        let Some((workspace, rid)) = st
+            .place_of(&run.project_id)
+            .map(|(space, rid)| (space.id().to_string(), rid.to_string()))
+        else {
             return;
+        };
+        let Some(space) = st.spaces.get_mut(&workspace).filter(|space| space.takes_part()) else {
+            return;
+        };
+        // The first repository is the one an earlier Argus knows: its facts are as they were.
+        let repo = Some(rid.clone()).filter(|rid| rid != space.first_repo());
+        let of = |refs: Refs| Refs {
+            repo: repo.clone(),
+            ..refs
         };
         match event {
             RunEvent::Started { run } => {
-                let last = space.started.get(&run.issue);
+                let key = (rid, run.issue);
+                let last = space.started.get(&key);
                 if last.is_some_and(|(task, at)| *task == run.task && at.elapsed() < STARTED_AGAIN) {
                     return;
                 }
-                space.started.insert(run.issue, (run.task, Instant::now()));
+                space.started.insert(key, (run.task, Instant::now()));
                 let refs = Refs {
                     agent: run.agent.map(|agent| agent.id().to_string()),
                     ..run_refs(run, None)
                 };
-                inner.fact(host, space, "started", refs);
+                inner.fact(host, space, "started", of(refs));
             }
-            RunEvent::TaskDone { run, files } => inner.fact(host, space, "done", run_refs(run, Some(*files))),
+            RunEvent::TaskDone { run, files } => inner.fact(host, space, "done", of(run_refs(run, Some(*files)))),
             RunEvent::Ended { run, files, ok, note } => {
-                space.started.remove(&run.issue);
+                space.started.remove(&(rid, run.issue));
                 // A task's end was told already. A model asked over an API changes nothing.
                 if *ok && run.task.is_none() && run.agent.is_some() && *files > 0 {
-                    inner.fact(host, space, "done", run_refs(run, Some(*files)));
+                    inner.fact(host, space, "done", of(run_refs(run, Some(*files))));
                 }
                 let text = note.as_deref().map(clean_text).unwrap_or_default();
                 if text.is_empty() {
@@ -810,10 +1032,7 @@ impl Team {
         if !st.config.on {
             return None;
         }
-        let space = st
-            .spaces
-            .values()
-            .find(|space| space.rec.project_id == ask.project_id)?;
+        let (space, rid) = st.place_of(&ask.project_id)?;
         if space.rec.removed || !space.rec.agents_read {
             return None;
         }
@@ -823,7 +1042,7 @@ impl Team {
         let members: Vec<MemberLine> = space
             .others()
             .map(|(id, member)| {
-                let local = space.live.get(id).and_then(|live| live.presence.as_ref());
+                let local = space.theirs_in(id, rid);
                 let trees = local.map(|l| l.worktrees.as_slice()).unwrap_or_default();
                 let runs = local.map(|l| l.running.as_slice()).unwrap_or_default();
                 MemberLine {
@@ -841,7 +1060,7 @@ impl Team {
         let overlaps: Vec<OverlapLine> = space
             .overlaps()
             .into_iter()
-            .filter(|o| ask.branch.is_empty() || o.branch == ask.branch)
+            .filter(|o| o.repo == rid && (ask.branch.is_empty() || o.branch == ask.branch))
             .map(|o| OverlapLine {
                 seq: o.members.iter().map(|(_, _, seq)| *seq).max().unwrap_or(0),
                 path: o.path,
@@ -899,8 +1118,8 @@ impl Team {
         let Some(path) = clean_path(path).filter(|_| st.config.on) else {
             return Vec::new();
         };
-        let space = st.spaces.values().find(|space| space.rec.project_id == project_id);
-        let Some(space) = space.filter(|space| !space.rec.removed && space.rec.agents_read) else {
+        let place = st.place_of(project_id);
+        let Some((space, rid)) = place.filter(|(space, _)| !space.rec.removed && space.rec.agents_read) else {
             return Vec::new();
         };
         let mut changers: Vec<Changer> = Vec::new();
@@ -908,7 +1127,7 @@ impl Team {
             if member.role == VIEWER || space.state_of(id, inner.pace.away) != "online" {
                 continue;
             }
-            let Some(local) = space.live.get(id).and_then(|live| live.presence.as_ref()) else {
+            let Some(local) = space.theirs_in(id, rid) else {
                 continue;
             };
             for tree in local.worktrees.iter().filter(|tree| tree.changed_files.contains(&path)) {

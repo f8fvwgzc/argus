@@ -6,6 +6,8 @@
 //! - `project.rs`: [`ProjectView`], the content of the Repository icon: a short header over
 //!   `worktrees.rs`, `branches.rs`, `review.rs` (the view called Changes), `tables.rs` or `profiles.rs`,
 //!   as the rows of the sidebar pick them.
+//! - `diff_pane.rs`: [`DiffPane`], changed files with the diff of the chosen one, for every page that has
+//!   some: Changes is one. It can follow changes that go on while one reads.
 //! - `git.rs`: [`git::GitView`], Commit, Push and Create pull request in Changes, with their sheets.
 //! - `tables.rs`: [`TablesView`], the databases the project's files describe, with `tables_text.rs` (what
 //!   it says), `diagram.rs` (the layout of its diagram) and `diagram_view.rs` (its canvas).
@@ -32,6 +34,7 @@ pub mod branches;
 pub mod data;
 pub mod diagram;
 pub mod diagram_view;
+pub mod diff_pane;
 pub mod fixtures;
 pub mod flame;
 pub mod flame_view;
@@ -53,6 +56,7 @@ pub mod tables_text;
 pub mod worktrees;
 
 pub use branches::BranchesView;
+pub use diff_pane::{DiffEvent, DiffPane};
 pub use page::SessionPage;
 pub use profiles::ProfilesView;
 pub use project::ProjectView;

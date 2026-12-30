@@ -10,7 +10,8 @@
 //! hands the board's question for a turn to the team and the team's answer back, tells the
 //! team what the board's runs do, and says which runs go on (the team tells the others).
 //! Nothing that comes from a teammate's computer reaches the board any other way, and
-//! nothing here starts a run.
+//! nothing here starts a run. That a post can start one is the matter of the agent of the
+//! workspaces ([`super::mate`]), whose worker starts together with the team.
 
 use super::{lock, Daemon};
 use anyhow::{anyhow, Context, Result};
@@ -120,14 +121,14 @@ fn relative_to(root: &Path, cwd: Option<&Path>, name: &str) -> Vec<String> {
 
 impl Daemon {
     /// The team when it is made. Never makes it.
-    fn team_made(&self) -> Option<&Team> {
+    pub(super) fn team_made(&self) -> Option<&Team> {
         self.team.team.get()
     }
 
     /// The team, made now when there is none yet: the identity of this computer is read
     /// or made, the stored workspaces are read and the worker starts. The link starts
     /// only when the user's switch is on.
-    fn team(&self) -> Result<&Team> {
+    pub(super) fn team(&self) -> Result<&Team> {
         if let Some(team) = self.team_made() {
             return Ok(team);
         }
@@ -139,11 +140,13 @@ impl Daemon {
         let team = Team::with_options(&self.cfg.data_dir, self.cfg.team.clone())
             .context("The team link could not be set up on this computer")?;
         team.start(&host);
-        Ok(self.team.team.get_or_init(|| team))
+        let team = self.team.team.get_or_init(|| team);
+        self.start_mate();
+        Ok(team)
     }
 
     /// This daemon as the team sees it.
-    fn team_host(&self) -> Result<Arc<dyn argus_team::Host>> {
+    pub(super) fn team_host(&self) -> Result<Arc<dyn argus_team::Host>> {
         let daemon = self.me.upgrade().ok_or_else(|| anyhow!("Argus is closing."))?;
         Ok(daemon)
     }
@@ -171,7 +174,8 @@ impl Daemon {
         }
     }
 
-    /// One call of the team API (`team` and `team/...`), for the user of this computer only.
+    /// One call of the team API (`team` and `team/...`), the calls about the agent among
+    /// them, for the user of this computer only.
     pub(super) fn team_api(&self, call: &argus_projects::Call) -> Result<Value> {
         // Before anything is made: a caller on another machine gets nothing started.
         call.only_local()?;
@@ -188,15 +192,20 @@ impl Daemon {
                 self.team()?
             }
         };
-        team.handle(&self.team_host()?, call)
+        self.workspace_api(team, call)
     }
 
-    /// `"team"` of `GET status`: the switch, and how many teammates are connected.
+    /// `"team"` of `GET status`: the switch, how many teammates are connected, how many
+    /// computers wait for this computer's user to let them in, what else waits for the user,
+    /// how many turns of the user's agent go on, and where the user was named last. It asks
+    /// nothing of the disk.
     pub(super) fn team_status(&self) -> Value {
-        match self.team_made() {
+        let mut status = match self.team_made() {
             Some(team) => team.status(),
-            None => json!({ "on": false, "online": 0 }),
-        }
+            None => json!({ "on": false, "online": 0, "joins": 0, "needs": 0, "working": 0, "named": {} }),
+        };
+        self.mate.add_counts(&mut status);
+        status
     }
 
     /// Whether the link is switched on. False without a team.
@@ -225,7 +234,8 @@ impl Daemon {
 
     /// A run of the board started, did a task or ended. Which runs go on is kept in any
     /// case, as it costs nothing and a link that is switched on later tells it right; the
-    /// team hears of it only when it is made.
+    /// team hears of it only when it is made. What the agent wrote for the team is posted
+    /// where the user let the agent of the workspace speak, and is a draft elsewhere.
     pub(super) fn team_event(&self, event: &TeamEvent) {
         let (run, ended) = match event {
             TeamEvent::RunStarted { run } => (run, false),
@@ -252,9 +262,18 @@ impl Daemon {
                 (false, _) => {}
             }
         }
-        if let Some(team) = self.team_made() {
-            team.run_event(self, &event_of(event));
+        let Some(team) = self.team_made() else { return };
+        let mut event = event_of(event);
+        if let RunEvent::Ended { run, note, .. } = &mut event {
+            let posted = match (&note, run.agent) {
+                (Some(note), Some(agent)) => self.post_board_note(team, &run.project_id, agent.id(), note),
+                _ => false,
+            };
+            if posted {
+                *note = None;
+            }
         }
+        team.run_event(self, &event);
     }
 
     /// `answer` of the graph tool `name` with the team's `note:` lines in front: one for
@@ -345,6 +364,36 @@ impl argus_team::Host for Daemon {
             None => Some(String::new()),
         }
     }
+
+    /// The agent of a workspace, a run of the board or a chat, asked as
+    /// [`Daemon::git_step`] asks before it changes a worktree.
+    fn works_in(&self, folder: &Path) -> Option<String> {
+        let chat = || self.with_projects(|projects, ctx| projects.chat_in(ctx, folder));
+        let others = || (self.board.works_in(folder) || chat()).then(|| "an agent works there".to_string());
+        self.mate.works_in(folder).or_else(others)
+    }
+
+    /// As in every answer of the graph: a secret value is not shown to a teammate either.
+    fn mask(&self, path: &str, text: &str) -> String {
+        argus_index::withhold(path, text).into_owned()
+    }
+
+    fn gh(&self) -> Option<PathBuf> {
+        argus_core::programs::find_program("gh")
+    }
+
+    fn person(&self) -> Option<String> {
+        let mut git = std::process::Command::new("git");
+        git.args(["config", "--get", "user.name"])
+            .stdin(std::process::Stdio::null());
+        argus_core::programs::clean_env(&mut git);
+        if let Some(home) = std::env::home_dir() {
+            git.current_dir(home);
+        }
+        let printed = git.output().ok().filter(|output| output.status.success())?.stdout;
+        let name = String::from_utf8(printed).ok()?;
+        name.split_whitespace().next().map(str::to_string)
+    }
 }
 
 #[cfg(test)]
@@ -382,6 +431,9 @@ mod tests {
             ("GET", "team/workspaces/w_1"),
             ("GET", "team/workspaces/w_1/channel"),
             ("POST", "team/workspaces/w_1/shared/s_1/fetch"),
+            ("POST", "team/workspaces/w_1/agent"),
+            ("GET", "team/workspaces/w_1/agent/turns"),
+            ("POST", "team/agents/stop"),
         ] {
             assert!(Team::handles(path) && only_the_user_asks(path), "{path}");
             let call = Call {
@@ -421,7 +473,10 @@ mod tests {
             let same = daemon.with_team_notes(dir.path(), None, tool, &args, answer.clone());
             assert_eq!(same, answer, "{tool}");
         }
-        assert_eq!(daemon.team_status(), json!({ "on": false, "online": 0 }));
+        assert_eq!(
+            daemon.team_status(),
+            json!({ "on": false, "online": 0, "joins": 0, "needs": 0, "working": 0, "named": {} })
+        );
 
         // Which runs go on is known all the same, for a link that is switched on later.
         let project = argus_projects::ProjectInfo {
@@ -488,6 +543,40 @@ mod tests {
 
         assert!(daemon.team_made().is_none(), "none of this made a team");
         assert!(!dir.path().join("data/team").exists() && !dir.path().join("data/team.json").exists());
+    }
+
+    /// A turn of a chat that goes on, as Codex writes it down.
+    #[test]
+    fn a_worktree_in_which_a_chat_works_is_told_as_such() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = daemon_in(dir.path());
+        let git = |folder: &Path, args: &[&str]| {
+            let me = ["-c", "user.name=Bat", "-c", "user.email=bat@example.com"];
+            let mut git = std::process::Command::new("git");
+            let done = git.arg("-C").arg(folder).args(me).args(args).status();
+            assert!(done.unwrap().success(), "git {args:?}");
+        };
+        let (repo, copy) = (dir.path().join("cart-demo"), dir.path().join("copy"));
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "First"]);
+        git(&repo, &["worktree", "add", "-q", "--detach", copy.to_str().unwrap()]);
+        let works_in = |folder: &Path| argus_team::Host::works_in(&*daemon, folder);
+        assert_eq!((works_in(&repo), works_in(&copy)), (None, None));
+
+        let sessions = dir.path().join("codex/sessions/2026/01/01");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let id = "00000000-0000-0000-0000-000000000001";
+        let lines = [
+            json!({ "timestamp": "2026-01-01T00:00:00.000Z", "type": "session_meta", "payload": {
+                "id": id, "session_id": id, "timestamp": "2026-01-01T00:00:00.000Z", "cwd": copy,
+                "originator": "argus", "source": "vscode", "cli_version": "0.160.0", "model_provider": "openai" } }),
+            json!({ "timestamp": "2026-01-01T00:00:01.000Z", "type": "event_msg", "payload": { "type": "task_started" } }),
+        ];
+        let rollout = sessions.join(format!("rollout-2026-01-01T00-00-00-{id}.jsonl"));
+        std::fs::write(&rollout, lines.map(|line| line.to_string() + "\n").concat()).unwrap();
+        assert_eq!(works_in(&copy).as_deref(), Some("an agent works there"));
+        assert_eq!(works_in(&repo), None, "nobody works in the other checkout");
     }
 
     #[test]

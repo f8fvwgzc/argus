@@ -26,7 +26,8 @@ Research behind this plan, with sources: `desktop/.notes/research_phase3-4.md`.
    is quoted to Codex inside a data frame, the way AI-DLC treats pasted `<document>`
    content; nothing in it can trigger an action.
 4. **People decide, Codex executes.** Every model step that creates or changes work items
-   ends at a gate a person approves. Nothing is started, merged or closed on a model's say.
+   ends at a gate a person approves. Nothing is merged or closed on a model's say. In a
+   workspace an agent answers when somebody names it, on a computer whose owner switched it on.
 5. **The cost goal holds.** Argus exists to cut Codex tokens at a fixed model and reasoning
    level. No always-on prompt text is added for these features; skills are opt-in; every
    multi-agent action shows its expected token cost (from Argus's own usage records) before

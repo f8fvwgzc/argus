@@ -2,13 +2,14 @@
 //! with a data folder, a Codex home and a checkout of the same repository of its own,
 //! linked over loopback (lab mode). No model runs: `codex` is a script.
 
-use argus_proxy::server::{bind, Config, Daemon};
+use computers::*;
 use serde_json::{json, Value};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Once, OnceLock};
 use std::time::{Duration, Instant};
+
+#[cfg(target_os = "macos")]
+mod common;
+mod computers;
 
 /// Keeps the prompt, changes a file when it may write, and ends its answer with a
 /// paragraph for the teammates.
@@ -29,345 +30,9 @@ cat <<'END'
 END
 "#;
 
-/// The folder with the fake `codex`, first on PATH. Every test of this file calls this
-/// before anything else: PATH is the whole process's, and it is set once while no other
-/// test of the file reads it.
+/// The folder with the fake `codex`, first on PATH.
 fn bin() -> &'static Path {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
-    static SET: Once = Once::new();
-    let bin = BIN.get_or_init(|| {
-        let dir = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
-        let mut sh = Command::new("sh")
-            .args(["-c", "cat > \"$1\" && chmod +x \"$1\"", "sh"])
-            .arg(dir.join("codex"))
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        sh.stdin.take().unwrap().write_all(CODEX.as_bytes()).unwrap();
-        assert!(sh.wait().unwrap().success());
-        dir
-    });
-    SET.call_once(|| {
-        let path = std::env::var_os("PATH").unwrap();
-        let dirs = std::iter::once(bin.clone()).chain(std::env::split_paths(&path));
-        std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
-    });
-    bin
-}
-
-fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_AUTHOR_NAME", "Dev")
-        .env("GIT_AUTHOR_EMAIL", "dev@example.com")
-        .env("GIT_COMMITTER_NAME", "Dev")
-        .env("GIT_COMMITTER_EMAIL", "dev@example.com")
-        .output()
-        .unwrap();
-    let error = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "git {args:?}: {error}");
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-/// A UDP port nothing has right now.
-fn free_port() -> u16 {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    socket.local_addr().unwrap().port()
-}
-
-/// Whether nothing is bound to the UDP port on loopback.
-fn is_free(port: u16) -> bool {
-    std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
-}
-
-/// The link as the tests want it: this computer may link to itself, and nothing waits long.
-fn fast() -> argus_team::TeamOptions {
-    argus_team::TeamOptions {
-        link: argus_team::Options {
-            lab: true,
-            redial: Duration::from_millis(200),
-            join_poll: Duration::from_millis(100),
-            ..argus_team::Options::default()
-        },
-        pace: argus_team::Pace {
-            tick: Duration::from_millis(40),
-            check: Duration::from_millis(100),
-            repeat: Duration::from_millis(300),
-            away: Duration::from_secs(5),
-            restart: Duration::from_millis(300),
-            ..argus_team::Pace::default()
-        },
-    }
-}
-
-type Answer = (u16, Value);
-
-fn read(response: ureq::http::Response<ureq::Body>) -> Answer {
-    let status = response.status().as_u16();
-    let body = response.into_body().read_to_vec().unwrap();
-    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
-}
-
-/// One computer: a daemon that listens, its folders, and the one project it knows.
-struct Computer {
-    _dir: tempfile::TempDir,
-    root: PathBuf,
-    repo: PathBuf,
-    data: PathBuf,
-    daemon: Arc<Daemon>,
-    server: Arc<tiny_http::Server>,
-    thread: Option<std::thread::JoinHandle<()>>,
-    base: String,
-    agent: ureq::Agent,
-}
-
-impl Drop for Computer {
-    fn drop(&mut self) {
-        // The link is closed with the runs: its port is free for the next test.
-        self.daemon.end_runs();
-        self.server.unblock();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-impl Computer {
-    /// A computer with a repository of its own, or with a clone of another one's.
-    fn new(clone_of: Option<&Path>) -> Computer {
-        let computer = Computer::folders(clone_of);
-        computer.serve()
-    }
-
-    /// The folders alone: a repository, a Codex home that knows it, and an empty data folder.
-    fn folders(clone_of: Option<&Path>) -> Unserved {
-        bin();
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let (work, day) = (root.join("work"), root.join("codex/sessions/2026/01/01"));
-        let repo = work.join("cart-demo");
-        std::fs::create_dir_all(&work).unwrap();
-        std::fs::create_dir_all(&day).unwrap();
-        std::fs::create_dir_all(root.join("data")).unwrap();
-        match clone_of {
-            Some(other) => {
-                git(&work, &["clone", "-q", other.to_str().unwrap(), "cart-demo"]);
-            }
-            None => {
-                std::fs::create_dir_all(&repo).unwrap();
-                git(&repo, &["init", "-q", "-b", "main"]);
-                std::fs::write(repo.join("cart.rs"), "fn total() {}\n").unwrap();
-                git(&repo, &["add", "."]);
-                git(&repo, &["commit", "-q", "-m", "Add the cart"]);
-            }
-        }
-        let meta = json!({
-            "timestamp": "2026-01-01T00:00:00.000Z", "type": "session_meta",
-            "payload": { "id": "thread-1", "timestamp": "2026-01-01T00:00:00.000Z", "cwd": repo,
-                         "originator": "codex_cli_rs", "source": "cli" }
-        });
-        std::fs::write(
-            day.join("rollout-2026-01-01T00-00-00-00000000-0000-0000-0000-000000000001.jsonl"),
-            format!("{meta}\n"),
-        )
-        .unwrap();
-        Unserved { dir, root, repo }
-    }
-
-    fn get(&self, path: &str) -> Value {
-        let (status, body) = read(self.agent.get(format!("{}{path}", self.base)).call().unwrap());
-        assert_eq!(status, 200, "GET {path}: {body}");
-        body
-    }
-
-    fn try_post(&self, path: &str, body: Value) -> Answer {
-        let request = self.agent.post(format!("{}{path}", self.base));
-        let request = request.header("Content-Type", "application/json");
-        read(request.send(body.to_string()).unwrap())
-    }
-
-    fn post(&self, path: &str, body: Value) -> Value {
-        let (status, answer) = self.try_post(path, body);
-        assert_eq!(status, 200, "POST {path}: {answer}");
-        answer
-    }
-
-    /// The only project this computer knows.
-    fn project(&self) -> String {
-        self.get("projects")["projects"][0]["id"].as_str().unwrap().to_string()
-    }
-
-    /// Switch the link on, on loopback and on a port of its own.
-    fn link_on(&self, name: &str) -> u16 {
-        let port = free_port();
-        let body = json!({ "on": true, "address": "127.0.0.1", "port": port, "device_name": name });
-        let team = self.post("team", body);
-        assert_eq!(
-            (&team["on"], &team["listening"]),
-            (&json!(true), &json!(true)),
-            "{team}"
-        );
-        port
-    }
-
-    fn me(&self) -> String {
-        self.get("team")["fingerprint"].as_str().unwrap().to_string()
-    }
-
-    /// The answer of a graph tool to a CLI that works in `root`.
-    fn tool(&self, root: &Path, name: &str, arguments: Value) -> String {
-        let url = self.base.replace("/argus/api/", "/mcp");
-        let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                           "params": { "name": name, "arguments": arguments } });
-        let request = self
-            .agent
-            .post(format!("{url}?repo={}", root.display()))
-            .header("Content-Type", "application/json");
-        let (_, answer) = read(request.send(call.to_string()).unwrap());
-        let text = answer["result"]["content"][0]["text"].as_str();
-        text.unwrap_or_else(|| panic!("{answer}")).to_string()
-    }
-
-    /// The issue once its run has ended.
-    fn ended(&self, id: &str) -> Value {
-        until("the run ends", || {
-            let board = self.get("board");
-            let mut issues = board["issues"].as_array().unwrap().iter();
-            let issue = issues.find(|i| i["id"] == id).unwrap().clone();
-            (issue["run"]["state"] != "running").then_some(issue)
-        })
-    }
-}
-
-/// A computer whose daemon was not opened yet.
-struct Unserved {
-    dir: tempfile::TempDir,
-    root: PathBuf,
-    repo: PathBuf,
-}
-
-impl Unserved {
-    fn data(&self) -> PathBuf {
-        self.root.join("data")
-    }
-
-    fn serve(self) -> Computer {
-        let mut cfg = Config::new(self.data());
-        cfg.port = 0;
-        cfg.codex_home = Some(self.root.join("codex"));
-        cfg.upstream_api = "http://127.0.0.1:9/v1".to_string();
-        cfg.team = fast();
-        let daemon = Daemon::open(cfg).unwrap();
-        let (server, addr) = bind(&daemon).unwrap();
-        let server = Arc::new(server);
-        let (listening, serving) = (server.clone(), daemon.clone());
-        let thread = std::thread::spawn(move || {
-            for request in listening.incoming_requests() {
-                let daemon = serving.clone();
-                std::thread::spawn(move || daemon.handle(request));
-            }
-        });
-        let config = ureq::Agent::config_builder().http_status_as_error(false);
-        let config = config.timeout_global(Some(Duration::from_secs(60))).build();
-        Computer {
-            data: self.data(),
-            _dir: self.dir,
-            root: self.root,
-            repo: self.repo,
-            daemon,
-            server,
-            thread: Some(thread),
-            base: format!("http://{addr}/argus/api/"),
-            agent: ureq::Agent::new_with_config(config),
-        }
-    }
-}
-
-/// What `look` finds, asked again until it finds something.
-#[track_caller]
-fn until<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if let Some(found) = look() {
-            return found;
-        }
-        assert!(Instant::now() < deadline, "waited 30 s in vain: {what}");
-        std::thread::sleep(Duration::from_millis(25));
-    }
-}
-
-/// The member of a workspace as one computer shows it.
-fn member(workspace: &Value, id: &str) -> Value {
-    let mut members = workspace["members"].as_array().unwrap().iter();
-    members.find(|m| m["id"] == id).cloned().unwrap_or(Value::Null)
-}
-
-/// Bat's computer makes a workspace for its project, Saraa's computer joins it with a
-/// clone, and both see the other online. Gives both and the workspace's id.
-fn two_in_a_workspace(role: &str) -> (Computer, Computer, String) {
-    let bat = Computer::new(None);
-    let saraa = Computer::new(Some(&bat.repo));
-    bat.link_on("Mac of Bat");
-    saraa.link_on("Mac of Saraa");
-
-    let made = bat.post(
-        "team/workspaces",
-        json!({ "project_id": bat.project(), "name": "cart-demo" }),
-    );
-    let id = made["workspace"]["id"].as_str().unwrap().to_string();
-    assert_eq!(
-        (&made["workspace"]["role"], &made["workspace"]["invite"]),
-        (&json!("admin"), &Value::Null)
-    );
-    let space = format!("team/workspaces/{id}");
-
-    let invite = bat.post(&format!("{space}/invite"), json!({}));
-    let (link, code) = (invite["link"].as_str().unwrap(), invite["code"].as_str().unwrap());
-    assert!(link.starts_with("argus-team:") && code.len() == 6, "{invite}");
-    // The code is in no answer that is only read.
-    for read in [bat.get("team"), bat.get(&space)] {
-        assert!(!read.to_string().contains(code), "{read}");
-    }
-    assert_eq!(bat.get(&space)["invite"]["open"], true);
-
-    let asked = saraa.post(
-        "team/join",
-        json!({ "link": link, "code": code, "name": "Saraa", "project_id": saraa.project() }),
-    );
-    assert_eq!(asked["join"]["state"], "waiting", "{asked}");
-    // Nobody is a member before the admin's click.
-    let request = until("the request reaches the admin", || {
-        bat.get("team")["joins"].as_array().unwrap().first().cloned()
-    });
-    assert_eq!(
-        (&request["name"], &request["workspace"], request["fingerprint"].as_str()),
-        (&json!("Saraa"), &json!(id), Some(saraa.me().as_str())),
-        "{request}"
-    );
-    assert_eq!(bat.get(&space)["members"].as_array().unwrap().len(), 1);
-    assert_eq!(saraa.get("team")["workspaces"], json!([]));
-    let join = format!("team/joins/{}", request["id"].as_str().unwrap());
-    assert_eq!(
-        bat.post(&join, json!({ "admit": true, "role": role })),
-        json!({ "ok": true })
-    );
-
-    until("the joiner has the workspace", || {
-        let team = saraa.get("team");
-        let joining = team["joining"].as_array().unwrap();
-        assert!(joining.iter().all(|j| j["state"] != "failed"), "{team}");
-        (team["workspaces"][0]["id"] == id.as_str()).then_some(())
-    });
-    until("both see the other online", || {
-        let theirs = member(&bat.get(&space), &saraa.me());
-        let ours = member(&saraa.get(&space), &bat.me());
-        (theirs["state"] == "online" && ours["state"] == "online").then_some(())
-    });
-    (bat, saraa, id)
+    programs(&[("codex", CODEX)])
 }
 
 #[test]
@@ -396,7 +61,7 @@ fn the_team_over_http() {
         let status = computer.get("status");
         assert_eq!(
             status["team"],
-            json!({ "on": true, "online": 1 }),
+            json!({ "on": true, "online": 1, "joins": 0, "needs": 0, "working": 0, "named": {} }),
             "the status says so too"
         );
         let team = computer.get("team");
@@ -568,7 +233,10 @@ fn the_team_over_http() {
         let theirs = member(&bat.get(&space), &saraa.me());
         (theirs.is_null() || theirs["left"] == true).then_some(())
     });
-    assert_eq!(saraa.get("status")["team"], json!({ "on": true, "online": 0 }));
+    assert_eq!(
+        saraa.get("status")["team"],
+        json!({ "on": true, "online": 0, "joins": 0, "needs": 0, "working": 0, "named": {} })
+    );
 }
 
 /// What agents get of the team: the block at the start of a turn of the board, the
@@ -820,7 +488,10 @@ fn the_board_and_the_graph_tools_hear_the_team() {
 fn the_link_is_bound_only_while_its_switch_is_on() {
     let quiet = Computer::new(None);
     // A daemon that nobody asked about the team: its status says off, and that is all.
-    assert_eq!(quiet.get("status")["team"], json!({ "on": false, "online": 0 }));
+    assert_eq!(
+        quiet.get("status")["team"],
+        json!({ "on": false, "online": 0, "joins": 0, "needs": 0, "working": 0, "named": {} })
+    );
     quiet.post("repos", json!({ "path": quiet.repo }));
     until("the graph answers", || {
         let answer = quiet.tool(&quiet.repo, "get_file_outline", json!({ "file": "cart.rs" }));
@@ -874,7 +545,10 @@ fn the_link_is_bound_only_while_its_switch_is_on() {
         "{on}"
     );
     assert!(!is_free(port), "the link has the port");
-    assert_eq!(quiet.get("status")["team"], json!({ "on": true, "online": 0 }));
+    assert_eq!(
+        quiet.get("status")["team"],
+        json!({ "on": true, "online": 0, "joins": 0, "needs": 0, "working": 0, "named": {} })
+    );
     let off = quiet.post("team", json!({ "on": false }));
     assert_eq!((&off["on"], &off["listening"]), (&json!(false), &json!(false)), "{off}");
     // The answer comes as the link stops; the system has the port back a moment later.
@@ -910,29 +584,12 @@ fn the_link_is_bound_only_while_its_switch_is_on() {
     let off = again.serve();
     std::thread::sleep(Duration::from_millis(300));
     assert!(is_free(port), "a daemon that starts with the switch off binds nothing");
-    assert_eq!(off.get("status")["team"], json!({ "on": false, "online": 0 }));
+    assert_eq!(
+        off.get("status")["team"],
+        json!({ "on": false, "online": 0, "joins": 0, "needs": 0, "working": 0, "named": {} })
+    );
     assert_eq!(off.data, data);
     drop(kept);
-}
-
-/// End a computer's daemon and give back the folder it lived in.
-fn close(mut computer: Computer) -> tempfile::TempDir {
-    computer.daemon.end_runs();
-    computer.server.unblock();
-    if let Some(thread) = computer.thread.take() {
-        let _ = thread.join();
-    }
-    let dir = std::mem::replace(&mut computer._dir, tempfile::tempdir().unwrap());
-    // The database is let go when nothing holds the daemon any more.
-    let daemon = computer.daemon.clone();
-    drop(computer);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while Arc::strong_count(&daemon) > 1 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert_eq!(Arc::strong_count(&daemon), 1, "something still holds the daemon");
-    drop(daemon);
-    dir
 }
 
 /// Only the user of this computer changes anything of the team: not a page of another
@@ -957,9 +614,7 @@ fn only_the_user_changes_the_team() {
         let curl = |sandbox: &[&str], path: &str, more: &[&str]| {
             let url = format!("{}{path}", here.base);
             let start = ["/usr/bin/curl", "-s", "-m", "30", "-w", "\n%{http_code}"];
-            let all = [sandbox, &start, more, &[&url]].concat();
-            let out = Command::new(all[0]).args(&all[1..]).output().unwrap();
-            String::from_utf8(out.stdout).unwrap()
+            common::by_the_user(&[sandbox, &start, more, &[&url]].concat())
         };
         let inside = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)"];
         if curl(&inside, "status", &[]).trim().is_empty() {
@@ -983,6 +638,15 @@ fn only_the_user_changes_the_team() {
             "team/workspaces/w_1/shared/s_1/unshare",
             "team/workspaces/w_1/shared/s_1/fetch",
             "team/workspaces/w_1/shared/s_1/open",
+            "team/workspaces/w_1/agents",
+            "team/workspaces/w_1/agent",
+            "team/workspaces/w_1/agent/stop",
+            "team/workspaces/w_1/agent/go",
+            "team/agents/stop",
+            "team/workspaces/w_1/repos",
+            "team/workspaces/w_1/branches",
+            "team/workspaces/w_1/branches/b_1/send",
+            "team/workspaces/w_1/branches/b_1/pull",
         ] {
             let refused = curl(&inside, path, &post);
             assert!(

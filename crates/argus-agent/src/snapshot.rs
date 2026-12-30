@@ -10,6 +10,7 @@
 use crate::git::Repo;
 use crate::text::new_id;
 use anyhow::{anyhow, bail, Context, Result};
+use argus_core::process::scratch_dir;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -63,7 +64,7 @@ impl Repo {
         }
         let index = self.text(&["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
         let index = PathBuf::from(index.trim_end_matches(['\n', '\r']));
-        let copy = std::env::temp_dir().join(format!("argus-review-{}.index", new_id("index")));
+        let copy = scratch_dir().join(format!("argus-review-{}.index", new_id("index")));
         let tree = (|| -> Result<String> {
             if index.is_file() {
                 std::fs::copy(&index, &copy).context("the worktree's index could not be copied")?;

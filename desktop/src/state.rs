@@ -13,9 +13,10 @@
 //! - **Prefs** live in `~/.argus/desktop.json` ([`Prefs`]); the folder is created only when a
 //!   preference is saved, never at startup.
 //! - **Where the user is** is one [`Place`]: the icon of the rail (Projects, Repository, Dashboard,
-//!   Settings), ONE project for the first two, and what is open of it (its board or an issue, a
-//!   chat, a session, a live session, a review, a view of its repository). Every move goes
-//!   through [`AppState::go`], so back and forward work everywhere, Settings included.
+//!   Workspaces, Settings), ONE project for the first two, and what is open of it (its board or an
+//!   issue, a chat, a session, a live session, a review, a view of its repository), and one
+//!   workspace with the part of it that is shown. Every move goes through [`AppState::go`], so
+//!   back and forward work everywhere, Settings included.
 //! - **Who asks the engine when** follows from the place: each page asks one of the
 //!   `shows_…` questions of [`AppState`] ([`AppState::shows_board`] and its neighbours).
 //! - **Seen-marks**: a finished project keeps its dot until the user has looked at it.
@@ -39,6 +40,7 @@ use serde_json::Value;
 
 use crate::api::models::{Health, Status, coerce};
 use crate::api::projects::{Project, ProjectState, ProjectsResponse, projects_path, session_status};
+use crate::api::workspace::Of;
 use crate::api::{self, ApiError, Client};
 use crate::cli::{self, DaemonAction, UpdateCheck};
 use crate::log::{debug, info};
@@ -71,15 +73,24 @@ pub enum Rail {
     Repository,
     /// What Argus measured: the eight pages of numbers.
     Dashboard,
+    /// The workspaces this computer shares with teammates: their chat, branches, repositories and
+    /// people.
+    Workspaces,
     Settings,
 }
 
 impl Rail {
-    /// Every icon, in order: ⌘1 to ⌘3, then Settings (⌘,).
-    pub const ALL: [Rail; 4] = [Self::Projects, Self::Repository, Self::Dashboard, Self::Settings];
+    /// Every icon, in order: ⌘1 to ⌘4, then Settings (⌘,).
+    pub const ALL: [Rail; 5] = [
+        Self::Projects,
+        Self::Repository,
+        Self::Dashboard,
+        Self::Workspaces,
+        Self::Settings,
+    ];
 
     /// The icons at the top of the rail. Settings stands at its foot.
-    pub const TOP: [Rail; 3] = [Self::Projects, Self::Repository, Self::Dashboard];
+    pub const TOP: [Rail; 4] = [Self::Projects, Self::Repository, Self::Dashboard, Self::Workspaces];
 
     /// The sidebar's title and the tooltip.
     pub fn label(self) -> &'static str {
@@ -87,6 +98,7 @@ impl Rail {
             Self::Projects => "Projects",
             Self::Repository => "Repository",
             Self::Dashboard => "Dashboard",
+            Self::Workspaces => "Workspaces",
             Self::Settings => "Settings",
         }
     }
@@ -97,13 +109,14 @@ impl Rail {
             Self::Projects => "⌘1",
             Self::Repository => "⌘2",
             Self::Dashboard => "⌘3",
+            Self::Workspaces => "⌘4",
             Self::Settings => "⌘,",
         }
     }
 }
 
 /// What the content area shows: one kept view each (the shell's map of views has these as its
-/// keys). What is open inside Projects, Repository and Settings is in the [`Place`].
+/// keys). What is open inside Projects, Repository, Workspaces and Settings is in the [`Place`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Section {
     /// A project's board, conversations or reviews; which one is [`Place::part`].
@@ -120,13 +133,15 @@ pub enum Section {
     Folders,
     Replay,
     Prompts,
+    /// A workspace; which one is [`Place::workspace`], and what of it [`Place::workspace_part`].
+    Workspaces,
     /// The pages of Settings; which one is in [`Place::settings`].
     Settings,
 }
 
 impl Section {
     /// Every section.
-    pub const ALL: [Section; 11] = [
+    pub const ALL: [Section; 12] = [
         Self::Projects,
         Self::Repository,
         Self::Overview,
@@ -137,6 +152,7 @@ impl Section {
         Self::Folders,
         Self::Replay,
         Self::Prompts,
+        Self::Workspaces,
         Self::Settings,
     ];
 
@@ -154,8 +170,17 @@ impl Section {
         match self {
             Self::Projects => Rail::Projects,
             Self::Repository => Rail::Repository,
+            Self::Workspaces => Rail::Workspaces,
             Self::Settings => Rail::Settings,
-            _ => Rail::Dashboard,
+            // Named one by one: a section that is added must say where it belongs.
+            Self::Overview
+            | Self::Sessions
+            | Self::Savings
+            | Self::Rules
+            | Self::Cache
+            | Self::Folders
+            | Self::Replay
+            | Self::Prompts => Rail::Dashboard,
         }
     }
 
@@ -172,6 +197,7 @@ impl Section {
             Self::Folders => "folders",
             Self::Replay => "replay",
             Self::Prompts => "prompts",
+            Self::Workspaces => "workspaces",
             Self::Settings => "settings",
         }
     }
@@ -194,6 +220,7 @@ impl Section {
             Self::Folders => "Folders",
             Self::Replay => "Replay",
             Self::Prompts => "Prompts",
+            Self::Workspaces => "Workspaces",
             Self::Settings => "Settings",
         }
     }
@@ -209,14 +236,11 @@ pub enum ProjectPart {
     Conversations,
     /// The Reviewer's reviews.
     Reviews,
-    /// The workspace the project shares with teammates on one network: its channel, its
-    /// members and the branches they shared.
-    Team,
 }
 
 impl ProjectPart {
     /// Every part, in the order of the sidebar.
-    pub const ALL: [ProjectPart; 4] = [Self::Board, Self::Conversations, Self::Reviews, Self::Team];
+    pub const ALL: [ProjectPart; 3] = [Self::Board, Self::Conversations, Self::Reviews];
 
     /// Stable key for prefs.
     pub fn key(self) -> &'static str {
@@ -224,7 +248,6 @@ impl ProjectPart {
             Self::Board => "board",
             Self::Conversations => "conversations",
             Self::Reviews => "reviews",
-            Self::Team => "team",
         }
     }
 
@@ -239,7 +262,50 @@ impl ProjectPart {
             Self::Board => "Board",
             Self::Conversations => "Conversations",
             Self::Reviews => "Reviews",
-            Self::Team => "Team",
+        }
+    }
+}
+
+/// What of a workspace is shown under the Workspaces icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum WorkspacePart {
+    /// The channel, what the agents want to post to it, and the message box.
+    #[default]
+    Chat,
+    /// The branches the members share, and the files two of them change at once.
+    Branches,
+    /// The code the members work on together.
+    Repositories,
+    /// The members, their computers and what runs there.
+    People,
+}
+
+impl WorkspacePart {
+    /// Every part, in the order of the sidebar.
+    pub const ALL: [WorkspacePart; 4] = [Self::Chat, Self::Branches, Self::Repositories, Self::People];
+
+    /// Stable key for prefs.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Branches => "branches",
+            Self::Repositories => "repositories",
+            Self::People => "people",
+        }
+    }
+
+    /// Parses [`WorkspacePart::key`].
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.key() == key)
+    }
+
+    /// Name of the row.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Chat => "Chat",
+            Self::Branches => "Branches",
+            Self::Repositories => "Repositories",
+            Self::People => "People",
         }
     }
 }
@@ -339,6 +405,17 @@ impl SettingsPage {
     }
 }
 
+/// A worktree of a member, as the page People lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeOf {
+    /// The fingerprint of the member.
+    pub member: String,
+    /// The repository of the workspace, by its id.
+    pub repo: String,
+    /// The name of its folder.
+    pub name: String,
+}
+
 /// Where the user is: the section and what is open in each of them. Back and forward move
 /// between these. One struct of plain values, so that two places can be compared and a place can
 /// be kept in the history; nothing of the window is in it.
@@ -370,6 +447,24 @@ pub struct Place {
     /// (`projects[].services[].path`, what an issue and a session hold). It goes when another
     /// project is chosen. Set by [`AppState::set_service`].
     pub service: Option<String>,
+    /// The workspace of Workspaces, by its id. `None`, or one that is not listed any more: the one
+    /// the engine lists before the others, which is then written here
+    /// ([`AppState::settle_workspace`]).
+    pub workspace: Option<String>,
+    /// What of it is shown.
+    pub workspace_part: WorkspacePart,
+    /// The branch whose page is open under Branches, by its id; `None`: the list of them. Not
+    /// saved.
+    pub workspace_branch: Option<String>,
+    /// Whose changes the page of the branch shows, as [`Of::key`] names it; empty: the branch
+    /// itself.
+    pub workspace_of: String,
+    /// The worktree of a member whose changes are open under People; `None`: the members. Not
+    /// saved.
+    pub workspace_worktree: Option<WorktreeOf>,
+    /// The page that says what a workspace is, with the ways to one, although this computer has
+    /// workspaces: a project that has none leads here. Not saved.
+    pub workspace_start: bool,
     /// The page of Settings last shown.
     pub settings: SettingsPage,
 }
@@ -391,6 +486,12 @@ impl Default for Place {
             review: None,
             repo_tab: RepoTab::default(),
             service: None,
+            workspace: None,
+            workspace_part: WorkspacePart::default(),
+            workspace_branch: None,
+            workspace_of: String::new(),
+            workspace_worktree: None,
+            workspace_start: false,
             settings: SettingsPage::default(),
         }
     }
@@ -436,7 +537,60 @@ impl Place {
         self.repo_tab = tab;
     }
 
-    /// Another project, or all of them. What was open belonged to the one that is left.
+    /// A part of the workspace that is chosen. Branches is the list of them, not the one that was
+    /// open, and People are the members.
+    pub fn show_workspace_part(&mut self, part: WorkspacePart) {
+        self.section = Section::Workspaces;
+        self.workspace_part = part;
+        (self.workspace_branch, self.workspace_of) = (None, String::new());
+        self.workspace_worktree = None;
+        self.workspace_start = false;
+    }
+
+    /// Another workspace, on the part that was shown last.
+    pub fn choose_workspace(&mut self, workspace: impl Into<String>) {
+        self.show_workspace_part(self.workspace_part);
+        self.workspace = Some(workspace.into());
+    }
+
+    /// The page of a branch, with the changes of somebody or, together, what everybody sent.
+    pub fn show_branch(&mut self, workspace: &str, branch: &str, of: &Of) {
+        self.show_workspace_part(WorkspacePart::Branches);
+        self.workspace = Some(workspace.into());
+        self.workspace_branch = Some(branch.into());
+        self.workspace_of = match of {
+            Of::Together => String::new(),
+            of => of.key(),
+        };
+    }
+
+    /// The branch whose page is the place.
+    pub fn open_branch(&self) -> Option<&str> {
+        self.workspace_shown().filter(|part| *part == WorkspacePart::Branches)?;
+        self.workspace_branch.as_deref()
+    }
+
+    /// The changes in a worktree of a member.
+    pub fn show_worktree(&mut self, workspace: &str, worktree: WorktreeOf) {
+        self.show_workspace_part(WorkspacePart::People);
+        self.workspace = Some(workspace.into());
+        self.workspace_worktree = Some(worktree);
+    }
+
+    /// The worktree whose changes are the place.
+    pub fn open_worktree(&self) -> Option<&WorktreeOf> {
+        self.workspace_shown().filter(|part| *part == WorkspacePart::People)?;
+        self.workspace_worktree.as_ref()
+    }
+
+    /// The page that says what a workspace is and leads to one.
+    pub fn show_workspace_start(&mut self) {
+        self.section = Section::Workspaces;
+        self.workspace_start = true;
+    }
+
+    /// Another project, or all of them. What was open belonged to the one that is left. The
+    /// workspace stays: it is shared by people, and not a part of the project.
     pub fn choose_project(&mut self, project: Option<SharedString>) {
         if self.project == project {
             return;
@@ -473,9 +627,10 @@ impl Place {
         self.section == Section::Projects && self.part == ProjectPart::Reviews
     }
 
-    /// The workspace of the project is the place.
-    pub fn is_team(&self) -> bool {
-        self.section == Section::Projects && self.part == ProjectPart::Team
+    /// What of a workspace is the place, while Workspaces is and one is shown (the page that
+    /// says what a workspace is shows none).
+    pub fn workspace_shown(&self) -> Option<WorkspacePart> {
+        (self.section == Section::Workspaces && !self.workspace_start).then_some(self.workspace_part)
     }
 
     /// The kind of conversations that is listed, while conversations are the place.
@@ -504,11 +659,15 @@ impl Place {
     }
 
     /// The name of the place, for "Back to …": the part of the project, the view of the
-    /// repository, the page of the Dashboard; in Settings the page too, since one of its pages
-    /// has the name of a part.
+    /// repository, the page of the Dashboard; in Settings and in Workspaces the icon too, since
+    /// some of their pages have the name of another icon's page.
     pub fn label(&self) -> String {
         match self.section {
             Section::Settings => format!("{} > {}", self.section.label(), self.settings.label()),
+            Section::Workspaces => match self.workspace_shown() {
+                Some(part) => format!("{} > {}", self.section.label(), part.label()),
+                None => self.section.label().to_string(),
+            },
             Section::Repository => self.repo_tab.label().to_string(),
             Section::Projects => match self.conversation() {
                 Some(kind) => kind.label().to_string(),
@@ -527,13 +686,28 @@ impl Place {
         match self.section {
             Section::Settings => format!("enter-settings-{:?}", self.settings),
             Section::Repository => format!("enter-repository-{}-{project}", self.repo_tab.key()),
+            // Another workspace is another page. While none is chosen yet there is nothing of one
+            // to see: it fades in when the engine has named it.
+            Section::Workspaces => match (self.workspace_shown(), self.workspace.as_deref()) {
+                (Some(part), workspace) => {
+                    let open = match self.open_branch().is_some() || self.open_worktree().is_some() {
+                        true => "-open",
+                        false => "",
+                    };
+                    format!(
+                        "enter-workspaces-{}{open}-{}",
+                        part.key(),
+                        workspace.unwrap_or("listed")
+                    )
+                }
+                (None, _) => "enter-workspaces-start".to_string(),
+            },
             Section::Projects => {
                 let (part, open) = match self.conversation() {
                     Some(ConvKind::Chats) => ("chats", open(self.chat.is_some())),
                     Some(ConvKind::Sessions) => ("sessions", open(self.session.is_some())),
                     Some(ConvKind::Live) => ("live", "open"),
                     None if self.part == ProjectPart::Reviews => ("reviews", open(self.review.is_some())),
-                    None if self.part == ProjectPart::Team => ("team", "open"),
                     None => ("board", open(self.issue.is_some())),
                 };
                 format!("enter-{part}-{open}-{project}")
@@ -543,7 +717,7 @@ impl Place {
     }
 
     /// The page has a list column, shown or not: the conversations of a kind, or the reviews. The
-    /// board, an open issue, the repository, the Dashboard and Settings have none.
+    /// board, an open issue, the repository, the Dashboard, a workspace and Settings have none.
     fn has_list(&self) -> bool {
         self.is_reviews() || self.conversation().is_some()
     }
@@ -567,7 +741,8 @@ impl Place {
 
     /// The place the saved preferences name: where the app opens. A file of 0.5.5 names sections
     /// that are parts of Projects now ("board", "chat", "live", "reviews"), and kept a project
-    /// for its board apart from the one of its sessions. Settings is never saved, and a file that
+    /// for its board apart from the one of its sessions. A file of 0.8.0 names the team of a
+    /// project as a part of it; that is Workspaces now. Settings is never saved, and a file that
     /// names it, or a key this version does not know, opens the first place.
     pub fn saved(prefs: &Prefs) -> Self {
         let key = |text: &Option<String>| text.clone().filter(|id| !id.is_empty()).map(SharedString::from);
@@ -587,6 +762,12 @@ impl Place {
                 None if prefs.chats => ConvKind::Chats,
                 None => ConvKind::Sessions,
             },
+            workspace: prefs.workspace.clone().filter(|id| !id.is_empty()),
+            workspace_part: prefs
+                .workspace_part
+                .as_deref()
+                .and_then(WorkspacePart::from_key)
+                .unwrap_or_default(),
             ..Self::default()
         };
         match prefs.section.as_deref() {
@@ -606,6 +787,12 @@ impl Place {
             Some("reviews") => {
                 place.show_part(ProjectPart::Reviews);
                 place.project = None;
+            }
+            // 0.8.0: the team of a project was the last of its parts. The page without a
+            // workspace gives way to the project's own as soon as the engine names it.
+            Some("projects") if prefs.part.as_deref() == Some("team") => {
+                place.section = Section::Workspaces;
+                place.workspace_start = place.project.is_some();
             }
             // 0.5.5: a project with its views, or the sessions of every project.
             Some("projects") if part.is_none() => match place.project {
@@ -638,6 +825,8 @@ impl Place {
         prefs.project = self.project.as_ref().map(|p| p.to_string());
         prefs.board = prefs.project.clone();
         prefs.project_tab = Some(self.repo_tab.key().to_string());
+        prefs.workspace = self.workspace.clone();
+        prefs.workspace_part = Some(self.workspace_part.key().to_string());
         prefs.chats |= self.is_chats();
     }
 }
@@ -817,6 +1006,10 @@ pub struct Prefs {
     /// 0.5.5 kept the project of its board here. Written with the same project, for an older
     /// app that reads the file.
     pub board: Option<String>,
+    /// The id of the workspace shown last.
+    pub workspace: Option<String>,
+    /// [`WorkspacePart::key`]: what of it was shown last.
+    pub workspace_part: Option<String>,
     /// Chats were opened before: the menu bar and the rail say when one waits. Until then nobody
     /// asks for chats, since the first question starts Codex.
     pub chats: bool,
@@ -1288,6 +1481,8 @@ impl AppState {
                     Rail::Projects => Section::Projects,
                     Rail::Repository => Section::Repository,
                     Rail::Dashboard => place.page,
+                    // The workspace that was shown last, not the page a project led to.
+                    Rail::Workspaces => return place.show_workspace_part(place.workspace_part),
                     Rail::Settings => Section::Settings,
                 }
             },
@@ -1295,7 +1490,7 @@ impl AppState {
         );
     }
 
-    /// Shows a part of the chosen project: its board, its conversations, its reviews, its team.
+    /// Shows a part of the chosen project: its board, its conversations, its reviews.
     pub fn select_part(&mut self, part: ProjectPart, cx: &mut Context<Self>) {
         self.go(|place| place.show_part(part), cx);
     }
@@ -1303,6 +1498,56 @@ impl AppState {
     /// Lists the conversations of a kind, with what was open among them last.
     pub fn select_conversations(&mut self, kind: ConvKind, cx: &mut Context<Self>) {
         self.go(|place| place.show_conversations(kind), cx);
+    }
+
+    /// Shows a part of the workspace that is chosen.
+    pub fn select_workspace_part(&mut self, part: WorkspacePart, cx: &mut Context<Self>) {
+        self.go(|place| place.show_workspace_part(part), cx);
+    }
+
+    /// Chooses a workspace and stays on the part that is shown.
+    pub fn choose_workspace(&mut self, workspace: impl Into<String>, cx: &mut Context<Self>) {
+        self.go(|place| place.choose_workspace(workspace), cx);
+    }
+
+    /// Opens a part of a workspace: for everything that leads to one from elsewhere (the menu-bar
+    /// panel, a link in a post, a workspace that was just made).
+    pub fn open_workspace(&mut self, workspace: impl Into<String>, part: WorkspacePart, cx: &mut Context<Self>) {
+        self.go(
+            |place| {
+                place.show_workspace_part(part);
+                place.workspace = Some(workspace.into());
+            },
+            cx,
+        );
+    }
+
+    /// Opens the page of a branch of a workspace, with the changes of somebody or, together, what
+    /// everybody sent.
+    pub fn open_branch(&mut self, workspace: &str, branch: &str, of: Of, cx: &mut Context<Self>) {
+        self.go(|place| place.show_branch(workspace, branch, &of), cx);
+    }
+
+    /// Opens the changes in a worktree of a member of a workspace.
+    pub fn open_worktree(&mut self, workspace: &str, worktree: WorktreeOf, cx: &mut Context<Self>) {
+        self.go(|place| place.show_worktree(workspace, worktree), cx);
+    }
+
+    /// Opens the page that says what a workspace is, with a project chosen for the one that is
+    /// made or joined there.
+    pub fn start_workspace(&mut self, cx: &mut Context<Self>) {
+        self.go(Place::show_workspace_start, cx);
+    }
+
+    /// Writes the workspace that is shown into the place, when the place named none or one that is
+    /// gone: from then on it stays the one that is shown, whatever else is listed before it. No
+    /// step of the history: the user went nowhere.
+    pub fn settle_workspace(&mut self, workspace: &str, cx: &mut Context<Self>) {
+        if self.place.workspace_start || self.place.workspace.as_deref() != Some(workspace) {
+            self.place.workspace = Some(workspace.to_string());
+            self.place.workspace_start = false;
+            self.arrived(cx);
+        }
     }
 
     /// Chooses the project of Projects and Repository (`None`: all projects) and stays on the
@@ -1404,9 +1649,15 @@ impl AppState {
         self.main_window_visible && self.place.is_sessions()
     }
 
-    /// The workspace of the chosen project is on the screen.
-    pub fn shows_team(&self) -> bool {
-        self.main_window_visible && self.place.is_team()
+    /// Workspaces is on the screen: a part of one, or the page that says what a workspace is. Its
+    /// sidebar lists them all.
+    pub fn shows_workspaces(&self) -> bool {
+        self.main_window_visible && self.place.section == Section::Workspaces
+    }
+
+    /// This part of a workspace is on the screen.
+    pub fn shows_workspace_part(&self, part: WorkspacePart) -> bool {
+        self.main_window_visible && self.place.workspace_shown() == Some(part)
     }
 
     /// Settings > Team link is on the screen: the link of this computer is set there.
@@ -2088,6 +2339,15 @@ mod tests {
             assert_eq!(place.repo(), Some(tab));
             assert_eq!(place.conversation(), None);
         }
+        for part in WorkspacePart::ALL {
+            let place = at(|p| {
+                p.show_conversations(ConvKind::Sessions);
+                p.session = Some("s".into());
+                p.show_workspace_part(part);
+            });
+            assert!(!place.has_list() && !place.has_open(), "{part:?}");
+            assert_eq!(place.conversation(), None);
+        }
         for page in Section::GROUPS.iter().flat_map(|(_, pages)| pages.iter().copied()) {
             assert!(!at(|p| p.section = page).has_list(), "{page:?}");
         }
@@ -2095,14 +2355,18 @@ mod tests {
     }
 
     #[test]
-    fn the_rail_has_three_places_and_settings() {
-        assert_eq!(Rail::TOP, [Rail::Projects, Rail::Repository, Rail::Dashboard]);
+    fn the_rail_has_four_places_and_settings() {
+        assert_eq!(
+            Rail::TOP,
+            [Rail::Projects, Rail::Repository, Rail::Dashboard, Rail::Workspaces]
+        );
         assert_eq!(Rail::ALL.len(), Rail::TOP.len() + 1);
         assert_eq!(Rail::ALL.last(), Some(&Rail::Settings));
         let keys: Vec<&str> = Rail::ALL.into_iter().map(Rail::shortcut).collect();
-        assert_eq!(keys, ["⌘1", "⌘2", "⌘3", "⌘,"]);
+        assert_eq!(keys, ["⌘1", "⌘2", "⌘3", "⌘4", "⌘,"]);
         assert_eq!(Section::Projects.rail(), Rail::Projects);
         assert_eq!(Section::Repository.rail(), Rail::Repository);
+        assert_eq!(Section::Workspaces.rail(), Rail::Workspaces);
         assert_eq!(Section::Settings.rail(), Rail::Settings);
         // The sidebar of the Dashboard lists each of its eight pages once.
         let pages: Vec<Section> = Section::GROUPS
@@ -2113,7 +2377,7 @@ mod tests {
         assert!(pages.iter().all(|page| page.rail() == Rail::Dashboard));
         let rest = Section::ALL.into_iter().filter(|s| !pages.contains(s));
         assert!(rest.clone().all(|s| s.rail() != Rail::Dashboard));
-        assert_eq!(rest.count(), 3);
+        assert_eq!(rest.count(), 4);
         assert_eq!(Section::GROUPS[0], ("", [Section::Overview].as_slice()));
     }
 
@@ -2212,6 +2476,14 @@ mod tests {
         for page in SettingsPage::ALL {
             keys.push(key(&|p| p.show_settings(Some(page))));
         }
+        for part in WorkspacePart::ALL {
+            keys.push(key(&|p| p.show_workspace_part(part)));
+            keys.push(key(&|p| {
+                p.show_workspace_part(part);
+                p.workspace = Some("w".into());
+            }));
+        }
+        keys.push(key(&Place::show_workspace_start));
         for page in Section::GROUPS.iter().flat_map(|(_, pages)| pages.iter().copied()) {
             keys.push(key(&|p| p.section = page));
         }
@@ -2485,29 +2757,105 @@ mod tests {
     }
 
     #[test]
-    fn the_team_of_a_project_is_a_place_of_its_own_with_no_list() {
-        let team = at(|p| p.show_part_from_sidebar(ProjectPart::Team));
-        assert!(team.is_team() && !team.is_board() && !team.is_reviews());
-        assert!(!team.has_list() && team.conversation().is_none());
+    fn a_workspace_is_a_choice_of_its_own_beside_the_project() {
+        let mut place = at(|p| {
+            p.project = Some("a".into());
+            p.issue = Some("i".into());
+            p.choose_workspace("w1");
+        });
+        assert_eq!(place.workspace_shown(), Some(WorkspacePart::Chat), "the first part");
+        assert_eq!(place.label(), "Workspaces > Chat");
+        assert!(!place.is_board() && place.open_issue().is_none());
+        // Another workspace stays on the part that is shown.
+        place.show_workspace_part(WorkspacePart::People);
+        place.choose_workspace("w2");
         assert_eq!(
-            ProjectPart::ALL.last(),
-            Some(&ProjectPart::Team),
-            "the last row of the four"
+            (place.workspace.as_deref(), place.workspace_shown()),
+            (Some("w2"), Some(WorkspacePart::People))
         );
+        assert_eq!(place.label(), "Workspaces > People");
+        // Another project changes nothing of it, and it changes nothing of the project.
+        assert_eq!(
+            (place.project.as_deref(), place.issue.as_deref()),
+            (Some("a"), Some("i"))
+        );
+        place.choose_project(Some("b".into()));
+        assert_eq!(place.workspace.as_deref(), Some("w2"));
+        // The page without a workspace keeps the one that was chosen, and shows no part of it.
+        place.show_workspace_start();
+        assert_eq!((place.workspace_shown(), place.label().as_str()), (None, "Workspaces"));
+        assert_eq!(place.workspace.as_deref(), Some("w2"));
+        place.choose_workspace("w2");
+        assert_eq!(place.workspace_shown(), Some(WorkspacePart::People));
+        // It is not the place while another icon of the rail shows.
+        place.show_repo(RepoTab::Branches);
+        assert_eq!(place.workspace_shown(), None);
         // Back and Forward go through it as through every place.
         let (mut place, mut back, mut forward) = (Place::default(), Vec::new(), Vec::new());
-        assert!(step(&mut place, &mut back, &mut forward, |p| p.show_part(ProjectPart::Team)));
-        assert!(!step(&mut place, &mut back, &mut forward, |p| p.show_part(ProjectPart::Team)));
-        assert!(place.is_team() && back.len() == 1);
+        assert!(step(&mut place, &mut back, &mut forward, |p| p.choose_workspace("w1")));
+        assert!(!step(&mut place, &mut back, &mut forward, |p| p.choose_workspace("w1")));
+        assert!(step(&mut place, &mut back, &mut forward, |p| p
+            .show_workspace_part(WorkspacePart::Branches)));
+        assert_eq!(back.len(), 2);
         assert!(back[0].is_board());
-        // It is not a place while another icon of the rail shows.
-        assert!(
-            !at(|p| {
-                p.show_part(ProjectPart::Team);
-                p.show_repo(RepoTab::Branches);
-            })
-            .is_team()
+    }
+
+    #[test]
+    fn a_branch_is_open_on_the_page_of_its_workspace_and_nowhere_else() {
+        let mut place = at(|p| p.show_branch("w1", "b1", &Of::Member("ab12".into())));
+        assert_eq!((place.open_branch(), place.workspace_of.as_str()), (Some("b1"), "ab12"));
+        assert_eq!(place.label(), "Workspaces > Branches");
+        assert_ne!(place.enter_key(), at(|p| p.choose_workspace("w1")).enter_key());
+        // The row of the sidebar opens the list, and so does another workspace.
+        place.show_workspace_part(WorkspacePart::Branches);
+        assert_eq!((place.open_branch(), place.workspace_of.as_str()), (None, ""));
+        place.show_branch("w1", "b1", &Of::Together);
+        assert_eq!(place.workspace_of, "", "the branch itself needs no name");
+        place.choose_workspace("w2");
+        assert_eq!(place.open_branch(), None);
+        place.show_branch("w2", "b2", &Of::Together);
+        // Another icon of the rail keeps it for the way back.
+        place.show_repo(RepoTab::Changes);
+        assert_eq!(place.open_branch(), None);
+        assert_eq!(place.workspace_branch.as_deref(), Some("b2"));
+    }
+
+    #[test]
+    fn a_worktree_of_a_member_is_open_under_people_and_nowhere_else() {
+        let worktree = WorktreeOf {
+            member: "ab12".into(),
+            repo: "r_web".into(),
+            name: "web".into(),
+        };
+        let people = at(|p| p.show_worktree("w1", worktree.clone()));
+        assert_eq!(people.open_worktree(), Some(&worktree));
+        assert_eq!(
+            (people.label().as_str(), people.open_branch()),
+            ("Workspaces > People", None)
         );
+        let mut place = people.clone();
+        place.show_workspace_part(WorkspacePart::People);
+        assert_eq!(place.open_worktree(), None, "the row of the sidebar opens the members");
+        assert_ne!(place.enter_key(), people.enter_key(), "another page");
+        // Another workspace, a branch, another icon of the rail.
+        for leave in [
+            (|p: &mut Place| p.choose_workspace("w2")) as fn(&mut Place),
+            |p| p.show_branch("w1", "b1", &Of::Together),
+            |p| p.show_repo(RepoTab::Changes),
+        ] {
+            let mut place = people.clone();
+            leave(&mut place);
+            assert_eq!(place.open_worktree(), None);
+        }
+        // Back leads to the members, and Forward to it again.
+        let (mut place, mut back, mut forward) = (Place::default(), Vec::new(), Vec::new());
+        step(&mut place, &mut back, &mut forward, |p| {
+            p.show_workspace_part(WorkspacePart::People)
+        });
+        assert!(step(&mut place, &mut back, &mut forward, |p| p
+            .show_worktree("w1", worktree.clone())));
+        assert_eq!(back.last().and_then(|p| p.open_worktree()), None);
+        assert_eq!(back.last().unwrap().workspace_part, WorkspacePart::People);
     }
 
     #[test]
@@ -2537,6 +2885,13 @@ mod tests {
         }
         for page in Section::GROUPS.iter().flat_map(|(_, pages)| pages.iter().copied()) {
             places.push(at(|p| p.section = page));
+        }
+        for part in WorkspacePart::ALL {
+            places.push(at(|p| p.show_workspace_part(part)));
+            places.push(at(|p| {
+                p.show_workspace_part(part);
+                p.workspace = Some("w1".into());
+            }));
         }
         for mut place in places {
             for project in [None, Some("p1")] {
@@ -2598,6 +2953,45 @@ mod tests {
         assert!(odd.is_sessions());
         let wrong = saved(r#"{"section":7,"part":[],"conversations":{},"project":3}"#);
         assert!(wrong.is_board());
+        // Of a workspace too: its first part, and whichever the engine lists before the others.
+        let odd = saved(r#"{"section":"workspaces","workspace":"","workspace_part":"calls"}"#);
+        assert_eq!(
+            (odd.workspace_shown(), odd.workspace),
+            (Some(WorkspacePart::Chat), None)
+        );
+        // The page without a workspace is not kept: the app opens on the one shown before it.
+        let mut prefs = Prefs::default();
+        at(|p| {
+            p.choose_workspace("w1");
+            p.show_workspace_start();
+        })
+        .keep(&mut prefs);
+        let read = Place::saved(&prefs);
+        assert_eq!(
+            (read.workspace_shown(), read.workspace.as_deref()),
+            (Some(WorkspacePart::Chat), Some("w1"))
+        );
+    }
+
+    #[test]
+    fn a_file_of_0_8_0_that_shows_the_team_of_a_project_opens_the_workspaces() {
+        let saved = |json: &str| Place::saved(&prefs(json));
+        // Which workspace the project has is known when the engine was asked: until then the
+        // place is the page that a project without one opens.
+        let team = saved(r#"{"section":"projects","part":"team","project":"p1"}"#);
+        assert_eq!(team.section, Section::Workspaces);
+        assert!(team.workspace_start && team.workspace.is_none());
+        assert_eq!(team.project.as_deref(), Some("p1"));
+        assert!(
+            !team.is_board() && team.part == ProjectPart::Board,
+            "no part of a project"
+        );
+        // With all projects: the workspace that is listed before the others.
+        let all = saved(r#"{"section":"projects","part":"team"}"#);
+        assert_eq!(all.workspace_shown(), Some(WorkspacePart::Chat));
+        // The part alone says nothing while another icon was shown.
+        let repo = saved(r#"{"section":"repository","part":"team","project":"p1"}"#);
+        assert_eq!(repo.repo(), Some(RepoTab::Worktrees));
     }
 
     #[test]
@@ -2746,6 +3140,10 @@ mod tests {
         for kind in ConvKind::ALL {
             assert_eq!(ConvKind::from_key(kind.key()), Some(kind));
         }
+        for part in WorkspacePart::ALL {
+            assert_eq!(WorkspacePart::from_key(part.key()), Some(part));
+        }
+        assert_eq!(WorkspacePart::from_key("nope"), None);
         assert_eq!(Section::from_key("nope"), None);
         assert_eq!(ProjectPart::from_key("nope"), None);
         assert_eq!(ConvKind::from_key("nope"), None);
@@ -2753,5 +3151,7 @@ mod tests {
         for old in ["chat", "live", "board", "reviews"] {
             assert_eq!(Section::from_key(old), None, "{old}");
         }
+        // And the part 0.8.0 had.
+        assert_eq!(ProjectPart::from_key("team"), None);
     }
 }

@@ -82,6 +82,14 @@ pub fn post_slow<T: DeserializeOwned + Default>(client: &Client, path: &str, bod
     client.post_slow(path, body)
 }
 
+/// Like [`post_slow`] for the changes the samples can show the end of.
+pub fn post_long<T: DeserializeOwned + Default>(client: &Client, path: &str, body: &Value) -> Result<T, ApiError> {
+    match fixtures::enabled() {
+        true => post(client, path, body),
+        false => post_slow(client, path, body),
+    }
+}
+
 /// `DELETE path`; fixtures only remove a project.
 pub fn delete(client: &Client, path: &str) -> Result<Value, ApiError> {
     if fixtures::enabled() {

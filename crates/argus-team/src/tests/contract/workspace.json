@@ -1,0 +1,240 @@
+{
+ "project_id": "p1",
+ "invite": {
+  "open": true,
+  "expires_at": "2026-12-31T14:02:00Z",
+  "uses": 11,
+  "uses_left": 8,
+  "used": 3,
+  "admit": "participant"
+ },
+ "agents_paused": {
+  "by": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+  "name": "Saraa",
+  "at": "2026-12-30T14:02:00Z"
+ },
+ "show_open": false,
+ "repos": [
+  {
+   "id": "r_web",
+   "name": "web",
+   "kind": "frontend",
+   "first": true,
+   "project_id": "p1",
+   "path": "/Users/bat/src/shop-web",
+   "candidates": [],
+   "looking": false,
+   "here": [
+    "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3"
+   ],
+   "can_remove": false
+  },
+  {
+   "id": "r_api",
+   "name": "api",
+   "kind": "backend",
+   "first": false,
+   "project_id": null,
+   "path": null,
+   "candidates": [
+    {
+     "project_id": "p2",
+     "name": "shop-api",
+     "path": "/Users/bat/src/shop-api"
+    }
+   ],
+   "looking": false,
+   "here": [
+    "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3"
+   ],
+   "can_remove": true
+  }
+ ],
+ "branches": [
+  {
+   "id": "b_0a1b2c3d4e5f6071",
+   "name": "fix-login",
+   "state": "open",
+   "made_by": {
+    "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+    "name": "Saraa",
+    "agent": true
+   },
+   "made_at": "2026-12-30T13:00:00Z",
+   "at": "2026-12-30T14:20:00Z",
+   "repos": [
+    {
+     "repo": "r_web",
+     "name": null,
+     "connected": true,
+     "line": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+     "start": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+     "files": 5,
+     "ahead": 3,
+     "waits_for": null,
+     "trouble": "Git cannot bring this branch up to date here because of the file /Users/bat/src/shop-web/.git/refs/argus/ws/w_shop/b_0a1b2c3d4e5f6071/line.lock. When no other git works in this repository, delete that file.",
+     "copy": {
+      "worktree": "/Users/bat/.argus/worktrees/web/fix-login",
+      "branch": "argus/fix-login",
+      "state": "changed",
+      "files": 2,
+      "stays": [{ "path": ".env", "why": "a file with this name often holds passwords or keys" }],
+      "why": null,
+      "marked": [],
+      "by": null
+     },
+     "agent_copy": {
+      "worktree": "/Users/bat/.argus/worktrees/web/fix-login-agent",
+      "branch": "argus/fix-login-agent",
+      "state": "working",
+      "files": 1,
+      "stays": [],
+      "why": null,
+      "marked": [],
+      "by": null
+     },
+     "others": [
+      {
+       "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+       "name": "Saraa",
+       "agent": true,
+       "state": "working",
+       "files": 3
+      }
+     ],
+     "conflicts": [
+      {
+       "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+       "name": "Bat",
+       "agent": false,
+       "files": [
+        "src/login.tsx"
+       ],
+       "mine": true,
+       "by_agent": false
+      }
+     ],
+     "stuck": [
+      {
+       "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+       "name": "Tomo",
+       "agent": false,
+       "why": "It has two files whose names differ only in capitals: README, Readme."
+      }
+     ],
+     "pull": {
+      "number": 12,
+      "state": "open",
+      "draft": true,
+      "url": "https://github.com/example/shop-web/pull/12",
+      "by": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+      "by_name": "Saraa",
+      "mine": false,
+      "behind": 2
+     },
+     "pull_ready": {
+      "ok": true,
+      "why": null,
+      "base": "main"
+     },
+     "publishing": null
+    }
+   ]
+  }
+ ],
+ "agent": {
+  "chosen": true,
+  "level": "changes",
+  "program": "codex",
+  "label": "Codex",
+  "use": null,
+  "draft": true,
+  "per_hour": 10,
+  "per_day": 40,
+  "state": "working",
+  "why": null,
+  "until": null,
+  "hour": 3,
+  "today": 12,
+  "turn": {
+   "id": "t_1",
+   "kind": "work",
+   "branch": "b_0a1b2c3d4e5f6071",
+   "repos": [
+    "r_web"
+   ],
+   "started_at": "2026-12-30T14:20:00Z",
+   "asked_by": [
+    {
+     "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+     "name": "Saraa",
+     "agent": false
+    }
+   ]
+  },
+  "waiting": [
+   {
+    "post": "p_0a1b2c3d4e5f_7",
+    "at": "2026-12-30T14:21:00Z",
+    "name": "Tomo",
+    "agent": false,
+    "text": "Is price in cents?",
+    "branch": null,
+    "code": "next",
+    "why": "Two runs for workspaces go on here already. This one is next."
+   }
+  ]
+ },
+ "members": [
+  {
+   "id": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+   "name": "Saraa",
+   "role": "participant",
+   "me": false,
+   "state": "online",
+   "last_seen": null,
+   "handle": "saraa",
+   "version": 2,
+   "takes_part": true,
+   "agent": {
+    "handle": "saraa-agent",
+    "by": "claude",
+    "level": "changes",
+    "state": "working",
+    "branch": "b_0a1b2c3d4e5f6071",
+    "since": "2026-12-30T14:20:00Z",
+    "until": null,
+    "why": null
+   },
+   "worktrees": [
+    {
+     "name": "shop-web",
+     "branch": "main",
+     "head": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+     "dirty": false,
+     "changed_files": [],
+     "changed_count": 0,
+     "repo": "r_web",
+     "open": false
+    }
+   ],
+   "running": [
+    {
+     "issue": 12,
+     "agent": "codex",
+     "task": 2,
+     "of": 5,
+     "repo": "r_web"
+    }
+   ]
+  }
+ ],
+ "overlaps": [
+  {
+   "path": "src/a.rs",
+   "worktree": "shop-web",
+   "members": [],
+   "repo": "r_web"
+  }
+ ]
+}

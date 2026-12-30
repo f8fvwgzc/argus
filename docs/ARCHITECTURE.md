@@ -39,7 +39,9 @@ argus-providers AI providers: settings, keys, models, routes     -> core, projec
 argus-board     issue board and its runs on every provider       -> core, store, projects, providers, memory
 argus-agent     Reviewer agent and the loop for an API provider  -> core, store, projects, providers, memory
 argus-chat      chats with Codex through its own server          -> core, projects
-argus-proxy     daemon: proxy, rules, usage page, MCP over HTTP  -> core, store, retrieve, index, filter, mcp, memory, usage, router, projects, providers, board, agent, chat, profile
+argus-team      workspaces: the link between computers, posts, branches -> core, store, projects
+argus-mate      the user's agent in a workspace: when, what, limits -> core, store, projects, providers
+argus-proxy     daemon: proxy, rules, usage page, MCP over HTTP  -> core, store, retrieve, index, filter, mcp, memory, usage, router, projects, providers, board, agent, chat, team, mate, profile
 argus-wrap      `argus wrap` and the Codex hook                  -> core, filter, retrieve, proxy
 argus-cli       the `argus` binary                               -> everything
 ```
@@ -136,7 +138,8 @@ pub mod role { pub fn of(path: &str, src: &[u8]) -> Role; pub fn of_path(path: &
 - A folder below the root that cannot be opened is passed over, and the report of the run names it
   (`scan_telling`). A page (Markdown, HTML, CSS) that is reached through links is scanned once, so a
   `CLAUDE.md` that is the `AGENTS.md` does not count. A link to code is scanned: the same file is
-  another module in another folder.
+  another module in another folder. A link that leads out of the root is not followed: what lies there is
+  no part of the project.
 - When the root is a checkout, another checkout inside it (a worktree, a clone) is left out; a
   submodule stays (`checkout.rs`). The service of files at the top is called like the folder of the
   main checkout, so a worktree has the ids of the checkout it belongs to.
@@ -956,7 +959,10 @@ the code, but for those of `search_symbols`, carry the indexed commit. Before an
 changed since they were indexed are re-indexed; an answer that could not wait for that says so.
 The server process owns all writes. `get_relevant_source` and `get_file_outline` compare each
 file with the graph all the same, and read a changed one again (`FileNow` in
-`argus-retrieve`): no lines are cut at the places of an older text.
+`argus-retrieve`): no lines are cut at the places of an older text. They open no file whose name says
+that it holds passwords or keys (`looks_secret` of argus-projects), and nothing here follows a link that
+leads out of the repository (`argus_core::inside`): they read for programs that cannot open the rest of
+the disk.
 
 The first line of the instructions names the one call to begin with, for Codex as its model writes
 it in a script (`tools.mcp__local_graph__search_code_context`): of a server whose tools it finds by
@@ -990,6 +996,30 @@ same git common dir is one project of kind `git`, a folder outside git is a proj
 argus-board): how much changed, whether it merges with the default branch, and the pull
 request of its branch. It only looks: git as everywhere in this crate (no shell, fixed
 arguments, no hooks, no optional locks, 5 s per call), `gh` with a time limit of the caller.
+
+### Git that nobody clicked
+
+A step of the user (`actions.rs`) starts what a terminal starts: hooks, filters and signing run.
+The branches of a workspace (see argus-team) need git when nobody clicked, on commits and files
+that can come from an agent or from another computer. These modules do that work. Each one says
+what happened or why not, and decides nothing: who does what is the matter of the caller.
+
+| Module | Role |
+|---|---|
+| `quiet.rs`, `quiet/` | How git is started then: no hook, no signature, no question, nothing that goes on in the background, and no program that the settings of the repository name. What cannot be switched off is refused with a reason. `hold` keeps two threads of the daemon from changing one repository at the same time. `plain.rs` remembers, only for looks that come every few seconds, which repositories name no program, until the file with their settings changes |
+| `place.rs` | Where the repository of a worktree keeps what belongs to it, found from the side of the repository. The file `.git` in the folder has to say what git wrote into it, else nobody here works in that folder, and git is told both places with every call: an agent can write another `.git` that leads to a repository with programs in its settings |
+| `standing.rs` | The branch, the last commit and the changed files of a worktree, for what is told to other computers |
+| `lane.rs`, `lane/` | A branch that several computers work on: its hidden refs, two commits put together without a folder (`joined.rs`), the copies (`copies.rs`) and their packages (`modules.rs`), a conflict settled in a copy (`settle.rs`), the changes of an agent undone (`undo.rs`), a step of git that stopped in the middle taken back (`halfway.rs`), the measure of a commit from outside before a ref gets it (`check.rs`), and whose commits a history holds (`known.rs`) |
+| `commit.rs` | The commit of everything that is changed in a copy, and the files that are left out of it with the reason |
+| `live.rs` | What is changed in a worktree now, for somebody on another computer: secret values masked, secret files by their name only |
+| `publish.rs` | The push of one commit to one branch, as long as what is there is in its history, and the pull request with the user's `gh` |
+| `bundle.rs`, `bundle/lane.rs` | Commits as one file on their way between two computers, checked before a ref gets them |
+
+The refs of a branch are `refs/argus/ws/<workspace>/<branch>/line`, the branch as this computer
+knows it, and `refs/argus/ws/<workspace>/<branch>/open/<member>/<commit>`, one for each commit that
+the line does not have yet. No branch of the user is ever moved. A copy is a worktree below the
+data folder with a local branch of its own, and it changes in one way: forward to a commit that has
+everything it has. Git itself refuses that where a file would be lost.
 
 ### Projects the user makes or names
 
@@ -1073,6 +1103,8 @@ The issues of a project, their contexts, and the runs of a model on them
 | `steps.rs`, `talk.rs`, `job.rs` | The run as rows of the issue's conversation, and what is kept at its end: the answer, the plan, the thread, the episode; for a run of the queue, the mark of its task and the start of the next one |
 | `refine.rs` | One task rewritten by a model after the developer's ideas: a proposal beside the issue |
 | `after.rs` | What the work of an issue has come to: changes, conflicts, pull request, review, recording |
+| `team.rs` | What the board and a workspace tell each other: a block of text for a turn the user started, and that a run started, did a task or ended |
+| `visit.rs`, `visit/closed.rs` | One turn of an agent for a workspace (`Board::visit`), outside every issue: started with a fence, followed, stopped at its limit of time, and what it said and did as rows. `closed.rs` lists what the fence closes: the home folder but for the folders of the turn and those of tools, and files with keys |
 
 A conversation has one row per message, reasoning, tool call and run, written when it is
 done; `after=<seq>` gives the rows behind it and the earlier ones that changed since.
@@ -1414,6 +1446,100 @@ end can cross on the way: the row of a message is found by the id it was sent wi
 An agent has a thread of its own, which Codex names only in an item of the thread it works for, at times after its first turn has
 begun. So every thread with a turn is kept, and that item says whose it is.
 
+## argus-team
+
+The workspaces that Argus computers on one network share. What it means for a user, its limits, its
+calls and its messages are in `docs/TEAM.md`; here is how the code is cut. The crate starts no model
+and does not depend on the board, the chat or the providers. What it needs of the daemon comes
+through its `Host` trait.
+
+The lower layer is the link. It knows computers by the fingerprint of their certificate and frames
+as JSON values, and nothing of what a workspace holds.
+
+| Module | Role |
+|---|---|
+| `identity.rs`, `config.rs`, `net.rs` | The key and certificate of this computer, `team.json`, and which of its addresses are private |
+| `wire.rs` | A frame: four bytes for its length, then JSON, at most 256 KiB |
+| `pair.rs` | The invite: its link and code, its places and its end, wrong codes, requests that wait |
+| `link.rs` | The QUIC endpoint on a thread of its own: who may connect, frames in order, byte streams |
+
+The upper layer is the workspace.
+
+| Module | Role |
+|---|---|
+| `team.rs` | The workspaces of this computer, the one thread that reads the events of the link, and what each message does. Who sent a message is the certificate of its connection; its workspace and its role are checked for each one, here |
+| `proto.rs` | The messages. Those that 0.8.0 does not know go only to a computer that said it knows them |
+| `records.rs` | What is kept in the database of the daemon |
+| `act.rs`, `api.rs` | What the user does, each by a click, and the local API |
+| `posts.rs`, `text.rs`, `fence.rs` | The chat, texts from elsewhere made safe to store and to show, and the marks around what a model reads of them |
+| `handles.rs` | Whom a text names: `@saraa`, `@saraa-agent`, `@agents`, `#fix-login`. Every computer reads it from the text alone, and so in the same way. Also a text for GitHub without them, where they are the names of other people |
+| `repos.rs`, `repo.rs` | The list of repositories, which has no owner, and which project of this computer stands for each |
+| `lanes.rs`, `lanes/` | The branches: what every member knows of them (small registers with a counter, the higher one holds), the threads that work on them (`mover.rs`), git and the link for the rule (`world.rs`), the copies (`copies.rs`), conflicts (`settle.rs`), pull requests (`pulls.rs`), the calls (`calls.rs`, `json.rs`) |
+| `rule.rs` | How the commits of a branch come together, for one branch in one repository. It has no git, no clock and no network of its own: these are behind a trait, so the same code runs in the program and in a test where computers go away and programs are killed between any two steps |
+| `streams.rs`, `transfer.rs` | Commits on their way over a byte stream: those of a branch of the workspace, and those of a branch that somebody shares by hand |
+| `changes.rs`, `look.rs`, `overlap.rs` | What is changed now on another computer, asked only while somebody looks; the thread that asks git and the daemon, so that no answer waits for a program; and the files that are changed on two computers at one time |
+| `agents.rs`, `block.rs` | What the agent of this computer sees of a workspace and what it puts into it, as plain data, and the text of facts and posts for its turn |
+
+In the code a branch of a workspace is a *lane*, and what the members have of it is the *line*. For
+each branch and repository one computer, the *keeper*, takes the commits of all into its line, and
+the others follow it. When the keeper is away for 60 seconds while something waits, another one
+takes over, but never one that is alone, and the time in which it was alone does not count. (One
+that is alone does when the keeper takes no part any more, disconnected the repository, or has an
+earlier Argus.) Two keepers at the same time do no harm: a commit that a line loses is offered again.
+
+## argus-mate
+
+The agent of this computer in its workspaces: which posts start it, in which order, what it is
+told, what it may change, what is posted of its answer, and its limits. The crate knows neither the
+link nor the board. The daemon implements its `Host`, and hands posts, copies and runs over.
+
+| Module | Role |
+|---|---|
+| `host.rs` | What the daemon gives, and the plain data |
+| `queue.rs` | Which posts ask the agent, which one is next and why one waits. A pure function of what is known |
+| `mate.rs` | The worker: once a second it reads new posts, decides, and starts what may take long on threads of their own |
+| `turn.rs` | One turn, from its folders to its post |
+| `prompt.rs`, `prompt/texts.rs` | Every word of Argus that a turn is told |
+| `ending.rs` | The last lines of an answer (`Work on:`, `Pull request:`, `NOTHING TO ADD`): the only thing by which an agent asks Argus for something |
+| `answer.rs` | What of an answer may be posted: no key, no password in an address, no folder of this computer, at most 3,900 characters |
+| `words.rs`, `time.rs` | The sentences for the user, why a post waits and why a turn has no answer, and the times in them |
+| `records.rs`, `api.rs` | What is kept in the database, and the calls of the app |
+
+### One question, from a post to its answer
+
+Saraa writes `@bat-agent where do we check the login?`.
+
+1. **The post travels.** Saraa's Argus stores the post and sends it to every member that is
+   connected (`argus-team`, message `post`). Bat's Argus checks the sender, the workspace and the
+   role, cleans the text and stores it. The worker of Bat's agent looks for new posts once a second.
+2. **Whom it names.** `handles.rs` reads the text with the names of Bat's member list. Only now is
+   it known that the post asks Bat's agent. No field of the message says so.
+3. **Whether it may start.** `queue.rs` looks at Bat's choice for this workspace, the age of the
+   post, the limits of the hour and the day, the place on this computer, the switch "Pause all
+   agents", and agents that the post named first. When something is in the way the post waits with
+   a reason, and both people can read it.
+4. **It is written down.** The turn is stored before it runs. After a restart in the middle it is
+   found as cut, counts, and is not repeated; a program of it that still runs is ended.
+5. **What it is told.** The words of Argus; what the graph knows about the question, but nothing of a
+   repository that the run has a copy of; then, between two marks with a random word, the facts of
+   the workspace and the new posts (`block.rs`). Nothing a teammate can choose stands outside of the
+   marks.
+6. **The run.** The daemon hands it to the board (`Board::visit`), which starts Codex or Claude Code
+   behind the fence of `visit/closed.rs`: here in an empty folder, with the repositories to read and
+   none to change. It takes one of the board's four places, but never the last free one, which is left to
+   the user. The others see that the agent works.
+7. **The answer.** `ending.rs` reads its last lines, `answer.rs` looks it through. Bat's choice is
+   looked at again: when Bat switched the agent off meanwhile, nothing is posted. Else the answer is
+   a post of Bat's agent, with the ids of the posts it answers.
+8. **When it asks for work.** Did the answer end with `Work on: #fix-login in shop`, and may the
+   agent change code, then Argus makes the branch when it is new and starts a second turn, in the
+   agent's own copy. After a turn that ended well Argus commits what is new (`commit.rs`) and offers
+   the commit to the branch (`rule.rs`). After any other end nothing is sent.
+
+Each answer is a post, so an agent can ask another one in it, by its name at the beginning of a
+line. A post carries no count of such answers: each computer works it out from what a post answers.
+At ten without a person in between no agent starts any more.
+
 ## argus-proxy
 
 The daemon (`server.rs`) and the decisions it makes on each Responses request.
@@ -1429,7 +1555,10 @@ The daemon (`server.rs`) and the decisions it makes on each Responses request.
 | `notes/made.rs` | What the patches of a conversation made or changed, for the map: the names the graph has at the lines they added, and the tables of a file, whether SQL, a model class or a migration makes them |
 | `notes/beside.rs` | The slow part of the notes behind a tool output, worked out beside the requests: a request takes only what is ready |
 | `profiles.rs` | Recorded profiles a person imported: reading the file, what is taken out of it before it is stored (folders, arguments, the computer), the two records of a profile and their limits, the boxes of the flame graph, and what Codex is told about where the time goes, or why nothing (`Why`). The heads are in memory, so a request never waits for the usage store. `session.rs` decides whether a message hears of it (`profile_notes`) and puts it into the message's pack |
-| `caller.rs` | Which program sent a request. What has a model work, answers its question, changes a repository or spends money is refused to a program that runs in macOS's sandbox, and to Codex itself, whose network proxy passes on what a command asks for: a command of Codex reaches the daemon when the user gave it the network, and must not say yes to itself |
+| `server/listen.rs` | The socket the daemon listens on. The HTTP library takes no more connections after the first one that fails; then a new server goes on with the same socket, and the connections that are open stay with the old one |
+| `server/team.rs`, `server/mate.rs` | The team and the agent of its workspaces inside the daemon. Neither knows the other or the board, so the daemon translates between them. The team is made at the first need (the link is on, or the app asks for the workspaces), and the agent's worker starts with it. Before that there is no key, no thread and no socket of theirs |
+| `server/graph_calls.rs` | The address of the graph tools of a turn that has several repositories: which one a call is about |
+| `caller.rs` | Which program sent a request. What has a model work, answers its question, changes a repository or spends money is refused to a program that runs in macOS's sandbox, to Codex itself, whose network proxy passes on what a command asks for, and to every program that the daemon started, at any depth: a command of Codex reaches the daemon when the user gave it the network, an agent can run with no sandbox at all, and neither must say yes to itself |
 | `brief.rs` | What a run on an issue is told first: evidence pack, remembered facts and earlier runs, in the frame of a pack, which nothing inside it can end; a message that holds that frame gets no pack, and the next one at most a follow-up |
 | `rules.rs` | The fourteen rule ids, their kinds (lossy, lossless, measure-only), modes and defaults, per-rule and per-cohort counters, and the fixed thresholds (`FOLLOW_UP_CALLS` 3, `SKELETON_FOLLOW_UP_CALLS` 5, `MIN_JUDGED` 200, `DEMOTE_ABOVE` 0.15, `HEALTHY_BELOW` 0.05) |
 | `command.rs` | What a shell command was for (`purpose`): normalisation (leading statements that print nothing, wrappers, `ARGUS_RAW=1` wherever it stands, `rtk`), whether it is one producer and whether its exit status is masked, subcommand allowlists, read forms, read-only commands, patch paths; `script_plan` for code-mode scripts with one or several commands |

@@ -1,0 +1,62 @@
+{
+  "now": "2026-12-29T10:45:00Z",
+  "turns": [
+    {
+      "id": "t_8",
+      "kind": "talk",
+      "at": "2026-12-29T09:41:00Z",
+      "seconds": 14,
+      "asked_by": [
+        {
+          "member": "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93",
+          "name": "Saraa",
+          "agent": false
+        }
+      ],
+      "branch": null,
+      "state": "answered",
+      "tokens": 12034,
+      "files": 0,
+      "post": "p_5d17c0be94a2_3",
+      "why": null
+    },
+    {
+      "id": "t_7",
+      "kind": "work",
+      "at": "2026-12-29T09:20:00Z",
+      "seconds": 260,
+      "asked_by": [
+        {
+          "member": "d09b5f37a2e84c16b3f70d9e15c8a42670e3b1f9d4a86c2507b9e1d38f4a6c52",
+          "name": "Tomo",
+          "agent": false
+        }
+      ],
+      "branch": "b_0000000000000001",
+      "state": "worked",
+      "tokens": 88120,
+      "files": 3,
+      "post": null,
+      "why": null
+    },
+    {
+      "id": "t_6",
+      "kind": "talk",
+      "at": "2026-12-28T16:20:00Z",
+      "seconds": 3,
+      "asked_by": [
+        {
+          "member": "2f6a9d10c84be5730d1f7ab2968c4e05d3b7f1826ae0954cd8137be62f05a9c4",
+          "name": "Dorj",
+          "agent": false
+        }
+      ],
+      "branch": null,
+      "state": "failed",
+      "tokens": null,
+      "files": 0,
+      "post": null,
+      "why": "Codex is not signed in."
+    }
+  ]
+}

@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 
 /// Runs at once, over all projects.
 const RUNS_MAX: usize = 4;
+/// Of these the turns for a team's workspace (`visit`), beside which nobody sits. One
+/// place more stays free of them: a developer who comes back finds one to start in.
+const VISITS_MAX: usize = 2;
 /// How long the daemon waits for its runs when it ends: launchd gives a job 5 s.
 const CLOSE_MAX: Duration = Duration::from_millis(4_500);
 /// Longest `last` line, in characters.
@@ -38,6 +41,11 @@ pub(crate) enum Refused {
     Full,
     /// A task of the issue is being rewritten already.
     Refining,
+    /// No place is left for a turn of a workspace: [`VISITS_MAX`] go on, or the last free
+    /// place is the developer's.
+    NoPlace,
+    /// An agent changes files in the same folder, or the same turn goes on already.
+    InUse,
 }
 
 impl fmt::Display for Refused {
@@ -48,6 +56,8 @@ impl fmt::Display for Refused {
             Refused::Busy => f.write_str("a model already works on this issue, stop that run or wait until it ends"),
             Refused::Full => write!(f, "{RUNS_MAX} runs are active already, stop one or wait until one ends"),
             Refused::Refining => f.write_str("a model rewrites a task of this issue already, wait for it or drop that"),
+            Refused::NoPlace => f.write_str("other agents work right now, try again when one of them has ended"),
+            Refused::InUse => f.write_str("an agent works in this folder already, stop it or wait until it ends"),
         }
     }
 }
@@ -122,6 +132,17 @@ struct Refining {
     dropped: bool,
 }
 
+/// One turn of an agent for a team's workspace (`visit`). It is no run of an issue, but
+/// while it goes on it is one of the [`RUNS_MAX`].
+struct Visiting {
+    /// Where it may change files, without symbolic links; nowhere when it only reads.
+    dirs: Vec<PathBuf>,
+    /// Somebody asked for its end.
+    stop: bool,
+    /// There once it was started.
+    stopper: Option<Stopper>,
+}
+
 #[derive(Default)]
 struct Table {
     /// By issue id.
@@ -130,6 +151,8 @@ struct Table {
     /// beside a new one.
     refines: HashMap<u64, Refining>,
     last_refine: u64,
+    /// By the id their caller gave them.
+    visits: HashMap<String, Visiting>,
     /// The daemon is ending: no run may start any more.
     closed: bool,
 }
@@ -138,7 +161,21 @@ impl Table {
     /// How many of the [`RUNS_MAX`] are taken.
     fn busy(&self) -> usize {
         let runs = self.entries.values().filter(|e| e.shown.state == State::Running);
-        runs.count() + self.refines.values().filter(|r| r.going).count()
+        runs.count() + self.refines.values().filter(|r| r.going).count() + self.visits.len()
+    }
+
+    /// Whether a turn for a workspace may change files in `dir`, which has no symbolic links.
+    fn is_visited(&self, dir: &Path) -> bool {
+        self.visits
+            .values()
+            .any(|visit| visit.dirs.iter().any(|one| one == dir))
+    }
+
+    /// Whether any agent changes files in `dir`, which has no symbolic links.
+    fn works_in(&self, dir: &Path) -> bool {
+        let works = |e: &Entry| e.shown.state == State::Running && e.shown.mode == Some(Mode::Work);
+        let mut entries = self.entries.values();
+        entries.any(|e| works(e) && e.dir.as_deref() == Some(dir)) || self.is_visited(dir)
     }
 }
 
@@ -170,15 +207,12 @@ impl Runs {
         self.shown(issue).state == State::Running
     }
 
-    /// Whether a run does the work in `dir` right now.
+    /// Whether a run does the work in `dir` right now, or a turn for a workspace may.
     pub(crate) fn work_in(&self, dir: &Path) -> bool {
         let Ok(dir) = dir.canonicalize() else {
             return false;
         };
-        let works = |e: &Entry| e.shown.state == State::Running && e.shown.mode == Some(Mode::Work);
-        let table = lock(&self.table);
-        let mut entries = table.entries.values();
-        entries.any(|e| works(e) && e.dir.as_ref() == Some(&dir))
+        lock(&self.table).works_in(&dir)
     }
 
     /// Forget an issue that was deleted.
@@ -206,9 +240,10 @@ impl Runs {
                 stopper.stop(true);
             }
         }
+        table.visits.values_mut().for_each(|visit| visit.stop(true));
         let goes_on = |table: &Table| {
             let runs = table.entries.values().any(|e| e.launching || e.stopper.is_some());
-            runs || table.refines.values().any(|r| r.going)
+            runs || table.refines.values().any(|r| r.going) || !table.visits.is_empty()
         };
         while goes_on(&table) {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -326,6 +361,93 @@ impl Runs {
             }
         }
         table.refines.retain(|_, r| r.going || !r.dropped);
+    }
+
+    /// Take a place for the turn `id` of a workspace, which may change files in `dirs`;
+    /// they have no symbolic links. No second agent is let into one of them.
+    pub(crate) fn visit<'a>(&'a self, id: &'a str, dirs: &[PathBuf]) -> Result<Place<'a>, Refused> {
+        let mut table = lock(&self.table);
+        if table.closed {
+            return Err(Refused::Closing);
+        }
+        if table.visits.contains_key(id) || dirs.iter().any(|dir| table.works_in(dir)) {
+            return Err(Refused::InUse);
+        }
+        if table.visits.len() >= VISITS_MAX || table.busy() + 1 >= RUNS_MAX {
+            return Err(Refused::NoPlace);
+        }
+        let visit = Visiting {
+            dirs: dirs.to_vec(),
+            stop: false,
+            stopper: None,
+        };
+        table.visits.insert(id.to_string(), visit);
+        Ok(Place { runs: self, id })
+    }
+
+    /// Ask the turn `id` of a workspace to end; false when there is none.
+    pub(crate) fn visit_stop(&self, id: &str) -> bool {
+        let mut table = lock(&self.table);
+        let visit = table.visits.get_mut(id);
+        visit.map(|visit| visit.stop(false)).is_some()
+    }
+
+    /// How many turns of workspaces go on.
+    pub(crate) fn visits(&self) -> usize {
+        lock(&self.table).visits.len()
+    }
+}
+
+impl Visiting {
+    fn stop(&mut self, closing: bool) {
+        // As with a run: asked twice is asked once, unless the daemon closes.
+        if closing || !self.stop {
+            self.stop = true;
+            if let Some(stopper) = &self.stopper {
+                stopper.stop(closing);
+            }
+        }
+    }
+}
+
+/// The place of a turn of a workspace among the runs, from before it starts until all of
+/// it is over: dropped, it is free again.
+pub(crate) struct Place<'a> {
+    runs: &'a Runs,
+    id: &'a str,
+}
+
+impl Place<'_> {
+    /// An error once the turn was stopped, for what takes time before the start.
+    pub(crate) fn still_wanted(&self) -> Result<(), Refused> {
+        let table = lock(&self.runs.table);
+        if table.closed {
+            return Err(Refused::Closing);
+        }
+        match table.visits.get(self.id).is_some_and(|visit| visit.stop) {
+            true => Err(Refused::Stopped),
+            false => Ok(()),
+        }
+    }
+
+    /// The turn was started and ends with `stopper`: at once when somebody asked for that
+    /// since the last look at [`Place::still_wanted`].
+    pub(crate) fn started(&self, stopper: Stopper) {
+        let mut table = lock(&self.runs.table);
+        let closing = table.closed;
+        if let Some(visit) = table.visits.get_mut(self.id) {
+            if visit.stop || closing {
+                stopper.stop(closing);
+            }
+            visit.stopper = Some(stopper);
+        }
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        lock(&self.runs.table).visits.remove(self.id);
+        self.runs.ended.notify_all();
     }
 }
 
@@ -469,7 +591,11 @@ impl Slot {
             if table.closed {
                 bail!(Refused::Closing);
             }
+            let taken = dir.as_deref().is_some_and(|dir| table.is_visited(dir));
             if let Some(entry) = table.entries.get_mut(&self.issue) {
+                if taken && entry.shown.mode == Some(Mode::Work) {
+                    bail!(Refused::InUse);
+                }
                 // Making a worktree can take minutes.
                 if entry.stop {
                     bail!(Refused::Stopped);

@@ -11,6 +11,7 @@ pub mod codex_setup;
 pub mod command_line;
 pub mod family;
 pub mod go;
+pub mod inside;
 pub mod names;
 pub mod outbound;
 pub mod process;

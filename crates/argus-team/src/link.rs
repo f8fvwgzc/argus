@@ -48,7 +48,7 @@ use crate::{
     config,
     identity::{self, hex, provider, random, Fingerprint, Identity},
     net::{self, Address},
-    pair::{self, Invite, InviteLink, JoinDecision, JoinRequest, Pairing},
+    pair::{self, Invite, InviteLink, InviteState, JoinDecision, JoinRequest, Pairing, Terms},
     wire::{self, GuestAnswer, GuestAsk, Hello, WireError},
 };
 
@@ -59,8 +59,9 @@ pub const ALPN: &[u8] = b"argus-team/1";
 const FIRST_TIME: Duration = Duration::from_secs(10);
 /// How long one frame may take to leave.
 const WRITE_TIME: Duration = Duration::from_secs(30);
-/// How long a byte stream may stand still before it is given up.
-const STALL_TIME: Duration = Duration::from_secs(60);
+/// How often a side that works on its answer says so on a byte stream
+/// ([`ByteWriter::while_working`]): well inside the [`Options::stall`] of the other side.
+pub const WAIT_EVERY: Duration = Duration::from_secs(15);
 /// How long a handshake from an address that answered may take on the listening side.
 const HANDSHAKE_TIME: Duration = Duration::from_secs(3);
 /// Connections whose certificate is not read yet.
@@ -110,8 +111,13 @@ pub struct Options {
     pub idle: Duration,
     /// How long one dial to one address may take.
     pub dial_time: Duration,
+    /// Two computers that dial each other at the same time do it within this time. A
+    /// connection that is there for longer is given up when its member comes with a new one.
+    pub both_dial: Duration,
     /// How often the joiner asks the host whether the admin decided.
     pub join_poll: Duration,
+    /// How long a byte stream may stand still before it is given up.
+    pub stall: Duration,
     /// Tests only: ignore loopback sources although lab mode is on.
     #[cfg(test)]
     pub(crate) deaf_to_loopback: bool,
@@ -125,7 +131,9 @@ impl Default for Options {
             keep_alive: Duration::from_secs(10),
             idle: Duration::from_secs(30),
             dial_time: Duration::from_secs(4),
+            both_dial: Duration::from_secs(5),
             join_poll: Duration::from_secs(3),
+            stall: Duration::from_secs(60),
             #[cfg(test)]
             deaf_to_loopback: false,
         }
@@ -312,6 +320,9 @@ pub struct JoinStatus {
     pub link: InviteLink,
     pub state: JoinState,
     pub started_at: SystemTime,
+    /// Whether the host answered since the join was started. Until then this computer still
+    /// looks for it; afterwards it is the admin who is waited for.
+    pub reached: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -347,6 +358,8 @@ struct Peer {
     outgoing: bool,
     address: SocketAddr,
     since: SystemTime,
+    /// The same by a clock that nobody sets.
+    made: Instant,
     /// The port the member's link listens on, from its hello.
     port: AtomicU32,
     connected: AtomicBool,
@@ -398,6 +411,8 @@ struct State {
     peers: HashMap<Fingerprint, Arc<Peer>>,
     peer_ids: u64,
     dialing: HashSet<Fingerprint>,
+    /// See [`Link::take_not_known`].
+    not_known_by: HashSet<Fingerprint>,
     guests: Vec<IpAddr>,
     unknown: Vec<IpAddr>,
     joins: Vec<JoinEntry>,
@@ -454,6 +469,14 @@ impl Shared {
                     why: "the link went off",
                 });
             }
+        }
+    }
+
+    /// The host of this join answered: the computer with the link's certificate is there.
+    fn reached(&self, id: &str) {
+        let mut guard = self.lock();
+        if let Some(entry) = guard.joins.iter_mut().find(|entry| entry.status.id == id) {
+            entry.status.reached = true;
         }
     }
 
@@ -514,6 +537,7 @@ impl Link {
                 peers: HashMap::new(),
                 peer_ids: 0,
                 dialing: HashSet::new(),
+                not_known_by: HashSet::new(),
                 guests: Vec::new(),
                 unknown: Vec::new(),
                 joins: Vec::new(),
@@ -554,6 +578,7 @@ impl Link {
         state.workspaces.clear();
         state.pairing = Pairing::default();
         state.joins.clear();
+        state.not_known_by.clear();
         Ok(())
     }
 
@@ -755,13 +780,25 @@ impl Link {
     /// of the workspace is void. One use, 10 minutes, memory only. The link names the one
     /// address the link is bound to.
     pub fn open_invite(&self, workspace_id: &str, workspace_name: &str) -> Result<Invite, LinkError> {
+        self.open_invite_with(workspace_id, workspace_name, &Terms::default())
+    }
+
+    /// [`Link::open_invite`] for more than one computer, for longer, or with the role its
+    /// computers get. The link itself lets nobody in: a request that names a role is
+    /// decided by the layer above when it hears of it.
+    pub fn open_invite_with(
+        &self,
+        workspace_id: &str,
+        workspace_name: &str,
+        terms: &Terms,
+    ) -> Result<Invite, LinkError> {
         let mut state = self.shared.lock();
         let bound = state.running.as_ref().map(|r| r.bound).ok_or(LinkError::Off)?;
         if workspace_id.is_empty() || workspace_id.len() > 64 {
             return Err(LinkError::Refused("A workspace id has 1 to 64 characters.".to_string()));
         }
         let fingerprint = state.identity.fingerprint();
-        let (invite_id, code, expires_at) = state.pairing.open(workspace_id, Instant::now());
+        let (invite_id, code, expires_at) = state.pairing.open(workspace_id, terms, Instant::now());
         let link = InviteLink {
             workspace_id: workspace_id.to_string(),
             workspace_name: pair::clean_name(workspace_name, pair::NAME_CHARS),
@@ -770,11 +807,22 @@ impl Link {
             fingerprint,
             invite_id,
         };
+        let link = link.to_text();
+        state.pairing.note_link(&invite_id, &link);
         Ok(Invite {
-            link: link.to_text(),
+            link,
             code,
             expires_at,
+            uses: terms.uses,
+            uses_left: terms.uses,
+            admit: terms.admit.clone(),
         })
+    }
+
+    /// The workspace's open invite with its link and its code once more, for the person who
+    /// made it. `None` when none is open.
+    pub fn shown_invite(&self, workspace_id: &str) -> Option<Invite> {
+        self.shared.lock().pairing.shown(workspace_id, Instant::now())
     }
 
     /// Closes the workspace's open invite. True when one was open.
@@ -782,10 +830,23 @@ impl Link {
         self.shared.lock().pairing.close(workspace_id)
     }
 
-    /// When the workspace's open invite ends, or `None` when none is open. The link text
+    /// How the workspace's open invite stands, or `None` when none is open. The link text
     /// and the code are not given out again.
-    pub fn invite(&self, workspace_id: &str) -> Option<SystemTime> {
-        self.shared.lock().pairing.open_until(workspace_id, Instant::now())
+    pub fn invite(&self, workspace_id: &str) -> Option<InviteState> {
+        self.shared.lock().pairing.open_now(workspace_id, Instant::now())
+    }
+
+    /// A member is off a workspace's list: the answer its request once got no longer holds,
+    /// and it can ask again.
+    pub fn forget_answer(&self, workspace_id: &str, member: &Fingerprint) {
+        self.shared.lock().pairing.forget_answer(workspace_id, member);
+    }
+
+    /// The members whose computers answered a dial since this was last asked, and said that
+    /// they do not know this one: they have it on none of their lists. While that is so they
+    /// say it again at each dial.
+    pub fn take_not_known(&self) -> Vec<Fingerprint> {
+        self.shared.lock().not_known_by.drain().collect()
     }
 
     /// The requests that wait for the admin, oldest first.
@@ -842,6 +903,7 @@ impl Link {
                 link: link.clone(),
                 state: JoinState::Waiting,
                 started_at: SystemTime::now(),
+                reached: false,
             },
             code: code.to_string(),
             name,
@@ -1339,16 +1401,29 @@ async fn guest_arrives(ctx: Ctx, conn: Connection, fingerprint: Fingerprint, ip:
         conn.close(code(CLOSE_NOT_KNOWN), b"");
         return;
     };
-    let asked = tokio::time::timeout(pair::GUEST_TIME, async {
-        let (send, mut recv) = conn.accept_bi().await.ok()?;
-        let ask = read_guest_ask(&mut recv).await?;
-        Some((send, ask))
+    enum First {
+        Frames,
+        Guest(SendStream, GuestAsk),
+    }
+    let first = tokio::time::timeout(pair::GUEST_TIME, async {
+        match race(conn.accept_uni(), conn.accept_bi()).await {
+            Either::A(Ok(_)) => Some(First::Frames),
+            Either::B(Ok((send, mut recv))) => {
+                let ask = read_guest_ask(&mut recv).await?;
+                Some(First::Guest(send, ask))
+            }
+            _ => None,
+        }
     })
     .await
     .ok()
     .flatten();
-    match asked {
-        Some((send, ask)) => answer_guest(&ctx, &conn, send, &ask, fingerprint, ip, false).await,
+    match first {
+        Some(First::Guest(send, ask)) => answer_guest(&ctx, &conn, send, &ask, fingerprint, ip, false).await,
+        // It speaks as a member: it was one, and has not heard that it is off the list. That
+        // is no try to guess a code, and it dials every few seconds. Counted as failures,
+        // these dials would lock out the link its person pastes to come back.
+        Some(First::Frames) => conn.close(code(CLOSE_NOT_KNOWN), b""),
         None => {
             ctx.shared.lock().pairing.failure(ip, Instant::now());
             conn.close(code(CLOSE_PROTOCOL), b"");
@@ -1450,7 +1525,12 @@ fn adopt(
     }
     if let Some(old) = state.peers.get(&member).cloned() {
         let old_lives = old.conn.close_reason().is_none();
-        if old_lives && keeps_old(ctx.identity.fingerprint(), member, old.outgoing, outgoing) {
+        // Nobody dials a member it has a connection to. So the member of an older one does not
+        // have it any more: its Argus was killed and is there again. Until the idle time is
+        // over the dead connection looks alive here, and it may not keep the new one out.
+        let is_young = old.made.elapsed() < ctx.shared.options.both_dial;
+        let me = ctx.identity.fingerprint();
+        if old_lives && is_young && keeps_old(me, member, old.outgoing, outgoing) {
             conn.close(code(CLOSE_DUPLICATE), b"");
             return None;
         }
@@ -1472,6 +1552,7 @@ fn adopt(
         outgoing,
         address: SocketAddr::new(net::plain(conn.remote_address().ip()), conn.remote_address().port()),
         since: SystemTime::now(),
+        made: Instant::now(),
         port: AtomicU32::new(0),
         connected: AtomicBool::new(false),
         queue,
@@ -1506,6 +1587,16 @@ async fn member_connection(
     if peer.connected.swap(false, SeqCst) {
         let why = lock(&peer.why).unwrap_or_else(|| why_closed(&error));
         ctx.shared.out.emit(Event::MemberGone { member, why });
+    } else if outgoing && not_known(&error) {
+        state.not_known_by.insert(member);
+    }
+}
+
+/// Whether the other side closed because it does not know this computer.
+fn not_known(error: &ConnectionError) -> bool {
+    match error {
+        ConnectionError::ApplicationClosed(close) => close.error_code == code(CLOSE_NOT_KNOWN),
+        _ => false,
     }
 }
 
@@ -1592,7 +1683,7 @@ async fn read_frames(ctx: Ctx, peer: Arc<Peer>, first: Option<RecvStream>) {
         return;
     }
     {
-        let state = shared.lock();
+        let mut state = shared.lock();
         if !state
             .peers
             .get(&peer.member)
@@ -1600,6 +1691,7 @@ async fn read_frames(ctx: Ctx, peer: Arc<Peer>, first: Option<RecvStream>) {
         {
             return;
         }
+        state.not_known_by.remove(&peer.member);
         peer.port.store(u32::from(hello.port), SeqCst);
         peer.connected.store(true, SeqCst);
         shared.out.emit(Event::MemberConnected {
@@ -1668,7 +1760,7 @@ async fn accept_streams(ctx: Ctx, peer: Arc<Peer>) {
             if !room_for_an_event(&ctx.shared, &peer).await {
                 return;
             }
-            let stream = Stream::start(send, recv);
+            let stream = Stream::start(send, recv, ctx.shared.options.stall);
             let _state = ctx.shared.lock();
             if peer.connected.load(SeqCst) {
                 ctx.shared.out.emit(Event::Stream {
@@ -1798,7 +1890,10 @@ async fn join_host(ctx: Ctx, id: String) {
             return;
         }
         let answer = match dial(&ctx, &targets, link.fingerprint).await {
-            Some(conn) => Some(ask_host(&conn, &ask).await),
+            Some(conn) => {
+                shared.reached(&id);
+                Some(ask_host(&conn, &ask).await)
+            }
             None => None,
         };
         match answer {
@@ -1821,10 +1916,13 @@ async fn join_host(ctx: Ctx, id: String) {
             Some(Some(GuestAnswer::Joined { data })) => return shared.set_join(&id, JoinState::Joined { data }),
             Some(Some(GuestAnswer::Refused)) => return shared.set_join(&id, JoinState::Refused),
             Some(Some(GuestAnswer::WrongCode { left })) => {
+                // The tries are counted for everybody who has the link: a high number says
+                // nothing to the one who typed.
                 return fail(&match left {
                     0 => "The code is wrong, and this invite is now void. Ask for another invite.".to_string(),
                     1 => "The code is wrong. One more try is left.".to_string(),
-                    left => format!("The code is wrong. {left} more tries are left."),
+                    2..=4 => format!("The code is wrong. {left} more tries are left."),
+                    _ => "The code is wrong. Look at it again and try once more.".to_string(),
                 });
             }
             // The host may be busy for a moment: a request that waits is given up only
@@ -1837,7 +1935,7 @@ async fn join_host(ctx: Ctx, id: String) {
             }
             Some(None) => {
                 return fail(
-                    "The host did not accept this link. The invite may be used, closed or over 10 minutes old. After several wrong tries the host also stays silent for a minute.",
+                    "The host did not accept this link. The invite may be used up, closed or too old. After several wrong tries the host also stays silent for a minute.",
                 );
             }
             None => {
@@ -1895,7 +1993,7 @@ async fn open_stream(ctx: Ctx, to: Fingerprint, header: Vec<u8>, reply: std_mpsc
     })
     .await;
     let _ = reply.send(match opened {
-        Ok(Some((send, recv))) => Ok(Stream::start(send, recv)),
+        Ok(Some((send, recv))) => Ok(Stream::start(send, recv, ctx.shared.options.stall)),
         Ok(None) => Err(LinkError::NotConnected),
         Err(_) => Err(LinkError::Busy),
     });
@@ -1916,8 +2014,14 @@ pub struct Stream {
 
 impl Stream {
     /// Must be called on the link thread: it starts the two tasks that move the bytes.
-    fn start(send: SendStream, recv: RecvStream) -> Stream {
-        let control = Arc::new(Control::default());
+    fn start(send: SendStream, recv: RecvStream, stall: Duration) -> Stream {
+        let control = Arc::new(Control {
+            stall,
+            stopped: AtomicBool::new(false),
+            wake_in: Notify::new(),
+            wake_out: Notify::new(),
+            error: Mutex::new(None),
+        });
         let (down, from_peer) = mpsc::channel(8);
         let (to_peer, up) = mpsc::channel(8);
         tokio::spawn(pump_in(recv, down, control.clone()));
@@ -1940,8 +2044,9 @@ impl Stream {
     }
 }
 
-#[derive(Default)]
 struct Control {
+    /// How long the stream may stand still.
+    stall: Duration,
     stopped: AtomicBool,
     wake_in: Notify,
     wake_out: Notify,
@@ -1980,7 +2085,7 @@ enum Up {
 
 /// The reading half of a [`Stream`]. Reads block until bytes arrive, the other side
 /// finishes (a clean end), or the stream breaks (an error). A stream that stands still
-/// for a minute breaks.
+/// for a minute breaks: for an answer that can take longer see [`ByteReader::read_answer`].
 pub struct ByteReader {
     from_peer: mpsc::Receiver<Down>,
     chunk: Vec<u8>,
@@ -2056,6 +2161,30 @@ impl ByteReader {
             .map(Some)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, WireError::NotJson))
     }
+
+    /// Reads the answer of a side that may work on it for longer than a stream may stand
+    /// still: the next frame that does not only say "wait" ([`ByteWriter::while_working`]).
+    /// That side sends such frames only when this one said before that it knows them. After
+    /// `limit` without the answer the stream is closed and the error is `TimedOut`.
+    pub fn read_answer(&mut self, limit: Duration) -> io::Result<Option<Value>> {
+        let started = Instant::now();
+        loop {
+            let frame = self.read_frame()?;
+            if !frame.as_ref().is_some_and(says_wait) {
+                return Ok(frame);
+            }
+            if started.elapsed() > limit {
+                self.control.fail("the answer took too long");
+                self.control.stop();
+                return Err(io::Error::new(io::ErrorKind::TimedOut, self.control.broken()));
+            }
+        }
+    }
+}
+
+/// Whether a frame is the one of [`ByteWriter::while_working`].
+fn says_wait(frame: &Value) -> bool {
+    frame.get("t").and_then(Value::as_str) == Some("wait")
 }
 
 /// The writing half of a [`Stream`]. Writes block while the other side is slow.
@@ -2092,13 +2221,44 @@ impl ByteWriter {
         self.write_all(&bytes)
     }
 
+    /// Does `work` while the other side waits for what comes out of it. A reader gives up a
+    /// stream that stands still for a minute, so with `tell` the other side gets a small
+    /// frame, `{"t":"wait"}`, each time that much has passed, until the work is done. It
+    /// must have said before that it knows these frames: it reads with
+    /// [`ByteReader::read_answer`]. With `None` nothing is sent.
+    ///
+    /// The work is done on the calling thread, to its end, also when the other side is gone.
+    pub fn while_working<T>(&mut self, tell: Option<Duration>, work: impl FnOnce() -> T) -> T {
+        let Some(every) = tell else {
+            return work();
+        };
+        thread::scope(|scope| {
+            let (working, over) = std_mpsc::channel::<()>();
+            let telling = move || {
+                // The channel closes when the work is done, or when it panicked.
+                while over.recv_timeout(every) == Err(std_mpsc::RecvTimeoutError::Timeout) {
+                    if self.write_frame(&serde_json::json!({ "t": "wait" })).is_err() {
+                        return;
+                    }
+                }
+            };
+            // Without a thread nothing is told, and the work is done all the same.
+            let _ = thread::Builder::new()
+                .name("argus-team-wait".to_string())
+                .spawn_scoped(scope, telling);
+            let done = work();
+            drop(working);
+            done
+        })
+    }
+
     /// Ends the stream cleanly and waits until the other side has everything.
     pub fn finish(self) -> io::Result<()> {
         let (reply, done) = std_mpsc::channel();
         self.to_peer
             .blocking_send(Up::Finish(reply))
             .map_err(|_| self.control.broken())?;
-        match done.recv_timeout(STALL_TIME + Duration::from_secs(5)) {
+        match done.recv_timeout(self.control.stall + Duration::from_secs(5)) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(text)) => {
                 self.control.fail(&text);
@@ -2117,7 +2277,7 @@ async fn pump_in(mut recv: RecvStream, down: mpsc::Sender<Down>, control: Arc<Co
         }
         let step = race(
             race(control.wake_in.notified(), down.closed()),
-            tokio::time::timeout(STALL_TIME, recv.read_chunk(CHUNK, true)),
+            tokio::time::timeout(control.stall, recv.read_chunk(CHUNK, true)),
         )
         .await;
         let (message, last) = match step {
@@ -2165,7 +2325,7 @@ async fn pump_out(mut send: SendStream, mut up: mpsc::Receiver<Up>, control: Arc
             Up::Chunk(bytes) => {
                 let wrote = race(
                     control.wake_out.notified(),
-                    tokio::time::timeout(STALL_TIME, send.write_all(&bytes)),
+                    tokio::time::timeout(control.stall, send.write_all(&bytes)),
                 )
                 .await;
                 match wrote {
@@ -2181,7 +2341,7 @@ async fn pump_out(mut send: SendStream, mut up: mpsc::Receiver<Up>, control: Arc
             Up::Finish(reply) => {
                 let done = match send.finish() {
                     Err(_) => Err("the stream is closed".to_string()),
-                    Ok(()) => match tokio::time::timeout(STALL_TIME, send.stopped()).await {
+                    Ok(()) => match tokio::time::timeout(control.stall, send.stopped()).await {
                         Ok(Ok(None)) => Ok(()),
                         Ok(Ok(Some(_))) => Err("the other side stopped reading".to_string()),
                         Ok(Err(_)) => Err("the connection was lost".to_string()),
@@ -2596,6 +2756,64 @@ mod tests {
     }
 
     #[test]
+    fn a_join_says_whether_the_host_was_reached() {
+        let host = node();
+        let guest = node_with(Options {
+            dial_time: Duration::from_millis(500),
+            ..fast()
+        });
+        let invite = host.link.open_invite("w_1", "cart-demo").unwrap();
+        let link = InviteLink::parse(&invite.link).unwrap();
+        let join = |id: &str| guest.link.joins().into_iter().find(|join| join.id == id).unwrap();
+
+        // A port where nobody answers.
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let nowhere = InviteLink {
+            port: silent.local_addr().unwrap().port(),
+            ..link.clone()
+        };
+        let lost = guest.link.join(&nowhere, &invite.code, "Bat").unwrap();
+        assert!(!join(&lost).reached);
+        until("the join that finds nobody ends", || {
+            matches!(join(&lost).state, JoinState::Failed { .. })
+        });
+        assert!(!join(&lost).reached, "nobody answered");
+
+        let id = guest.link.join(&link, &invite.code, "Bat").unwrap();
+        until("the host has the request", || !host.link.join_requests().is_empty());
+        until("the host was reached", || join(&id).reached);
+        assert_eq!(join(&id).state, JoinState::Waiting, "its admin is waited for");
+        assert!(!join(&lost).reached, "each join has its own");
+    }
+
+    #[test]
+    fn a_computer_that_does_not_know_a_member_says_so_and_does_not_lock_it_out() {
+        let (host, guest) = (node(), node());
+        // The guest was a member once. The host has nobody on its lists.
+        guest.link.set_workspace("w_1", vec![host.as_member()]);
+        let heard = |count: usize| {
+            for _ in 0..count {
+                until("the word of the host", || guest.link.take_not_known() == [host.me]);
+            }
+        };
+        heard(1);
+
+        // The same while strangers are heard. More of these dials than an address may fail,
+        // and the invite still lets the guest ask.
+        let invite = host.link.open_invite("w_1", "cart-demo").unwrap();
+        heard(pair::ADDRESS_FAILURES + 1);
+        let link = InviteLink::parse(&invite.link).unwrap();
+        guest.link.join(&link, &invite.code, "Bat").unwrap();
+        until("the host has the request", || !host.link.join_requests().is_empty());
+        assert_eq!(host.link.join_requests()[0].fingerprint, guest.me);
+
+        // Once it is on the list the two connect, and the word is over.
+        host.link.set_workspace("w_1", vec![guest.as_member()]);
+        guest.wait_connected(host.me);
+        assert_eq!(guest.link.take_not_known(), []);
+    }
+
+    #[test]
     fn a_refusal_reaches_the_joiner() {
         let (host, guest) = (node(), node());
         let invite = host.link.open_invite("w_1", "cart-demo").unwrap();
@@ -2841,24 +3059,23 @@ mod tests {
     }
 
     #[test]
-    fn wrong_codes_void_the_invite_and_lock_the_address() {
+    fn five_wrong_codes_lock_the_address_and_the_invite_stays_open() {
         let (host, guest) = (node(), node());
         let invite = host.link.open_invite("w_1", "cart-demo").unwrap();
         let link = InviteLink::parse(&invite.link).unwrap();
         let wrong = other_code(&invite.code);
-        for tried in 1..=pair::WRONG_CODES {
-            assert!(host.link.invite("w_1").is_some(), "open before try {tried}");
+        for _ in 0..pair::ADDRESS_FAILURES {
             let why = join_fails(&guest, &link, &wrong);
             assert!(why.contains("code is wrong"), "{why}");
         }
-        assert!(host.link.invite("w_1").is_none(), "five wrong codes void the invite");
+        assert!(host.link.invite("w_1").is_some(), "the invite stays for the others");
 
-        // The right code comes too late.
+        // The address is locked: now even the right code gets no answer.
         let why = join_fails(&guest, &link, &invite.code);
         assert!(why.contains("did not accept"), "{why}");
+        assert!(host.link.invite("w_1").is_some());
 
-        // The address is locked: even a fresh invite with its right code gets no answer,
-        // and the invite is not used up by the try.
+        // Nor does a fresh invite with its right code, and it is not used up by the try.
         let fresh = host.link.open_invite("w_1", "cart-demo").unwrap();
         let fresh_link = InviteLink::parse(&fresh.link).unwrap();
         let why = join_fails(&guest, &fresh_link, &fresh.code);
@@ -2870,6 +3087,88 @@ mod tests {
         // A member at the locked address is not touched: members are never counted.
         connect(&host, &guest);
         deliver(&guest, &host, json!({"n": 1}));
+    }
+
+    /// Passes the packets on between `to` and whoever dials it, until it is cut.
+    struct Cable {
+        at: SocketAddr,
+        is_cut: Arc<AtomicBool>,
+    }
+
+    impl Cable {
+        fn to(to: SocketAddr) -> Cable {
+            let socket = || {
+                let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                socket.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+                Arc::new(socket)
+            };
+            let (front, back) = (socket(), socket());
+            let is_cut = Arc::new(AtomicBool::new(false));
+            let dialler: Arc<Mutex<Option<SocketAddr>>> = Arc::default();
+            let cable = Cable {
+                at: front.local_addr().unwrap(),
+                is_cut: is_cut.clone(),
+            };
+            for (from, out, inwards) in [(front.clone(), back.clone(), true), (back, front, false)] {
+                let (is_cut, dialler) = (is_cut.clone(), dialler.clone());
+                thread::spawn(move || {
+                    let mut packet = [0u8; 65_536];
+                    while !is_cut.load(SeqCst) {
+                        let Ok((len, sender)) = from.recv_from(&mut packet) else {
+                            continue;
+                        };
+                        if inwards {
+                            *lock(&dialler) = Some(sender);
+                        }
+                        let target = if inwards { Some(to) } else { *lock(&dialler) };
+                        if let Some(target) = target {
+                            let _ = out.send_to(&packet[..len], target);
+                        }
+                    }
+                });
+            }
+            cable
+        }
+    }
+
+    #[test]
+    fn a_member_that_was_killed_and_is_there_again_is_heard_at_once() {
+        let options = || Options {
+            both_dial: Duration::from_millis(300),
+            ..fast()
+        };
+        // The connection of the lower fingerprint is the one that both sides would keep: here
+        // the one that `a` has to the killed Argus.
+        let mut nodes = [node_with(options()), node_with(options())];
+        nodes.sort_by_key(|node| node.me);
+        let [a, b] = nodes;
+        let cable = Cable::to(b.at);
+        let member = |of: &Node, addresses: Vec<SocketAddr>| Member {
+            fingerprint: of.me,
+            addresses,
+        };
+        a.link.set_workspace("w_1", vec![member(&b, vec![cable.at])]);
+        b.link.set_workspace("w_1", vec![member(&a, Vec::new())]);
+        a.wait_connected(b.me);
+        b.wait_connected(a.me);
+        assert!(a.link.status().peers[0].outgoing);
+        thread::sleep(options().both_dial);
+
+        // It says no goodbye. The same computer comes again, with the same identity.
+        cable.is_cut.store(true, SeqCst);
+        let (link, events) = Link::new(Identity::load_or_make(b._dir.path()).unwrap(), options());
+        let at = link.start("127.0.0.1:0".parse().unwrap()).unwrap();
+        let again = Node {
+            link,
+            events,
+            me: b.me,
+            at,
+            _dir: tempfile::tempdir().unwrap(),
+        };
+        again.link.set_workspace("w_1", vec![a.as_member()]);
+        again.wait_connected(a.me);
+        deliver(&a, &again, json!({"written": "in the meantime"}));
+        deliver(&again, &a, json!({"answer": 1}));
     }
 
     #[test]
@@ -3048,6 +3347,61 @@ mod tests {
         .join()
         .unwrap();
         assert!(asked.reader.read_to_end(&mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn an_answer_that_takes_longer_than_a_stream_may_stand_still_arrives() {
+        let hasty = || {
+            node_with(Options {
+                stall: Duration::from_secs(1),
+                ..fast()
+            })
+        };
+        let (a, b) = (hasty(), hasty());
+        connect(&a, &b);
+        let every = Duration::from_millis(100);
+        // b asks; a works on the answer for so long, and says so when it may.
+        let ask = |tell: Option<Duration>, works: Duration| {
+            let asked = b.link.open_stream(&a.me, &json!({"t": "long"})).unwrap();
+            let mut served = a.wait("the stream", |event| match event {
+                Event::Stream { stream, .. } => Some(stream),
+                _ => None,
+            });
+            let server = thread::spawn(move || {
+                let mut made = Vec::new();
+                let answer = served.writer.while_working(tell, || {
+                    thread::sleep(works);
+                    // What it borrows is there again when the work is done.
+                    made.push(7);
+                    json!({"ok": true, "t": "answer"})
+                });
+                assert_eq!(made, [7]);
+                served.writer.write_frame(&answer).and_then(|()| served.writer.finish())
+            });
+            (asked, server)
+        };
+        let answer = Some(json!({"ok": true, "t": "answer"}));
+        let (long, enough) = (Duration::from_millis(2_200), Duration::from_secs(20));
+
+        let (mut asked, server) = ask(Some(every), long);
+        assert_eq!(asked.reader.read_answer(enough).unwrap(), answer);
+        assert_eq!(asked.reader.read_answer(enough).unwrap(), None, "a clean end");
+        server.join().unwrap().unwrap();
+
+        // Without a word the stream is given up. A short answer needs none.
+        let (mut asked, server) = ask(None, long);
+        let why = asked.reader.read_answer(enough).unwrap_err();
+        assert_eq!(why.kind(), io::ErrorKind::BrokenPipe);
+        assert!(server.join().unwrap().is_err());
+        let (mut asked, server) = ask(None, Duration::ZERO);
+        assert_eq!(asked.reader.read_frame().unwrap(), answer);
+        server.join().unwrap().unwrap();
+
+        // A side that says "wait" for ever does not hold the asker for ever.
+        let (mut asked, server) = ask(Some(every), long);
+        let why = asked.reader.read_answer(Duration::from_millis(500)).unwrap_err();
+        assert_eq!(why.kind(), io::ErrorKind::TimedOut);
+        assert!(server.join().unwrap().is_err(), "the stream is closed for both");
     }
 
     #[test]

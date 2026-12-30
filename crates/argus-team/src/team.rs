@@ -7,20 +7,24 @@
 //! workspace the message names, and whether its role allows the message, is checked for
 //! every one of them, here.
 
+use crate::agents::Agents;
 use crate::host::{Host, Local, Running, Worktree, CHANGED_FILES};
-use crate::proto::{Msg, WireMember, WireShared};
+use crate::lanes::{Lanes, LanesTold, Movers};
+use crate::look::Known;
+use crate::proto::{AgentTold, ChangesAsk, LaneFetch, Msg, WireCopy, WireMember, WireShared, KNOWS};
 use crate::records::{
-    member_record, post_record, shared_record, workspace_record, DraftRec, MemberRec, PostRec, Refs, Rows, SharedRec,
-    WorkspaceRec,
+    member_record, shared_record, workspace_record, DraftRec, MemberRec, PostRec, Refs, Rows, SharedRec, WorkspaceRec,
 };
-use crate::text::{clean_line, clean_path, clean_text, NAME_CHARS, POST_CHARS};
-use crate::{net, Event, Events, Fingerprint, Identity, Link, Member, Options, TeamConfig};
+use crate::repos::Repos;
+use crate::text::{clean_line, clean_path, NAME_CHARS};
+use crate::{net, wire, Event, Events, Fingerprint, Identity, InviteLink, Link, Member, Options, Stream, TeamConfig};
 use anyhow::{Context, Result};
 use argus_projects::bundle::{check_branch, is_commit_id};
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -39,12 +43,13 @@ const WORKTREES_MAX: usize = 32;
 const RUNNING_MAX: usize = 16;
 /// How the link names the end of a connection whose other side took this computer off its list.
 const CUT_BY_THE_OTHER_SIDE: &str = "removed by the other side";
-/// How long the answer to a question for posts may take before it is asked again.
-const ASK_AGAIN: Duration = Duration::from_secs(2);
+/// How long the end of the daemon waits for the looker's last program.
+const LOOKER_ENDS: Duration = Duration::from_secs(3);
 /// Frames of one member in one workspace that are no posts: so many in a minute (about 20
-/// a second), and so many at once. Posts have limits of their own.
+/// a second), and so many at once: with 40 repositories a member that connects tells what is
+/// true in each of them. Posts have limits of their own.
 const FRAMES_A_MINUTE: u32 = 1_200;
-const FRAMES_AT_ONCE: u32 = 40;
+const FRAMES_AT_ONCE: u32 = 200;
 
 pub(crate) const ADMIN: &str = "admin";
 pub(crate) const PARTICIPANT: &str = "participant";
@@ -55,7 +60,9 @@ pub(crate) const VIEWER: &str = "viewer";
 pub struct Pace {
     /// How often the worker looks at its lists.
     pub tick: Duration,
-    /// How often this computer's own state is looked at; a change is told at once.
+    /// How often this computer's own state is looked at; a change is told at once. With many
+    /// worktrees it takes longer to look, and then it is looked at less often. So it is where
+    /// nothing changed for a while.
     pub check: Duration,
     /// How often it is told without a change.
     pub repeat: Duration,
@@ -65,6 +72,13 @@ pub struct Pace {
     pub restart: Duration,
     /// A branch that is on its way for longer than this is given up, on both computers.
     pub transfer: Duration,
+    /// How long to wait before an owner that had no place for a transfer is asked again.
+    pub retry: Duration,
+    /// How often a computer that still writes a bundle says so to the one that waits for it.
+    pub wait: Duration,
+    /// Tests only: how much longer it takes to write a bundle.
+    #[cfg(test)]
+    pub(crate) slow_bundle: Duration,
 }
 
 impl Default for Pace {
@@ -76,6 +90,10 @@ impl Default for Pace {
             away: Duration::from_secs(45),
             restart: Duration::from_secs(10),
             transfer: Duration::from_secs(600),
+            retry: Duration::from_secs(5),
+            wait: crate::link::WAIT_EVERY,
+            #[cfg(test)]
+            slow_bundle: Duration::ZERO,
         }
     }
 }
@@ -118,22 +136,46 @@ impl Bucket {
     }
 }
 
+/// What a member told on the connection there is now. All of it is over when that ends.
+#[derive(Default)]
+pub(crate) struct Told {
+    /// Which messages its program knows: 0 until its first `hello`, 1 for an earlier Argus.
+    pub v: u32,
+    pub lanes: LanesTold,
+}
+
+/// What a member said of one repository.
+#[derive(Default)]
+pub(crate) struct Place {
+    pub local: Local,
+    /// Its copies of the branches, for [`crate::lanes`].
+    #[allow(dead_code)]
+    pub copies: Vec<WireCopy>,
+}
+
 /// What this computer knows of a member right now. Nothing of it is stored.
 pub(crate) struct Live {
     pub connected: bool,
     pub heard: Option<Instant>,
+    /// What it said last, also when it is away now: of the first repository, and by id of
+    /// each further one with its copies of the branches in all of them.
     pub presence: Option<Local>,
+    pub places: BTreeMap<String, Place>,
+    /// The repositories that are connected on its computer, as it said last.
+    pub here: Vec<String>,
+    pub agent: Option<AgentTold>,
+    pub told: Told,
     /// Its new posts.
-    bucket: Bucket,
+    pub(crate) bucket: Bucket,
     /// Its posts that were missed here.
-    catch: Bucket,
+    pub(crate) catch: Bucket,
     /// Up to which of its posts a catch-up was asked for.
-    catch_to: u64,
+    pub(crate) catch_to: u64,
     /// Its questions for posts of this computer.
-    wants: Bucket,
+    pub(crate) wants: Bucket,
     /// When it was last asked for its posts, and whether its answer is still awaited.
-    asked: Option<Instant>,
-    need: bool,
+    pub(crate) asked: Option<Instant>,
+    pub(crate) need: bool,
     /// Its frames that are no posts: about 20 a second, the rest is dropped.
     frames: Bucket,
     /// What it says of this computer's own newest post was looked at: once is enough.
@@ -149,6 +191,10 @@ impl Default for Live {
             connected: false,
             heard: None,
             presence: None,
+            places: BTreeMap::new(),
+            here: Vec::new(),
+            agent: None,
+            told: Told::default(),
             bucket: Bucket::new(POSTS_A_MINUTE, POSTS_A_MINUTE),
             catch: Bucket::new(POSTS_KEPT as u32, POSTS_A_MINUTE),
             catch_to: 0,
@@ -171,16 +217,16 @@ pub(crate) struct Transfer {
     pub why: Option<String>,
 }
 
-/// A file changed in a worktree here and by teammates.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Overlap {
-    pub path: String,
-    pub worktree: String,
-    /// The branch of this computer's worktree.
-    pub branch: String,
-    /// Each teammate with the branch it changed the file on, and when that was first seen.
-    pub members: Vec<(Fingerprint, String, i64)>,
+/// A link that was pasted for a workspace this computer is in, with what was typed beside
+/// it. It is used when the host turns out not to know this computer any more.
+pub(crate) struct Knock {
+    pub link: InviteLink,
+    pub code: String,
+    pub name: String,
 }
+
+/// The task a run is at, `None` without one, and when that was told.
+type Begun = (Option<(u32, u32)>, Instant);
 
 /// One workspace as this computer holds it.
 pub(crate) struct Space {
@@ -193,16 +239,32 @@ pub(crate) struct Space {
     pub index: VecDeque<(i64, String)>,
     pub shared: Vec<SharedRec>,
     pub drafts: Vec<DraftRec>,
-    /// What this computer last found true of itself.
+    /// What this computer last found true of itself in the first repository, and by id in
+    /// the further ones that are connected here.
     pub own: Local,
-    own_sent: Option<Instant>,
-    own_checked: Option<Instant>,
-    bucket: Bucket,
-    /// (own worktree, path, teammate) to the sequence number the overlap was first seen with.
-    seen: BTreeMap<(String, String, Fingerprint), i64>,
+    pub own_more: BTreeMap<String, Local>,
+    pub own_sent: Option<Instant>,
+    pub own_checked: Option<Instant>,
+    /// How long the last look took to be worth it again.
+    pub check_every: Duration,
+    /// When a look last found something else than the one before.
+    pub own_changed: Instant,
+    pub places_sent: Option<Instant>,
+    pub(crate) bucket: Bucket,
+    /// (repository, own worktree, path, teammate) to the sequence number the overlap was
+    /// first seen with.
+    pub(crate) seen: BTreeMap<(String, String, String, Fingerprint), i64>,
     pub transfers: HashMap<String, Transfer>,
-    /// The last `started` fact of each issue: its task, and when.
-    pub started: HashMap<i64, (Option<(u32, u32)>, Instant)>,
+    /// The last `started` fact of each issue of each repository: its task, and when.
+    pub started: HashMap<(String, i64), Begun>,
+    pub repos: Repos,
+    pub lanes: Lanes,
+    pub agents: Agents,
+    /// The admin's computer does not know this one: it was taken off the list while it was
+    /// away. Not kept, and over when the two connect: a computer that has only just started
+    /// may say so too, before it has read its lists.
+    not_known: bool,
+    pub knock: Option<Knock>,
 }
 
 impl Space {
@@ -214,6 +276,9 @@ impl Space {
             .filter_map(|member| Some((Fingerprint::parse(&member.id)?, member)))
             .collect();
         Some(Space {
+            repos: Repos::of(&rec, Vec::new()),
+            lanes: Lanes::default(),
+            agents: Agents::default(),
             rec,
             me,
             admin,
@@ -223,13 +288,30 @@ impl Space {
             shared: Vec::new(),
             drafts: Vec::new(),
             own: Local::default(),
+            own_more: BTreeMap::new(),
             own_sent: None,
             own_checked: None,
+            check_every: Duration::ZERO,
+            own_changed: Instant::now(),
+            places_sent: None,
             bucket: Bucket::new(POSTS_A_MINUTE, POSTS_A_MINUTE),
             seen: BTreeMap::new(),
             transfers: HashMap::new(),
             started: HashMap::new(),
+            not_known: false,
+            knock: None,
         })
+    }
+
+    /// Whether this computer is a member, as far as it knows. When not, the link of the
+    /// workspace is one to join with.
+    pub(crate) fn is_in(&self) -> bool {
+        !self.rec.removed && !self.not_known
+    }
+
+    /// Whether this computer and the admin's are connected.
+    pub(crate) fn meets_admin(&self) -> bool {
+        self.live.get(&self.admin).is_some_and(|live| live.connected)
     }
 
     pub(crate) fn id(&self) -> &str {
@@ -251,6 +333,26 @@ impl Space {
 
     pub(crate) fn name_of(&self, member: &Fingerprint) -> String {
         self.members.get(member).map(|m| m.name.clone()).unwrap_or_default()
+    }
+
+    /// This computer was off the list and is let in again: the workspace goes on where the
+    /// records of `old` stopped. The posts stay, and so do everybody's numbers: the others do
+    /// not take a post whose number they know. What members of today offered stays with what
+    /// was fetched of it, until their next list. This computer's own offers ended when it
+    /// heard that it was off: its person makes them again. One that never heard it goes on.
+    pub(crate) fn go_on_from(&mut self, old: &Space) {
+        self.rec.last_seq = old.rec.last_seq;
+        self.rec.heads = old.rec.heads.clone();
+        self.rec.agents_read = old.rec.agents_read;
+        self.rec.show_open = old.rec.show_open;
+        self.rec.created_at = old.rec.created_at;
+        self.index = old.index.clone();
+        self.drafts = old.drafts.clone();
+        let offers = old.shared.iter().filter(|shared| {
+            let owner = Fingerprint::parse(&shared.member).filter(|id| *id != self.me || !old.rec.removed);
+            owner.is_some_and(|id| matches!(self.role_of(&id), PARTICIPANT | ADMIN))
+        });
+        self.shared = offers.cloned().collect();
     }
 
     /// The members that are neither this computer nor gone.
@@ -286,70 +388,14 @@ impl Space {
             false => own,
         }
     }
-
-    /// The files changed both here and by teammates, by own worktree and path.
-    pub(crate) fn overlaps(&self) -> Vec<Overlap> {
-        let mut found: BTreeMap<(String, String), Overlap> = BTreeMap::new();
-        for (id, member) in self.others() {
-            if member.role == VIEWER {
-                continue;
-            }
-            let Some(theirs) = self.live.get(id).and_then(|live| live.presence.as_ref()) else {
-                continue;
-            };
-            for mine in &self.own.worktrees {
-                for path in &mine.changed_files {
-                    let Some(tree) = theirs.worktrees.iter().find(|t| t.changed_files.contains(path)) else {
-                        continue;
-                    };
-                    let key = (mine.name.clone(), path.clone());
-                    let seq = self.seen.get(&(mine.name.clone(), path.clone(), *id));
-                    let overlap = found.entry(key).or_insert_with(|| Overlap {
-                        path: path.clone(),
-                        worktree: mine.name.clone(),
-                        branch: mine.branch.clone(),
-                        members: Vec::new(),
-                    });
-                    overlap
-                        .members
-                        .push((*id, tree.branch.clone(), seq.copied().unwrap_or(0)));
-                }
-            }
-        }
-        found.into_values().collect()
-    }
-
-    /// Give every overlap that was not there before a sequence number of its own, and
-    /// forget those that are over. True when the workspace's record changed.
-    fn note_overlaps(&mut self) -> bool {
-        let now: Vec<(String, String, Fingerprint)> = self
-            .overlaps()
-            .into_iter()
-            .flat_map(|o| {
-                let (worktree, path) = (o.worktree, o.path);
-                let keys = o
-                    .members
-                    .into_iter()
-                    .map(move |(id, _, _)| (worktree.clone(), path.clone(), id));
-                keys.collect::<Vec<_>>()
-            })
-            .collect();
-        self.seen.retain(|key, _| now.contains(key));
-        let mut changed = false;
-        for key in now {
-            if !self.seen.contains_key(&key) {
-                self.rec.last_seq += 1;
-                self.seen.insert(key, self.rec.last_seq);
-                changed = true;
-            }
-        }
-        changed
-    }
 }
 
 /// A join this computer started and has not finished.
 pub(crate) struct Pending {
+    /// The project that stands for the first repository, empty for none.
     pub project_id: String,
+    /// The user's name as it was typed.
+    pub name: String,
     /// Why it could not be finished after the host admitted it.
     pub failed: Option<String>,
 }
@@ -371,16 +417,31 @@ pub(crate) struct State {
     retry_at: Option<Instant>,
 }
 
+impl State {
+    /// This computer wants into `workspace` after all: a goodbye that its host could not be
+    /// told yet is no longer said. True when there was one.
+    pub(crate) fn drop_farewell(&mut self, workspace: &str) -> bool {
+        let before = self.farewells.len();
+        self.farewells.retain(|farewell| farewell.workspace != workspace);
+        self.farewells.len() != before
+    }
+}
+
 pub(crate) struct Inner {
     pub link: Link,
     pub data_dir: PathBuf,
     pub pace: Pace,
     pub state: Mutex<State>,
+    known: Mutex<Known>,
     events: Mutex<Option<Events>>,
     worker: Mutex<Option<JoinHandle<()>>>,
-    stop: AtomicBool,
-    /// A branch is on its way, in or out. One at a time.
+    looker: Mutex<Option<JoinHandle<()>>>,
+    pub movers: Movers,
+    pub stop: AtomicBool,
+    /// This computer fetches a branch. One at a time.
     pub busy: AtomicBool,
+    /// How many branches the others fetch from here right now.
+    pub serving: AtomicUsize,
 }
 
 /// The team workspaces of this computer. One per daemon.
@@ -394,7 +455,19 @@ pub struct Team {
 
 /// Nothing of a teammate is ever written here: the texts are fixed.
 pub(crate) fn complain(what: &'static str) {
-    eprintln!("argus: team: {what}");
+    complain_of(what, "", "");
+}
+
+/// The same about one thing that has an id, with a fixed text for the reason. An id has no name
+/// and no path in it.
+pub(crate) fn complain_of(what: &'static str, id: &str, why: &'static str) {
+    let id: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .take(24)
+        .collect();
+    let parts = [what, &id, why].into_iter().filter(|part| !part.is_empty());
+    eprintln!("argus: team: {}", parts.collect::<Vec<_>>().join(": "));
 }
 
 impl Team {
@@ -426,10 +499,14 @@ impl Team {
                     farewells: Vec::new(),
                     retry_at: None,
                 }),
+                known: Mutex::new(Known::default()),
                 events: Mutex::new(Some(events)),
                 worker: Mutex::new(None),
+                looker: Mutex::new(None),
+                movers: Movers::default(),
                 stop: AtomicBool::new(false),
                 busy: AtomicBool::new(false),
+                serving: AtomicUsize::new(0),
             }),
         })
     }
@@ -446,13 +523,21 @@ impl Team {
             // An error stays in the link's status, and the worker tries again.
             let _ = self.inner.link.start(bind);
         }
-        let (inner, host) = (self.inner.clone(), host.clone());
+        let (inner, to) = (self.inner.clone(), host.clone());
         let worker = std::thread::Builder::new()
             .name("argus-team-work".to_string())
-            .spawn(move || inner.work(&host, &events));
+            .spawn(move || inner.work(&to, &events));
         match worker {
             Ok(worker) => *lock(&self.inner.worker) = Some(worker),
             Err(_) => complain("the worker thread could not start"),
+        }
+        let (inner, host) = (self.inner.clone(), host.clone());
+        let looker = std::thread::Builder::new()
+            .name("argus-team-look".to_string())
+            .spawn(move || inner.look(&host));
+        match looker {
+            Ok(looker) => *lock(&self.inner.looker) = Some(looker),
+            Err(_) => complain("the thread that looks at the repositories could not start"),
         }
     }
 
@@ -463,6 +548,18 @@ impl Team {
         if let Some(worker) = lock(&self.inner.worker).take() {
             let _ = worker.join();
         }
+        // The looker sees the sign as soon as its program is done. In a long history that can
+        // take half a minute, and it only reads: nobody waits longer than this for it.
+        if let Some(looker) = lock(&self.inner.looker).take() {
+            let until = Instant::now() + LOOKER_ENDS;
+            while !looker.is_finished() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if looker.is_finished() {
+                let _ = looker.join();
+            }
+        }
+        self.inner.close_lanes();
         self.inner.link.stop();
     }
 
@@ -486,11 +583,15 @@ fn role_known(role: &str) -> bool {
     matches!(role, ADMIN | PARTICIPANT | VIEWER)
 }
 
+/// The name of a worktree's folder as it is told: no path, and one line.
+pub(crate) fn tree_name(name: &str) -> String {
+    clean_line(name.rsplit(['/', '\\']).next().unwrap_or_default(), 120)
+}
+
 /// What a computer says of itself, as it is sent and as it is taken: names only, no path
 /// out of the repository, and no more than the limits.
 pub(crate) fn clean_local(local: &Local) -> Local {
     let worktree = |tree: &Worktree| {
-        let name = tree.name.rsplit(['/', '\\']).next().unwrap_or_default();
         let branch = match check_branch(&tree.branch) {
             Ok(()) => tree.branch.clone(),
             Err(_) => String::new(),
@@ -500,7 +601,7 @@ pub(crate) fn clean_local(local: &Local) -> Local {
         changed.dedup();
         changed.truncate(CHANGED_FILES);
         Worktree {
-            name: clean_line(name, 120),
+            name: tree_name(&tree.name),
             branch,
             head: if is_commit_id(&tree.head) {
                 tree.head.clone()
@@ -510,6 +611,8 @@ pub(crate) fn clean_local(local: &Local) -> Local {
             dirty: tree.dirty,
             changed_count: tree.changed_count.clamp(changed.len(), 1_000_000),
             changed_files: changed,
+            lane: tree.lane.clone().filter(|lane| crate::lanes::is_lane_id(lane)),
+            open: tree.open,
         }
     };
     let running = |run: &Running| Running {
@@ -524,13 +627,52 @@ pub(crate) fn clean_local(local: &Local) -> Local {
     }
 }
 
+/// The message `of(n)` with the largest `n` up to `most` with which it fits one frame. The
+/// link takes nothing larger, and nobody would hear of a message that was dropped. `of(0)`
+/// is taken to fit.
+pub(crate) fn fitting(most: usize, of: impl Fn(usize) -> Msg) -> Msg {
+    let fits = |msg: &Msg| wire::encode(msg).is_ok();
+    let whole = of(most);
+    if fits(&whole) {
+        return whole;
+    }
+    // `low` fits and `high` does not.
+    let (mut low, mut high) = (0, most);
+    while high - low > 1 {
+        let middle = low + (high - low) / 2;
+        match fits(&of(middle)) {
+            true => low = middle,
+            false => high = middle,
+        }
+    }
+    of(low)
+}
+
 impl Inner {
     pub(crate) fn state(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
     }
 
+    /// What the looker found. Never held together with a wait; taken after the state.
+    pub(crate) fn known(&self) -> MutexGuard<'_, Known> {
+        lock(&self.known)
+    }
+
     pub(crate) fn me(&self) -> Fingerprint {
         self.link.fingerprint()
+    }
+
+    /// Waits for `time` on a thread that may wait. False when the daemon is about to exit.
+    pub(crate) fn pause(&self, time: Duration) -> bool {
+        let until = Instant::now() + time;
+        while !self.stop.load(SeqCst) {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(100)));
+        }
+        false
     }
 
     /// Read the workspaces from the store, once.
@@ -560,13 +702,31 @@ impl Inner {
                 .iter()
                 .map(|post| (post.seq, crate::records::post_id(space.id(), &post.author, post.n)))
                 .collect();
+            for post in &posts {
+                space.agents.heard(post);
+                space.note_named(post);
+            }
             space.shared = rows.shared(space.id()).unwrap_or_default();
             space.drafts = rows.drafts(space.id()).unwrap_or_default();
+            self.load_life(host, &mut space);
             self.allow(&space);
             st.spaces.insert(space.id().to_string(), space);
         }
+        if rows.sweep().is_err() {
+            complain("what is left of workspaces that are gone could not be deleted");
+        }
+        self.cut_doubles(host, &mut st);
         // What a transfer that was cut left behind.
         let _ = std::fs::remove_dir_all(self.data_dir.join(crate::identity::FOLDER).join("tmp"));
+    }
+
+    /// Read what belongs to this life of the workspace: its repositories, its rules and its
+    /// branches.
+    pub(crate) fn load_life(&self, host: &dyn Host, space: &mut Space) {
+        let (rows, life) = (Rows(host.store()), space.rec.life());
+        space.repos = Repos::of(&space.rec, rows.repos(&life).unwrap_or_default());
+        space.agents.rules = rows.rules(&life).ok().flatten().unwrap_or_default();
+        space.lanes = self.load_lanes(host, &space.rec);
     }
 
     /// Where to dial a member: where it was last seen, then what the admin's list says.
@@ -608,6 +768,20 @@ impl Inner {
         }
     }
 
+    /// The connected members of `space` whose Argus knows every message of this one. An
+    /// earlier Argus drops a message it does not know, but it need not get it at all.
+    pub(crate) fn knowing(&self, space: &Space) -> Vec<Fingerprint> {
+        let knows = |id: &Fingerprint| space.live.get(id).is_some_and(|l| l.connected && l.told.v >= KNOWS);
+        space.others().map(|(id, _)| *id).filter(knows).collect()
+    }
+
+    /// One message to every member of [`Inner::knowing`].
+    pub(crate) fn broadcast_known(&self, space: &Space, msg: &Msg) {
+        for member in self.knowing(space) {
+            let _ = self.link.send(&member, msg);
+        }
+    }
+
     /// The member list as the admin sends it.
     pub(crate) fn wire_members(&self, space: &Space) -> Vec<WireMember> {
         let own = self.link.status().bound.map(|bound| bound.to_string());
@@ -635,116 +809,44 @@ impl Inner {
         }
     }
 
+    /// What this computer offers in `space`, the newest first. A list that is too long for
+    /// one message is told without its oldest offers.
     pub(crate) fn shares_msg(space: &Space) -> Msg {
         let me = space.me.hex();
-        let list = space
-            .shared
-            .iter()
-            .filter(|shared| shared.member == me)
-            .map(|shared| WireShared {
-                sid: shared.sid.clone(),
-                branch: shared.branch.clone(),
-                head: shared.head.clone(),
-                files: shared.files,
-                shared_at: shared.shared_at,
-            })
-            .collect();
-        Msg::Shares {
+        let mut own: Vec<&SharedRec> = space.shared.iter().filter(|shared| shared.member == me).collect();
+        own.sort_by_key(|shared| std::cmp::Reverse(shared.shared_at));
+        let offer = |shared: &&SharedRec| WireShared {
+            sid: shared.sid.clone(),
+            branch: shared.branch.clone(),
+            head: shared.head.clone(),
+            files: shared.files,
+            shared_at: shared.shared_at,
+        };
+        fitting(own.len(), |count| Msg::Shares {
             w: space.id().to_string(),
-            list,
-        }
+            list: own.iter().take(count).map(offer).collect(),
+        })
     }
 
-    /// What this computer tells of itself in `space`: a viewer only that it is there.
-    fn presence_msg(space: &Space) -> Msg {
+    /// What this computer tells of itself in `space`: a viewer only that it is there. Many
+    /// worktrees with many changed files do not fit one message: then each of them names
+    /// fewer files, and still says how many there are.
+    pub(crate) fn presence_msg(space: &Space) -> Msg {
         let local = match space.rec.role == VIEWER {
             true => Local::default(),
             false => clean_local(&space.own),
         };
-        Msg::Presence {
-            w: space.id().to_string(),
-            worktrees: local.worktrees,
-            running: local.running,
-        }
-    }
-
-    /// Keep `post` as the next one of `space` and trim the channel to what is kept. A post
-    /// that was `caught` up (missed here and sent again) takes the place of the oldest post
-    /// of its own author when the channel is full: what one member sends late never pushes
-    /// out what the others wrote. A new post lets the oldest of all go.
-    pub(crate) fn store_post(
-        &self,
-        host: &dyn Host,
-        space: &mut Space,
-        mut post: PostRec,
-        caught: bool,
-    ) -> Result<PostRec> {
-        let (now, rows) = (host.now(), Rows(host.store()));
-        let mut rec = space.rec.clone();
-        rec.last_seq += 1;
-        post.seq = rec.last_seq;
-        let head = rec.heads.entry(post.author.clone()).or_insert(0);
-        *head = (*head).max(post.n);
-        rows.put(&[post_record(&rec.id, &post, now)?, workspace_record(&rec, now)?])?;
-        space.rec = rec;
-        let id = crate::records::post_id(space.id(), &post.author, post.n);
-        let own = format!("{}:{}:", space.id(), post.author);
-        while space.index.len() >= POSTS_KEPT {
-            let of_author = || space.index.iter().position(|(_, id)| id.starts_with(&own));
-            let at = if caught { of_author().unwrap_or(0) } else { 0 };
-            if let Some((_, oldest)) = space.index.remove(at) {
-                let _ = rows.delete_post(&oldest);
+        fitting(CHANGED_FILES, |names| {
+            let mut worktrees = local.worktrees.clone();
+            for tree in &mut worktrees {
+                tree.changed_files.truncate(names);
             }
-        }
-        space.index.push_back((post.seq, id));
-        Ok(post)
-    }
-
-    /// A post of this computer: kept, then sent to everybody who is connected. The others
-    /// get it by catching up.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn post_own(
-        &self,
-        host: &dyn Host,
-        space: &mut Space,
-        kind: &str,
-        text: &str,
-        by: &str,
-        agent: Option<&str>,
-        refs: Refs,
-    ) -> Result<PostRec> {
-        if space.rec.removed {
-            anyhow::bail!("You are no longer a member of this workspace.");
-        }
-        if space.rec.role == VIEWER {
-            anyhow::bail!("A viewer reads only. Ask the admin for the participant role to post.");
-        }
-        let text = clean_text(text);
-        if text.is_empty() {
-            anyhow::bail!("A post needs a text.");
-        }
-        if text.chars().count() > POST_CHARS {
-            anyhow::bail!("A post has at most 4,000 characters.");
-        }
-        if !space.bucket.take(Instant::now()) {
-            anyhow::bail!("That is more than {POSTS_A_MINUTE} posts in a minute. Wait a moment.");
-        }
-        let me = space.me.hex();
-        let post = PostRec {
-            seq: 0,
-            n: space.rec.heads.get(&me).copied().unwrap_or(0).saturating_add(1),
-            name: space.name_of(&space.me),
-            author: me,
-            at: host.now(),
-            kind: kind.to_string(),
-            text,
-            by: by.to_string(),
-            agent: agent.map(str::to_string),
-            refs,
-        };
-        let post = self.store_post(host, space, post, false)?;
-        self.broadcast(space, &post_msg(space.id(), &post));
-        Ok(post)
+            Msg::Presence {
+                w: space.id().to_string(),
+                worktrees,
+                running: local.running.clone(),
+            }
+        })
     }
 
     // -----------------------------------------------------------------------------------
@@ -759,7 +861,8 @@ impl Inner {
             }
             if ticked.elapsed() >= self.pace.tick {
                 ticked = Instant::now();
-                self.tick(&**host);
+                self.tick();
+                self.tick_lanes(host);
             }
         }
     }
@@ -773,52 +876,61 @@ impl Inner {
                     self.on_msg(&**host, from, msg);
                 }
             }
-            Event::Stream { from, header, stream } => self.serve_fetch(host, from, header, stream),
+            Event::Stream { from, header, stream } => self.on_stream(host, from, header, stream),
             Event::JoinResult { id, state } => {
                 if let crate::JoinState::Joined { data } = state {
                     self.joined(&**host, &id, data);
                 }
             }
-            // Shown from the link's own lists when the app asks.
-            Event::JoinRequest(_) | Event::Stopped { .. } => {}
+            // One that waits for the click is shown from the link's own list when the app
+            // asks. For the others the click was made with the invite.
+            Event::JoinRequest(request) => self.let_in(&**host, &request),
+            Event::Stopped { .. } => {}
         }
     }
 
-    /// What is due: the link that should be on, goodbyes, and this computer's own state.
-    pub(crate) fn tick(&self, host: &dyn Host) {
+    /// The first frame of a stream says what the member wants. One this version does not know
+    /// is refused by letting go of the stream.
+    fn on_stream(self: &Arc<Inner>, host: &Arc<dyn Host>, from: Fingerprint, header: Value, stream: Stream) {
+        match header.get("t").and_then(Value::as_str) {
+            Some("lane") => {
+                if let Ok(ask) = serde_json::from_value::<LaneFetch>(header) {
+                    self.serve_lane(host, from, ask, stream);
+                }
+            }
+            Some("changes") => {
+                if let Ok(ask) = serde_json::from_value::<ChangesAsk>(header) {
+                    self.serve_changes(host, from, ask, stream);
+                }
+            }
+            _ => self.serve_fetch(host, from, header, stream),
+        }
+    }
+
+    /// What is due on the worker: the link that should be on, goodbyes, questions that were
+    /// not answered. This computer's own state is the looker's work, which asks git.
+    pub(crate) fn tick(&self) {
         self.keep_link_on();
         self.finish_farewells();
-        let due: Vec<(String, String)> = {
+        for member in self.link.take_not_known() {
+            self.not_known(member);
+        }
+        {
             let mut st = self.state();
             let known: Vec<String> = self.link.joins().into_iter().map(|join| join.id).collect();
             st.pending.retain(|id, _| known.contains(id));
-            let check = self.pace.check;
-            let due = |space: &&Space| !space.rec.removed && space.own_checked.is_none_or(|at| at.elapsed() >= check);
-            let spaces = st.spaces.values().filter(due);
-            spaces.map(|s| (s.id().to_string(), s.rec.project_id.clone())).collect()
-        };
-        self.ask_again();
-        if due.is_empty() {
-            return;
         }
-        // Outside the lock: the daemon may ask git.
-        let projects = host.projects();
-        for (workspace, project_id) in due {
-            let local = match projects.iter().find(|p| p.id == project_id) {
-                Some(project) => clean_local(&host.presence(project)),
-                None => Local::default(),
-            };
-            let mut st = self.state();
-            let Some(space) = st.spaces.get_mut(&workspace) else {
-                continue;
-            };
-            let changed = space.own != local;
-            space.own = local;
-            space.own_checked = Some(Instant::now());
-            if changed && space.note_overlaps() {
-                self.keep(host, space);
-            }
-            if changed || space.own_sent.is_none_or(|at| at.elapsed() >= self.pace.repeat) {
+        self.say_here();
+        self.ask_again();
+    }
+
+    /// Tell every workspace again and again that this computer is there, in the message an
+    /// earlier Argus knows too. The looker tells what changed, but it waits for git: in a large
+    /// repository for longer than the others wait until they call a member away.
+    fn say_here(&self) {
+        let mut st = self.state();
+        for space in st.spaces.values_mut().filter(|space| !space.rec.removed) {
+            if space.own_sent.is_none_or(|at| at.elapsed() >= self.pace.repeat) {
                 space.own_sent = Some(Instant::now());
                 self.broadcast(space, &Inner::presence_msg(space));
             }
@@ -833,7 +945,7 @@ impl Inner {
         }
     }
 
-    fn keep_member(&self, host: &dyn Host, space: &Space, member: &Fingerprint) {
+    pub(crate) fn keep_member(&self, host: &dyn Host, space: &Space, member: &Fingerprint) {
         let Some(rec) = space.members.get(member) else {
             return;
         };
@@ -886,7 +998,7 @@ impl Inner {
         let (done, kept): (Vec<Farewell>, Vec<Farewell>) = st.farewells.drain(..).partition(over);
         st.farewells = kept;
         for farewell in done {
-            if !st.spaces.contains_key(&farewell.workspace) {
+            if !st.spaces.get(&farewell.workspace).is_some_and(Space::is_in) {
                 self.link.drop_workspace(&farewell.workspace);
             }
         }
@@ -944,7 +1056,16 @@ impl Inner {
         if space.rec.removed || !known || member == space.me {
             return;
         }
+        if member == space.admin {
+            (space.not_known, space.knock) = (false, None);
+        }
         let live = space.live.entry(member).or_default();
+        // What it told on an earlier connection is over; what it tells on this one, through
+        // another workspace too, stays.
+        if !later || !live.connected {
+            live.told = Told::default();
+            live.places.clear();
+        }
         live.connected = true;
         live.heard = Some(Instant::now());
         live.answer = later;
@@ -958,6 +1079,35 @@ impl Inner {
         self.greet(space, member, moved);
     }
 
+    /// The computer of `member` does not know this one. When it is the admin's, this
+    /// computer was taken off the list while it was away. Nothing is lost here by that word,
+    /// but from now on the workspace's link asks to be let in, and one that was pasted a
+    /// moment ago ([`Inner::found_again`]) does so at once.
+    fn not_known(&self, member: Fingerprint) {
+        let mut st = self.state();
+        let mut knocks: Vec<(String, Knock)> = Vec::new();
+        let theirs = |space: &&mut Space| space.admin == member && !space.rec.removed;
+        for space in st.spaces.values_mut().filter(theirs) {
+            space.not_known = true;
+            if let Some(knock) = space.knock.take() {
+                knocks.push((space.rec.project_id.clone(), knock));
+            }
+        }
+        for (project_id, knock) in knocks {
+            if let Ok(id) = self.link.join(&knock.link, &knock.code, &knock.name) {
+                let (name, failed) = (knock.name, None);
+                st.pending.insert(
+                    id,
+                    Pending {
+                        project_id,
+                        name,
+                        failed,
+                    },
+                );
+            }
+        }
+    }
+
     /// What a member is told first: how far its posts are known here, the member list
     /// (from the admin; to everybody when the member `moved`), the branches this
     /// computer shares and its own state.
@@ -965,6 +1115,7 @@ impl Inner {
         let hello = Msg::Hello {
             w: space.id().to_string(),
             heads: space.rec.heads.clone(),
+            v: KNOWS,
         };
         let _ = self.link.send(&member, &hello);
         if space.is_admin() {
@@ -980,6 +1131,14 @@ impl Inner {
             let _ = self.link.send(&member, &Inner::shares_msg(space));
         }
         let _ = self.link.send(&member, &Inner::presence_msg(space));
+    }
+
+    /// The rest of [`Inner::greet`], for a member that said it knows these words.
+    fn greet_more(&self, space: &mut Space, member: Fingerprint) {
+        self.greet_repos(space, member);
+        self.greet_agents(space, member);
+        self.tell_places(space, Some(member), &[]);
+        self.greet_lanes(space, member);
     }
 
     /// [`Inner::meet`] for the members of `space` (all, or those in `only`) that the link
@@ -1000,7 +1159,9 @@ impl Inner {
             }
             if let Some(live) = space.live.get_mut(&member) {
                 live.connected = false;
+                live.told = Told::default();
             }
+            self.lanes_gone(space, member);
             if let Some(rec) = space.members.get_mut(&member) {
                 rec.last_seen = Some(host.now());
             }
@@ -1022,6 +1183,22 @@ impl Inner {
         };
         // Every message: is the sender a member of this workspace, and what may it do?
         let Some(sender) = space.members.get(&from) else {
+            // It was taken off this list while it was away, and is connected through another
+            // workspace: nothing else tells it. A list without it does, and names nobody
+            // but the admin.
+            if space.is_admin() && matches!(msg, Msg::Hello { .. }) {
+                let admin = WireMember {
+                    id: space.me.hex(),
+                    role: ADMIN.to_string(),
+                    ..WireMember::default()
+                };
+                let list = Msg::Members {
+                    w: space.id().to_string(),
+                    name: String::new(),
+                    members: vec![admin],
+                };
+                let _ = self.link.send(&from, &list);
+            }
             return;
         };
         if space.rec.removed || sender.left || from == space.me || !role_known(&sender.role) {
@@ -1037,7 +1214,7 @@ impl Inner {
             return;
         }
         match msg {
-            Msg::Hello { heads, .. } => self.on_hello(host, space, from, &heads),
+            Msg::Hello { heads, v, .. } => self.on_hello(host, space, from, &heads, v),
             Msg::Members { name, members, .. } => {
                 if from == space.admin && role == ADMIN {
                     self.on_members(host, space, &name, members);
@@ -1094,47 +1271,24 @@ impl Inner {
                 }
             }
             Msg::Bye { .. } => self.on_bye(host, space, from),
+            // A viewer changes nothing for the others and has nothing to tell.
+            _ if role == VIEWER => {}
+            Msg::Repos { list, here, .. } => self.on_repos(host, space, from, list, here),
+            Msg::Lanes { list, .. } => self.on_lanes(host, space, from, list),
+            Msg::Heads { rid, list, .. } => self.on_heads(host, space, from, rid, list),
+            Msg::Places {
+                rid,
+                worktrees,
+                running,
+                copies,
+                ..
+            } => self.on_places(host, space, from, rid, Local { worktrees, running }, copies),
+            Msg::Agent { told, .. } => self.on_agent(space, from, told),
+            Msg::Rules { rules, .. } => self.on_rules(host, space, from, rules),
         }
     }
 
-    /// Ask the members again whose answer to a question for their posts did not come.
-    fn ask_again(&self) {
-        let mut st = self.state();
-        for space in st.spaces.values_mut().filter(|space| !space.rec.removed) {
-            let late =
-                |live: &Live| live.connected && live.need && live.asked.is_none_or(|at| at.elapsed() >= ASK_AGAIN);
-            let whom: Vec<Fingerprint> = space
-                .live
-                .iter()
-                .filter(|(_, live)| late(live))
-                .map(|(id, _)| *id)
-                .collect();
-            for member in whom {
-                self.ask(space, member, 0);
-            }
-        }
-    }
-
-    /// Ask `member` for its posts after the newest one known here, up to `to`. Its answer
-    /// ends with `caught`; until then the question is asked again from time to time.
-    fn ask(&self, space: &mut Space, member: Fingerprint, to: u64) {
-        let known = space.rec.heads.get(&member.hex()).copied().unwrap_or(0);
-        let workspace = space.id().to_string();
-        let live = space.live.entry(member).or_default();
-        live.catch_to = live.catch_to.max(to);
-        live.need = true;
-        if live.asked.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
-            return;
-        }
-        live.asked = Some(Instant::now());
-        let want = Msg::Want {
-            w: workspace,
-            after: known,
-        };
-        let _ = self.link.send(&member, &want);
-    }
-
-    fn on_hello(&self, host: &dyn Host, space: &mut Space, from: Fingerprint, heads: &BTreeMap<String, u64>) {
+    fn on_hello(&self, host: &dyn Host, space: &mut Space, from: Fingerprint, heads: &BTreeMap<String, u64>, v: u32) {
         let theirs = heads.get(&from.hex()).copied().unwrap_or(0);
         let known = space.rec.heads.get(&from.hex()).copied().unwrap_or(0);
         if theirs > known && matches!(space.role_of(&from), PARTICIPANT | ADMIN) {
@@ -1144,9 +1298,24 @@ impl Inner {
         let live = space.live.entry(from).or_default();
         let (answer, told_before) = (std::mem::take(&mut live.answer), live.told_mine);
         live.told_mine |= may_post;
+        // It says which messages it knows. From now on it gets those of this version.
+        let first = live.told.v < KNOWS && v >= KNOWS;
+        live.told.v = v;
+        if v < KNOWS {
+            // Its user went back to an earlier Argus, which has no agent for this.
+            (live.agent, live.here) = (None, Vec::new());
+            live.places.clear();
+        }
+        if let Some(rec) = space.members.get_mut(&from).filter(|rec| rec.version != v) {
+            rec.version = v;
+            self.keep_member(host, space, &from);
+        }
         if answer {
             // It was told while it may not have had this workspace: once more, now that it has.
             self.greet(space, from, false);
+        }
+        if first || answer && v >= KNOWS {
+            self.greet_more(space, from);
         }
         // It knows a later post of this computer than this computer does (its records were
         // lost, or put back from a copy): no number is given out twice. Only a participant
@@ -1156,100 +1325,6 @@ impl Inner {
         let mine = space.rec.heads.get(&me).copied().unwrap_or(0);
         if may_post && !told_before && of_me > mine && of_me - mine <= 1_000_000 {
             space.rec.heads.insert(me, of_me);
-            self.keep(host, space);
-        }
-    }
-
-    fn on_post(&self, host: &dyn Host, space: &mut Space, from: Fingerprint, mut post: PostRec) {
-        let by_kind = match post.kind.as_str() {
-            "say" => "person",
-            "note" => "agent",
-            "started" | "done" | "shared" => "argus",
-            // Who came and who went is for the admin to say.
-            "joined" | "left" if from == space.admin => "argus",
-            _ => return,
-        };
-        if post.by != by_kind || post.n == 0 {
-            return;
-        }
-        post.agent = post
-            .agent
-            .filter(|agent| post.by == "agent" && matches!(agent.as_str(), "codex" | "claude"));
-        post.refs = clean_refs(std::mem::take(&mut post.refs));
-        post.text = match post.kind.as_str() {
-            // A fact of Argus holds no word its sender chose: its sentence is written
-            // here, from the checked numbers and names it points to, or it is dropped.
-            "started" | "done" | "shared" => match fact_text(&post.kind, &post.refs) {
-                Some(text) => text,
-                None => return,
-            },
-            _ => clean_text(&post.text),
-        };
-        if post.text.is_empty() || post.text.chars().count() > POST_CHARS {
-            return;
-        }
-        let rows = Rows(host.store());
-        let known = space.rec.heads.get(&post.author).copied().unwrap_or(0);
-        if post.n <= known && !matches!(rows.post(space.id(), &post.author, post.n), Ok(None)) {
-            return;
-        }
-        let now = Instant::now();
-        let live = space.live.entry(from).or_default();
-        // One of the posts that were missed here and asked for, or the next new one.
-        let missed = post.n <= known || post.n <= live.catch_to;
-        if !missed && post.n != known.saturating_add(1) {
-            // Posts between the last known one and this one never arrived: all of them are
-            // asked for, this one among them, so that an author's posts stay in order.
-            self.ask(space, from, post.n);
-            return;
-        }
-        let room = match missed {
-            true => live.catch.take(now),
-            false => live.bucket.take(now),
-        };
-        if !room {
-            return;
-        }
-        post.at = post.at.clamp(0, host.now() + 300);
-        post.name = space.name_of(&from);
-        if self.store_post(host, space, post, missed).is_err() {
-            complain("a post could not be stored");
-        }
-    }
-
-    fn on_want(&self, host: &dyn Host, space: &mut Space, from: Fingerprint, after: u64) {
-        let live = space.live.entry(from).or_default();
-        if !live.wants.take(Instant::now()) {
-            return;
-        }
-        let me = space.me.hex();
-        let Ok(posts) = Rows(host.store()).posts(space.id(), i64::MIN) else {
-            return;
-        };
-        let mut mine: Vec<&PostRec> = posts.iter().filter(|p| p.author == me && p.n > after).collect();
-        mine.sort_by_key(|post| post.n);
-        for post in mine {
-            if self.link.send(&from, &post_msg(space.id(), post)).is_err() {
-                return;
-            }
-        }
-        let caught = Msg::Caught {
-            w: space.id().to_string(),
-            head: space.rec.heads.get(&me).copied().unwrap_or(0),
-        };
-        let _ = self.link.send(&from, &caught);
-    }
-
-    /// The answer to a question for posts is complete: what did not come is not there any more.
-    fn on_caught(&self, host: &dyn Host, space: &mut Space, from: Fingerprint, head: u64) {
-        let Some(live) = space.live.get_mut(&from).filter(|live| live.need) else {
-            return;
-        };
-        live.need = false;
-        let known = space.rec.heads.get(&from.hex()).copied().unwrap_or(0);
-        live.catch_to = known.max(head);
-        if head > known {
-            space.rec.heads.insert(from.hex(), head);
             self.keep(host, space);
         }
     }
@@ -1286,6 +1361,7 @@ impl Inner {
                 seen: old.and_then(|m| m.seen.clone()),
                 last_seen: old.and_then(|m| m.last_seen),
                 left: false,
+                version: old.map_or(0, |m| m.version),
             };
             if next.insert(id, rec).is_some() {
                 return;
@@ -1302,6 +1378,7 @@ impl Inner {
             self.allow(space);
             return;
         };
+        let let_in = space.rec.role == VIEWER && me.role != VIEWER;
         space.rec.role = me.role.clone();
         let name = clean_line(name, NAME_CHARS);
         if !name.is_empty() {
@@ -1317,6 +1394,7 @@ impl Inner {
         for id in &dropped {
             let _ = rows.delete_member(space.id(), &id.hex());
             space.live.remove(id);
+            self.lanes_gone(space, *id);
             self.forget_shares(host, space, id);
         }
         // What a viewer shared is no longer on offer, and its work is not shown.
@@ -1327,9 +1405,7 @@ impl Inner {
             .collect();
         for id in &viewers {
             self.forget_shares(host, space, id);
-            if let Some(live) = space.live.get_mut(id) {
-                live.presence = None;
-            }
+            self.shows_nothing(space, id);
         }
         let records: Result<Vec<_>> = next.values().map(|m| member_record(space.id(), m, now)).collect();
         let stored = records.and_then(|mut records| {
@@ -1345,9 +1421,27 @@ impl Inner {
         self.allow(space);
         // No new connection comes for one that is connected through another workspace.
         self.meet_connected(host, space, Some(&fresh));
+        if let_in {
+            // As a viewer it told the others nothing of this.
+            space.own_sent = None;
+            for member in self.knowing(space) {
+                self.greet_more(space, member);
+            }
+        }
         if space.note_overlaps() {
             self.keep(host, space);
         }
+    }
+
+    /// `member` only reads from now on: nothing of its computer is shown any more.
+    pub(crate) fn shows_nothing(&self, space: &mut Space, member: &Fingerprint) {
+        if let Some(live) = space.live.get_mut(member) {
+            live.presence = None;
+            live.places.clear();
+            live.here = Vec::new();
+            live.agent = None;
+        }
+        self.lanes_gone(space, *member);
     }
 
     /// Drop what `member` shared: it is no longer there to give it.
@@ -1411,9 +1505,9 @@ impl Inner {
         }
         self.keep_member(host, space, &from);
         // Its limits stay: leaving and coming back gives no fresh ones.
+        self.shows_nothing(space, &from);
         if let Some(live) = space.live.get_mut(&from) {
             live.connected = false;
-            live.presence = None;
         }
         if from == space.admin {
             // Nobody can change the list from now on.
@@ -1427,8 +1521,11 @@ impl Inner {
     pub(crate) fn drop_member(&self, host: &dyn Host, space: &mut Space, member: &Fingerprint) {
         space.members.remove(member);
         space.live.remove(member);
+        self.lanes_gone(space, *member);
         let _ = Rows(host.store()).delete_member(space.id(), &member.hex());
         self.forget_shares(host, space, member);
+        // It was told "joined" once. When it asks again it is a newcomer.
+        self.link.forget_answer(space.id(), member);
         // The list without it, once to the member itself before the door closes: a
         // computer that stays connected through another workspace learns it from this.
         let list = self.members_msg(space);
@@ -1438,80 +1535,5 @@ impl Inner {
         if space.note_overlaps() {
             self.keep(host, space);
         }
-    }
-}
-
-pub(crate) fn post_msg(workspace: &str, post: &PostRec) -> Msg {
-    Msg::Post {
-        w: workspace.to_string(),
-        n: post.n,
-        at: post.at,
-        kind: post.kind.clone(),
-        text: post.text.clone(),
-        by: post.by.clone(),
-        agent: post.agent.clone(),
-        refs: post.refs.clone(),
-    }
-}
-
-/// The sentence of a fact of Argus (`started`, `done` or `shared`), made from what the
-/// post points to and from nothing else. The computer that posts a fact and every
-/// computer that gets it call this with the checked refs ([`clean_refs`]), so a fact
-/// reads the same everywhere and holds no word its sender chose. `None` when the refs do
-/// not suffice for the kind.
-pub(crate) fn fact_text(kind: &str, refs: &Refs) -> Option<String> {
-    let on = refs
-        .branch
-        .as_ref()
-        .map(|branch| format!(" on {branch}"))
-        .unwrap_or_default();
-    let files = |files: u32| match files {
-        1 => "1 file changed".to_string(),
-        n => format!("{n} files changed"),
-    };
-    let task = refs.task.zip(refs.of);
-    match kind {
-        "started" => {
-            let with = refs
-                .agent
-                .as_ref()
-                .map(|agent| format!(" with {agent}"))
-                .unwrap_or_default();
-            let task = task.map(|(n, of)| format!(", task {n} of {of}")).unwrap_or_default();
-            Some(format!("Started issue {}{on}{with}{task}.", refs.issue?))
-        }
-        "done" => {
-            let (issue, files) = (refs.issue?, files(refs.files?));
-            Some(match task {
-                Some((n, of)) => format!("Task {n} of {of} of issue {issue} is done{on}, {files}."),
-                None => format!("The run on issue {issue} is done{on}, {files}."),
-            })
-        }
-        "shared" => {
-            refs.shared.as_ref()?;
-            Some(format!(
-                "Shared the branch {}: {}.",
-                refs.branch.as_ref()?,
-                files(refs.files?)
-            ))
-        }
-        _ => None,
-    }
-}
-
-/// What a post points to, with everything dropped that is not what it should be.
-pub(crate) fn clean_refs(refs: Refs) -> Refs {
-    let shared = |id: &String| {
-        let hex = id.strip_prefix("s_").unwrap_or("");
-        hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit())
-    };
-    Refs {
-        branch: refs.branch.filter(|branch| check_branch(branch).is_ok()),
-        issue: refs.issue.filter(|issue| (0..=i64::from(u32::MAX)).contains(issue)),
-        task: refs.task.filter(|task| *task <= 10_000),
-        of: refs.of.filter(|of| *of <= 10_000),
-        files: refs.files.filter(|files| *files <= 1_000_000),
-        shared: refs.shared.filter(shared),
-        agent: refs.agent.filter(|agent| matches!(agent.as_str(), "codex" | "claude")),
     }
 }

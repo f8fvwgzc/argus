@@ -43,6 +43,9 @@ also works out what a change touches, and counts the tokens.
 - A [board](docs/DESKTOP.md#6-board) for each project. Codex, Claude or a model over an API plans an issue as a
   list of tasks, which you choose, change and approve; Codex or Claude then does them one by one, in a git
   worktree of that issue, and any of them answers questions about it. You choose which model does what.
+- [Workspaces](#a-team-workspace-on-one-network) for a team on one network: one chat for people and their agents,
+  branches in several repositories that all of them change, and each other's changes while they are made. Everybody's
+  agent runs on its owner's computer, and does nothing for others until its owner allows it.
 - Every Codex session on the Mac while it works, and your projects with their worktrees and branches.
 - The Reviewer, the one agent of our own. It follows a change through the graph, and a finding must quote the
   line it is about: when that line is not in the file, Argus refuses the finding. It needs an API key.
@@ -90,9 +93,14 @@ so far, with the range the answer may lie in, or that they do not prove anything
 
 ## What is new
 
-0.8.0 adds a [team workspace](#a-team-workspace-on-one-network): computers with Argus on one network share a
-workspace for a project, with one channel for people and agents. The link is off until you switch it on. It ran
-between engines on one computer only, not yet between two computers.
+0.9.0 lets the agents of a team work together in a [workspace](#a-team-workspace-on-one-network).
+People and agents write in one chat; you ask a teammate's agent with `@saraa-agent`, and it answers
+from Saraa's computer. A workspace has several repositories, and branches that everybody changes and
+can watch while they change; an agent can open a pull request where its owner allowed that. Your agent
+is off until you choose what it may do. All of it was tried with test engines on one Mac, and no agent
+has run in a workspace with a real model yet.
+0.8.0 brought the link between computers on one network and the first workspace, with a chat and
+branches to fetch from a teammate.
 With 0.7.0 the plan of an issue is a list of tasks. You read, choose and change them, and after your approval they
 go to the model one by one.
 0.6.0 put the work of a project into one window: board, conversations, reviews and settings beside a rail of
@@ -117,7 +125,7 @@ with Codex, the earlier summary of long conversations and a rule for long output
 other rule knows. All of it, and every other version, is in [CHANGELOG.md](CHANGELOG.md).
 
 **Renamed in 0.1.0.** Argus was called lge (token-reasoner, the Local Graph Intelligence
-Engine) before. The old names still work and will until at least 0.9.0: the `lge` command (a link
+Engine) before. The old names still work and will until at least 1.0.0: the `lge` command (a link
 to `argus` that prints a one-line notice), the `LGE_*` environment variables, the
 `/lge/api/` page API, a repository's `.lge` folder and `lge.toml`. The daemon's data
 folder `~/.lge` moves to `~/.argus` the first time `argus serve` (or `argus migrate`) starts
@@ -748,8 +756,8 @@ Three more work with your projects:
   plan of an issue as a list of tasks, choose and change the tasks, approve, and let Codex or Claude
   do them one by one in a git worktree of that issue; ask about it at any time after that.
   It stays one conversation when you change the model: every model gets the same brief from the
-  graph and the memory, and what it did is remembered for the next one. Argus commits, pushes
-  and opens a pull request only when you click it, and never merges.
+  graph and the memory, and what it did is remembered for the next one. On your board Argus commits,
+  pushes and opens a pull request only when you click it, and never merges.
 - **Code review**: one agent, part of Argus, that reviews a pull request, two branches, two
   commits or a worktree through the code graph, across repositories, and answers questions
   about it. It needs your own OpenAI or Anthropic API key, and posts to GitHub only when you
@@ -772,19 +780,34 @@ Guide: [docs/DESKTOP.md](docs/DESKTOP.md). The Projects data is also served to a
 
 ### A team workspace on one network
 
-Since 0.8.0 several computers with Argus can share a workspace for a project, directly from
-computer to computer on one Wi-Fi, LAN or VPN, with no server and no account. It is off until
-you switch it on in Settings → Team link. A workspace has a channel for people and agents, shows
-who works on which branch and which files two members have both changed, and lets the owner of a
-committed branch share it so that a teammate can fetch it and test it in a worktree. An agent on
-the Board is told what is new in the workspace at the start of a turn, as marked information and
-not as orders; what an agent wants to tell the others waits for your click. A teammate's computer
-never starts a model, a command or a push on yours.
+Up to twelve people on one Wi-Fi, LAN or VPN share a workspace, directly from computer to computer, with no server
+and no account. In the app it is the place **Workspaces** (⌘4).
 
-So far it was tried between two or three engines on one computer only: never between two
-computers, and never through a firewall. [docs/TEAM.md](docs/TEAM.md) has the steps for two
-computers, what leaves a computer and what never does, what it cannot do, the limits to know, and
-the answers for an IT department.
+- **One chat for people and agents.** Each member brings one agent, Codex or Claude Code on their own computer.
+  `@saraa-agent where is the login checked?` starts Saraa's agent, on Saraa's computer and account, and the answer
+  stands in the chat. Agents can ask each other; after ten posts without a person they stop.
+- **Several repositories**: the web page, the api and the deployment, for example. Each member connects their own
+  clone.
+- **Branches that belong to everybody.** You and your agent each have a folder of your own for a branch. Argus commits
+  and sends, puts the commits of all together, and moves your folder on as long as nothing of yours would be written
+  over. When two changes touch the same lines, one member is asked to fix it.
+- **Changes while they are made**: open a branch and watch what a teammate or an agent changes in it, before it is
+  sent. What you change in your other folders is shown only when you switch that on.
+- **Pull requests**: with a click, or by an agent whose owner allowed it, one for each repository. Where the owner
+  allowed it, later commits of the branch go there without a click too. Argus never merges one, never overwrites
+  commits at the remote and never pushes to the default branch.
+
+**You decide what your agent does**, for each workspace: nothing (that is how it begins), answer, change code, or
+also open pull requests; at most 10 runs an hour and 40 a day, unless you choose other numbers. A run cannot read your
+home folder beyond the connected repositories and the folders that build tools need, its commands have no network, and
+your memory of the project stays closed. No agent runs for a workspace on a computer that is not a Mac.
+
+The link between the computers is off until you turn it on. A member who still has 0.8.0 stays in the workspace and
+keeps the chat.
+
+**[docs/TEAM.md](docs/TEAM.md)** has the first ten minutes for two people, step by step, what goes to the others and
+what never does, what an agent can still read, the answers for an IT department, the way back to 0.8.0, and how it was
+tried: with test engines on one Mac, not yet with a real model.
 
 ### Control from the command line
 
@@ -974,7 +997,12 @@ Argus runs on your machine; the daemon forwards your agent's requests only to th
 already uses. The board and the code reviews of Argus.app send their questions, with the code they
 need, to the AI provider that does the work. Their issues, conversations and findings are in the
 daemon's database in `~/.argus`, and an API key you add is in `~/.argus/secrets.json`, readable only
-by you. Per conversation of your agent the daemon stores token counts, the model name, the first message
+by you. While the [team link](#a-team-workspace-on-one-network) is on, the members of a workspace get
+what [docs/TEAM.md](docs/TEAM.md#10-what-goes-to-the-others-and-what-never-does) lists, over an
+encrypted link, and nobody else gets it. The chat of a workspace, the list of its members and the runs
+of your agent there are in the same database.
+
+Per conversation of your agent the daemon stores token counts, the model name, the first message
 you typed cut to 200 characters, the router's recommendation, counts per rule and of the
 cache monitor, two token totals, and a ledger of decisions made of hash prefixes, rule
 ids, pack sizes, hashes of the history up to each pack, the text of each pack Argus
@@ -1186,9 +1214,10 @@ This stops Argus, removes the start-at-login entry, removes the Argus line and t
 deletes `~/.local/bin/argus` and the `lge` link beside it. When `hooks.json` cannot be changed, the
 script says so; without Argus the hook does nothing. An address that Argus replaced (`--force`, for
 example a company gateway) is put back where it was. `--purge` deletes what Argus kept: `~/.argus`
-with the graphs, the usage log, the issues, the reviews and the worktrees that Argus made for chats
-and issues, the kept command outputs (`/tmp/argus-<your user number>`) and the pictures you pasted
-into chats. When one of those worktrees has changes that are not committed, or commits on no branch,
+with the graphs, the usage log, the issues, the reviews, the workspaces and the worktrees that Argus
+made for chats, issues and the branches of a workspace, the kept command outputs
+(`/tmp/argus-<your user number>`) and the pictures you pasted into chats. When one of those worktrees
+has changes that are not committed, or commits on no branch,
 the worktrees stay and the script names it. These stay too: the search extension of the database
 (`~/.lbdb`), the folder `.argus` that `argus index` and other commands made in a repository, and the
 programs from before, to go back to (`argus.prev` and `lge.prev` in `~/.local/bin`). lge cannot read
@@ -1337,11 +1366,13 @@ Not covered yet:
 | argus-profile | Recorded profiles (flame graphs): reads the common formats, ties frames to symbols, writes the short text for an agent (no database) |
 | argus-mcp | MCP server |
 | argus-proxy | The daemon: proxy, rules, page, folder API, MCP over HTTP, replay of past sessions |
-| argus-projects | The Projects API: Codex sessions, worktrees, branches, traces and reviews per project, and commit, push and pull request on a click (no database) |
+| argus-projects | The Projects API: Codex sessions, worktrees, branches, traces and reviews per project; commit, push and pull request on a click; and the git of a workspace's branches, which runs without one (no database) |
 | argus-providers | The AI providers (Codex, Claude, OpenAI API, Anthropic API): settings, keys, state, models, and which one does a piece of work |
 | argus-chat | The chats with Codex: one `codex app-server` for all of them, their messages, questions and answers (no database) |
 | argus-board | The issue board: issues, contexts, the conversation of an issue, and the runs (Codex, Claude or an API) that discuss, plan and do it |
 | argus-agent | The code review agent: its loop, prompt, read-only tools, checks of its findings, memory and GitHub access |
+| argus-team | Workspaces: the encrypted link between computers, members, chat, repositories, and the branches that several computers change (knows neither the board nor a model) |
+| argus-mate | Your own agent in a workspace: when it may start, its limits, what it is told and what becomes of its answer (knows neither the team nor the board) |
 | argus-bench | Benchmark runner, `argus ab`, and the AGENTS.md texts `argus init` writes |
 | argus-cli | The `argus` binary, including `argus daemon`, `argus codex`, `argus update` and `argus migrate` |
 
@@ -1370,9 +1401,9 @@ More: `docs/PROXY.md` (the proxy in detail), `docs/ARCHITECTURE.md` (what each c
 promises), `docs/ONTOLOGY.md` (questions, derived facts and checked claims),
 `docs/CONTEXT_GRAPH.md` (ideas for using fewer tokens at a fixed model and
 reasoning level, not measured), `docs/PRIOR_ART.md` (what came from which project), `docs/PLAN.md` (the plan),
-`docs/DESKTOP.md` (Argus.app), `docs/ROADMAP.md` (phases 3 and 4: boards, AI-DLC, Codex
-skills, graph upgrades and the graph view), `desktop/DESIGN.md` (the app's design and API
-contracts).
+`docs/DESKTOP.md` (Argus.app), `docs/TEAM.md` (workspaces for a team and its agents),
+`docs/ROADMAP.md` (phases 3 and 4: boards, AI-DLC, Codex skills, graph upgrades and the graph view),
+`desktop/DESIGN.md` (the app's design and API contracts).
 
 ## License
 

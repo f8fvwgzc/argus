@@ -3,6 +3,7 @@
 
 use crate::events::Event;
 use crate::model::Mode;
+use crate::visit::closed::Closed;
 use crate::{claude, codex};
 use argus_core::process::own_group;
 use argus_core::terminal::{start_in, Variables};
@@ -14,6 +15,8 @@ use std::process::{Command, Stdio};
 
 /// The name Argus's MCP server has in a CLI, and so a part of its tools' names.
 pub(crate) const GRAPH: &str = "local_graph";
+/// Its tools for the facts that the developer's agents learned.
+pub(crate) const MEMORY: [&str; 2] = ["recall_memory", "retain_memory"];
 
 /// What a run of a CLI is started with.
 pub(crate) struct Start {
@@ -40,6 +43,33 @@ pub(crate) struct Start {
     /// Settings for Codex, as keys and values of its config.
     pub options: Vec<(String, Value)>,
     pub prompt: String,
+    /// What it can reach, when nobody sits beside it. The runs of the board have none:
+    /// they go by the sandbox of their mode.
+    pub fence: Option<Fence>,
+}
+
+/// What a turn for a team's workspace can reach (`visit`): others wrote a part of what it
+/// is told, so the developer's own files are closed to it, and not only to its writing.
+/// No path has a symbolic link but for that of the graph.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Fence {
+    /// The repository the graph tools answer for.
+    pub graph: PathBuf,
+    /// Folders it may read besides the one it works in.
+    pub read: Vec<PathBuf>,
+    /// Where it may change files; nowhere when it only reads.
+    pub write: Vec<PathBuf>,
+    /// Where git keeps the commits of all these folders. It only reads there.
+    pub git: Vec<PathBuf>,
+    pub closed: Closed,
+    /// All of `closed` path by path, for a CLI that cannot close a folder as a whole.
+    pub entries: Vec<PathBuf>,
+    /// The folder of the system for temporary files.
+    pub temp: Option<PathBuf>,
+    /// The tool servers of the developer's own settings. None of them starts.
+    pub servers: Vec<String>,
+    /// The variables it gets besides those of the terminal.
+    pub env: Vec<(&'static str, OsString)>,
 }
 
 /// Where the CLIs differ.
@@ -53,7 +83,7 @@ pub(crate) struct Dialect {
     pub signed_out: &'static [&'static str],
     /// The variable with an API key, which it prefers to the sign-in.
     pub key: &'static str,
-    /// The variables a run of it needs.
+    /// The variables a run of it needs that has no fence.
     pub env: &'static [(&'static str, &'static str)],
     /// Its tokens are those of the whole thread so far, not of the run.
     pub counts_thread: bool,
@@ -80,10 +110,13 @@ impl Start {
         command
             .args((dialect.args)(self))
             .current_dir(&self.dir)
-            .envs(dialect.env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        match &self.fence {
+            Some(fence) => command.envs(fence.env.iter().map(|(name, value)| (name, value))),
+            None => command.envs(dialect.env.iter().copied()),
+        };
         match &self.cli.key {
             Some((name, key)) => command.env(name, key.expose()),
             // One the daemon has for an API is not for a run with the sign-in.
@@ -94,10 +127,21 @@ impl Start {
     }
 
     /// Where the graph tools of this run are. The folder is named, as a CLI does
-    /// not say which one it works in.
+    /// not say which one it works in. A turn for a workspace can have several: each
+    /// further one is named too, and a path in it decides. Its memory is closed.
     pub(crate) fn graph_url(&self) -> Option<String> {
-        let folder = encoded(&self.dir.to_string_lossy());
-        self.mcp_url.as_ref().map(|url| format!("{url}?repo={folder}"))
+        let url = self.mcp_url.as_ref()?;
+        let named = |folder: &Path| encoded(&folder.to_string_lossy());
+        let Some(fence) = &self.fence else {
+            return Some(format!("{url}?repo={}", named(&self.dir)));
+        };
+        let mut url = format!("{url}?repo={}", named(&fence.graph));
+        for folder in fence.write.iter().chain(&fence.read) {
+            if *folder != fence.graph {
+                url.push_str(&format!("&also={}", named(folder)));
+            }
+        }
+        Some(url + "&memory=off")
     }
 
     /// `text` without the key this run was given: a command it runs can print it.
@@ -143,6 +187,7 @@ pub(crate) fn example(provider: ProviderId, mode: Mode, thread: Option<&str>) ->
         mcp_url: None,
         options: Vec::new(),
         prompt: String::new(),
+        fence: None,
     }
 }
 
@@ -158,6 +203,20 @@ mod tests {
         start.mcp_url = Some("http://127.0.0.1:1/mcp".into());
         start.dir = "/w t/ü&\"b\"#1".into();
         let url = "http://127.0.0.1:1/mcp?repo=/w%20t/%C3%BC%26%22b%22%231";
+        assert_eq!(start.graph_url().as_deref(), Some(url));
+    }
+
+    #[test]
+    fn each_folder_of_a_turn_for_a_workspace_is_part_of_its_address_once() {
+        let mut start = example(ProviderId::Codex, Mode::Work, None);
+        start.mcp_url = Some("http://127.0.0.1:1/mcp".into());
+        start.fence = Some(Fence {
+            graph: "/w/shop".into(),
+            write: vec!["/w/shop".into(), "/w/pay&repo=x".into()],
+            read: vec!["/h/api docs".into()],
+            ..Fence::default()
+        });
+        let url = "http://127.0.0.1:1/mcp?repo=/w/shop&also=/w/pay%26repo%3Dx&also=/h/api%20docs&memory=off";
         assert_eq!(start.graph_url().as_deref(), Some(url));
     }
 

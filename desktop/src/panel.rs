@@ -1,8 +1,9 @@
 //! The menu-bar panel: a 360 px `WindowKind::PopUp` (a non-activating `NSPanel`) right under
 //! the status item, like JetBrains Toolbox. It shows the proxy pill with Start/Stop, the
-//! net tokens kept out of requests today, the chat that waits for an answer, the most recent
-//! projects with state dots, "Open Argus", the update badge and a "…" menu with Quit. It closes when
-//! it loses focus.
+//! net tokens kept out of requests today, the chat that waits for an answer, what waits in the
+//! workspaces, the agents that work for one (with Stop, so that it is there without the window),
+//! the most recent projects with state dots, "Open Argus", the update badge and a "…" menu with
+//! Quit. It closes when it loses focus.
 //!
 //! Positioning: gpui places a window by its top-left corner relative to the top-left of the
 //! display given by `display_id` (`setFrameTopLeftPoint`), so the status item's frame is
@@ -22,16 +23,18 @@ use gpui_component::menu::DropdownMenu as _;
 use gpui_component::{Disableable as _, Icon, Root, Sizable as _, h_flex, v_flex};
 
 use crate::api::models::SessionRow;
+use crate::api::team::JoinRequest;
 use crate::app::{OpenArgus, OpenSettings, Quit};
 use crate::cli::DaemonAction;
 use crate::log::{debug, info};
-use crate::state::{AppState, Connection, SettingsPage};
+use crate::state::{AppState, Connection, Rail, SettingsPage, WorkspacePart};
 use crate::theme::{self, Palette};
 use crate::tray::Anchor;
 use crate::ui::chats::data::ChatData;
 use crate::ui::chats::words;
 use crate::ui::icons;
-use crate::ui::projects::style;
+use crate::ui::projects::{fixtures, style};
+use crate::ui::team;
 use crate::ui::widgets::{self, DotState};
 
 /// Panel width.
@@ -40,9 +43,17 @@ pub const WIDTH: f32 = 360.;
 pub const HEIGHT: f32 = 380.;
 /// Gap between the menu bar and the panel.
 const GAP: f32 = 4.;
-/// Projects listed, and how many fit under a chat that waits.
-const TOP_PROJECTS: usize = 5;
-const PROJECTS_UNDER_A_CHAT: usize = 3;
+
+/// How many projects are listed under the rows of what waits for the user: the panel has one
+/// height, and a row that waits takes the room of a project, the first one also a gap.
+fn top_projects(waiting: usize) -> usize {
+    match waiting {
+        0 => 5,
+        1 => 3,
+        _ => 2,
+    }
+}
+
 /// A toggle this soon after the panel closed itself is the click that closed it.
 const REOPEN_GUARD: Duration = Duration::from_millis(250);
 
@@ -172,6 +183,13 @@ fn open(anchor: Anchor, state: Entity<AppState>, cx: &mut App) {
 pub struct PanelView {
     state: Entity<AppState>,
     chats: Entity<ChatData>,
+    /// Who waits to be let into a workspace, by name. How many do is in the status; the names are
+    /// asked for once, while the panel is open and there is somebody.
+    joins: Vec<JoinRequest>,
+    /// How many there were when the names were asked for.
+    asked_for: i64,
+    /// The agents were told to stop; the status says it a moment later.
+    stopping: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -180,7 +198,10 @@ impl PanelView {
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let chats = crate::app::chats(cx);
         let subscriptions = vec![
-            cx.observe(&state, |_, _, cx| cx.notify()),
+            cx.observe(&state, |this, _, cx| {
+                this.ask_for_names(cx);
+                cx.notify();
+            }),
             cx.observe(&chats, |_, _, cx| cx.notify()),
             cx.observe_window_appearance(window, |_, _, cx| theme::sync(cx)),
             cx.observe_window_activation(window, |_, window, cx| {
@@ -195,11 +216,135 @@ impl PanelView {
                 }
             }),
         ];
-        Self {
+        let mut view = Self {
             state,
             chats,
+            joins: Vec::new(),
+            asked_for: 0,
+            stopping: false,
             _subscriptions: subscriptions,
+        };
+        view.ask_for_names(cx);
+        view
+    }
+
+    /// How many computers wait to be let into a workspace, as the status says.
+    fn joins_counted(&self, cx: &App) -> i64 {
+        let state = self.state.read(cx);
+        let team = state.status.as_ref().and_then(|status| status.team.as_ref());
+        match team {
+            Some(team) => team.joins,
+            // The samples have a link and no status.
+            None if fixtures::enabled() => 1,
+            None => 0,
         }
+    }
+
+    /// Asks for the names of those who wait when their number is another one than before. With
+    /// nobody waiting nothing is asked: the first question about the team link makes the engine
+    /// write its device key, which is not the panel's to cause.
+    fn ask_for_names(&mut self, cx: &mut Context<Self>) {
+        let counted = self.joins_counted(cx);
+        if counted == self.asked_for {
+            return;
+        }
+        self.asked_for = counted;
+        if counted <= 0 {
+            self.joins.clear();
+            return;
+        }
+        let link = self.state.read(cx).call(cx, team::calls::link);
+        cx.spawn(async move |this, cx| {
+            // Without an answer the row counts them.
+            let joins = link.await.map(|link| link.joins).unwrap_or_default();
+            this.update(cx, |this, cx| {
+                if this.asked_for > 0 {
+                    this.joins = joins;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// What waits in the workspaces. While that is only somebody who wants in, a click opens the
+    /// workspace, where the request stands with "Admit" and "Refuse".
+    fn asked(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let p = theme::palette(cx);
+        let state = self.state.read(cx);
+        let status = state.status.as_ref().and_then(|status| status.team.as_ref());
+        let counted = match fixtures::enabled() {
+            true => self.joins.len() as i64,
+            false => self.joins_counted(cx),
+        };
+        // The samples have no status: there only the requests count.
+        let waits = team::words::waits(status, &state.prefs.team_seen).max(counted);
+        let row = Row {
+            id: "panel-joins".into(),
+            icon: icons::users(),
+            name: team::words::waits_words(waits, &self.joins, counted)?.into(),
+            note: if waits == counted { "" } else { "Workspaces" }.into(),
+            dot: DotState::NeedsYou,
+        };
+        let only_joins = waits == counted;
+        let workspace = self
+            .joins
+            .first()
+            .filter(|_| only_joins)
+            .map(|join| join.workspace.clone());
+        let state = self.state.clone();
+        let row = row.build(&p, move |cx| {
+            state.update(cx, |state, cx| match &workspace {
+                Some(id) => state.open_workspace(id.clone(), WorkspacePart::Chat, cx),
+                None => state.select_rail(Rail::Workspaces, cx),
+            })
+        });
+        Some(row.into_any_element())
+    }
+
+    /// The agents of this computer that work for a workspace, and the way to stop them all.
+    fn at_work(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let p = theme::palette(cx);
+        let state = self.state.read(cx);
+        let team = state.status.as_ref().and_then(|status| status.team.as_ref());
+        let words = team::words::agents_at_work(team.map_or(0, |team| team.working))?;
+        let stop = Button::new("panel-agents-stop")
+            .ghost()
+            .xsmall()
+            .rounded(theme::RADIUS_BUTTON)
+            .label("Stop")
+            .loading(self.stopping)
+            .disabled(self.stopping)
+            .on_click(cx.listener(|this, _, _, cx| this.stop_agents(cx)));
+        Some(
+            h_flex()
+                .h(px(28.))
+                .gap(theme::ICON_GAP)
+                .child(icons::bot().size(px(14.)).flex_none().text_color(p.dim))
+                .child(div().flex_1().min_w_0().truncate().child(words))
+                .child(stop)
+                .child(widgets::state_dot("panel-agents-dot", DotState::Working, &p))
+                .into_any_element(),
+        )
+    }
+
+    fn stop_agents(&mut self, cx: &mut Context<Self>) {
+        self.stopping = true;
+        cx.notify();
+        let stop = self.state.read(cx).call(cx, team::calls::stop_agents);
+        let state = self.state.clone();
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = stop.await {
+                state.update(cx, |state, cx| state.say(error.to_string(), widgets::Tone::Bad, cx));
+            }
+            this.update(cx, |this, cx| {
+                this.stopping = false;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn header(&self, cx: &Context<Self>) -> AnyElement {
@@ -455,12 +600,9 @@ impl Render for PanelView {
         let p = theme::palette(cx);
         let header = self.header(cx);
         let today = self.today(cx);
-        let waiting = self.waiting(cx);
-        let top = match waiting {
-            Some(_) => PROJECTS_UNDER_A_CHAT,
-            None => TOP_PROJECTS,
-        };
-        let projects = self.projects(top, cx);
+        let waiting = [self.waiting(cx), self.asked(cx), self.at_work(cx)];
+        let waiting: Vec<AnyElement> = waiting.into_iter().flatten().collect();
+        let projects = self.projects(top_projects(waiting.len()), cx);
         let footer = self.footer(cx);
         v_flex()
             .size_full()
@@ -478,7 +620,7 @@ impl Render for PanelView {
                     .p(theme::LG)
                     .child(header)
                     .child(today)
-                    .children(waiting)
+                    .children((!waiting.is_empty()).then(|| v_flex().gap(px(1.)).children(waiting)))
                     .child(projects),
             )
             .child(footer)
@@ -503,6 +645,11 @@ mod tests {
         let (net, _) = net_saved(sessions[1..2].iter());
         assert_eq!(saved_words(net), ("1.8K".into(), "Added in today's sessions"));
         assert_eq!(saved_words(0), ("0".into(), "Saved in today's sessions"));
+    }
+
+    #[test]
+    fn the_projects_give_way_to_what_waits_for_the_user() {
+        assert_eq!([0, 1, 2, 3].map(top_projects), [5, 3, 2, 2]);
     }
 
     #[test]

@@ -20,6 +20,7 @@ use crate::command::{
 };
 use crate::responses::{in_plan_mode, Ran, Usage};
 use crate::session::{without_context_tags, Graph, Options};
+use argus_core::inside::read_inside;
 use argus_core::names::Marker;
 use argus_core::schema::Schema;
 use argus_core::{content_hash, file_id, kind, NodeLabel, NodeRec};
@@ -988,7 +989,7 @@ fn work_before(memory: &Memory, graph: Option<&Graph>, until: Instant) -> Work {
             .root
             .as_ref()
             .filter(|_| Instant::now() < until)
-            .and_then(|root| std::fs::read(root.join(&file.path)).ok());
+            .and_then(|root| read_inside(root, &file.path).ok());
         let text = text.as_deref().map(String::from_utf8_lossy).unwrap_or_default();
         let there: HashSet<&str> = text.lines().filter_map(telling).collect();
         let stands = |line: &&String| there.contains(line.as_str());
@@ -1413,7 +1414,7 @@ fn changed_so_far(work: &Work, entries: &[Entry]) -> Vec<Changed> {
 /// A file as it is now, and whether that is what the graph has read of it;
 /// `None` when the graph has nothing of it.
 fn as_it_is(graph: &Graph, path: &str) -> (Vec<u8>, Option<bool>) {
-    let on_disk = std::fs::read(graph.root.join(path)).unwrap_or_default();
+    let on_disk = read_inside(graph.root, path).unwrap_or_default();
     let info = graph.store.file_info(path).ok().flatten();
     let is_read = info.map(|info| info.content_hash == content_hash(&on_disk));
     (on_disk, is_read)

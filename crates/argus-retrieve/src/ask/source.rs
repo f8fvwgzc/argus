@@ -6,9 +6,11 @@
 //! names the thing is either explained by the graph or shown as not known.
 
 use super::forms::Access;
+use argus_core::inside::open_inside;
 use argus_core::lang;
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::io::Read as _;
 use std::path::Path;
 use std::time::Instant;
 
@@ -127,6 +129,15 @@ fn read_lines(root: &Path, files: &[String], words: &[&str], tables: bool, until
     all
 }
 
+/// `None` for a file that is too large to be source, too.
+fn bytes_of(root: &Path, path: &str) -> Option<Vec<u8>> {
+    let mut file = open_inside(root, path).ok()?;
+    let length = file.metadata().ok()?.len();
+    let mut bytes = Vec::new();
+    (length <= MAX_BYTES).then(|| file.read_to_end(&mut bytes).ok())??;
+    Some(bytes)
+}
+
 fn read_part(root: &Path, files: &[String], words: &[&str], tables: bool, until: Option<Instant>) -> Vec<Read> {
     let mut hits: Vec<Vec<Hit>> = words.iter().map(|_| Vec::new()).collect();
     let mut in_long_line = vec![false; words.len()];
@@ -136,12 +147,8 @@ fn read_part(root: &Path, files: &[String], words: &[&str], tables: bool, until:
             complete = false;
             break;
         }
-        let full = root.join(path);
         // Gone since it was indexed, or not a file to read: nothing to find.
-        let readable = std::fs::metadata(&full).is_ok_and(|m| m.is_file() && m.len() <= MAX_BYTES);
-        let Some(bytes) = readable.then(|| std::fs::read(&full).ok()).flatten() else {
-            continue;
-        };
+        let Some(bytes) = bytes_of(root, path) else { continue };
         let text = String::from_utf8_lossy(&bytes);
         let named: Vec<bool> = words.iter().map(|w| !w.is_empty() && text.contains(w)).collect();
         let late = tables && may_ask_a_table(&text);

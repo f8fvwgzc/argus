@@ -11,6 +11,7 @@
 use crate::definitions::{self, Lines};
 use crate::same::node_of;
 use anyhow::Result;
+use argus_core::inside::read_inside;
 use argus_core::{content_hash, FileInfo, NodeRec, SymbolRec};
 use argus_index::withhold;
 use argus_store::GraphStore;
@@ -44,9 +45,10 @@ struct Definition {
 }
 
 impl FileNow {
-    /// `None` when there is no such file any more, or when it cannot be read.
+    /// `None` when there is no such file any more, or when it cannot be read. One that a link
+    /// leads to out of `root` is none of it.
     pub fn read(store: &dyn GraphStore, root: &Path, path: &str) -> Result<Option<FileNow>> {
-        let Ok(bytes) = std::fs::read(root.join(path)) else {
+        let Ok(bytes) = read_inside(root, path) else {
             return Ok(None);
         };
         Ok(Some(FileNow {

@@ -11,6 +11,7 @@
 use crate::agents;
 use crate::git::{self, Filters};
 use anyhow::{anyhow, Result};
+use argus_core::process::scratch_dir;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -21,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// More dirty files than this and no snapshot is made.
-const MAX_SNAPSHOT_FILES: usize = 5000;
+pub(crate) const MAX_SNAPSHOT_FILES: usize = 5000;
 /// Commits listed between base and head.
 const MAX_COMMITS: usize = 500;
 /// Lines of one file's diff before it is cut.
@@ -88,22 +89,36 @@ impl Review {
 }
 
 /// A unique temporary index file, also for two callers in the same instant.
-fn temp_index() -> PathBuf {
+pub(crate) fn temp_index() -> PathBuf {
     static MADE: AtomicU64 = AtomicU64::new(0);
     let n = MADE.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    std::env::temp_dir().join(format!("argus-review-{}-{nanos}-{n}.index", std::process::id()))
+    scratch_dir().join(format!("argus-review-{}-{nanos}-{n}.index", std::process::id()))
+}
+
+/// Copy an index with the time it was written. Git goes by that: a file of the same second or
+/// a later one it reads again, and one that seems older it takes for unchanged.
+pub(crate) fn copy_index(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::copy(from, to)?;
+    let written = from.metadata()?.modified()?;
+    File::options().write(true).open(to)?.set_modified(written)
 }
 
 /// The path of an entry of `git status --porcelain=v1 -z`: `XY <path>`.
-fn path_of(entry: &[u8]) -> &[u8] {
+pub(crate) fn path_of(entry: &[u8]) -> &[u8] {
     entry.get(3..).unwrap_or_default()
 }
 
+/// Whether an entry is a repository that only lies in the folder. Git goes into every other
+/// new folder.
+pub(crate) fn is_nested(entry: &[u8]) -> bool {
+    entry.starts_with(b"??") && entry.ends_with(b"/")
+}
+
 /// A changed file that is listed and not read.
-fn unread(entry: &[u8]) -> FileRow {
+pub(crate) fn unread(entry: &[u8]) -> FileRow {
     let status = match entry {
         [b'?' | b'A', ..] => "A",
         [b'D', ..] | [_, b'D', ..] => "D",
@@ -155,6 +170,22 @@ fn in_known_folders(entry: &[u8], folders: &HashMap<Vec<u8>, &[u8]>) -> Vec<u8> 
     entry
 }
 
+/// Every change of the worktree against its index, or the one `env` names, and of that index
+/// against the last commit: what `git status --porcelain=v1 -z` lists, to be split at the NUL
+/// characters. None of `filters` is started, and no git in a submodule.
+pub(crate) fn entries(wt: &Path, filters: &Filters, env: &[(&str, &OsStr)], limit: Duration) -> Result<Vec<u8>> {
+    let status = [
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--no-renames",
+        "--untracked-files=all",
+        "--ignore-submodules=dirty",
+    ];
+    let status = [filters.settings(), status.to_vec()].concat();
+    git::output_from(wt, &status, env, Stdio::null(), limit)?.good(&status)
+}
+
 /// Put every change of the worktree into its index, or the one `env` names, as
 /// `git add -A` does. Not with that: it starts git inside submodules (see
 /// [`git::status`]). It also takes the repositories that only lie in the folder:
@@ -168,19 +199,21 @@ fn in_known_folders(entry: &[u8], folders: &HashMap<Vec<u8>, &[u8]>) -> Vec<u8> 
 /// out and returned: git-crypt is one, and what it hides must not get into the
 /// repository as it is.
 pub(crate) fn stage(wt: &Path, filters: &Filters, env: &[(&str, &OsStr)], limit: Duration) -> Result<Vec<FileRow>> {
+    let changed = entries(wt, filters, env, limit)?;
+    let entries = changed.split(|b| *b == 0);
+    let entries = entries.filter(|entry| !path_of(entry).is_empty() && !is_nested(entry));
+    stage_some(wt, entries.collect(), filters, env, limit)
+}
+
+/// The same with some of the changes that [`entries`] lists.
+pub(crate) fn stage_some(
+    wt: &Path,
+    mut entries: Vec<&[u8]>,
+    filters: &Filters,
+    env: &[(&str, &OsStr)],
+    limit: Duration,
+) -> Result<Vec<FileRow>> {
     let with = |args: &[&'static str]| [filters.settings(), args.to_vec()].concat();
-    let status = with(&[
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--no-renames",
-        "--untracked-files=all",
-        "--ignore-submodules=dirty",
-    ]);
-    let changed = git::output_from(wt, &status, env, Stdio::null(), limit)?.good(&status)?;
-    let entries = changed.split(|b| *b == 0).filter(|entry| !path_of(entry).is_empty());
-    let nested = |entry: &&[u8]| entry.starts_with(b"??") && entry.ends_with(b"/");
-    let mut entries: Vec<&[u8]> = entries.filter(|entry| !nested(entry)).collect();
     let mut left_out = Vec::new();
     let list = temp_index().with_extension("paths");
     let tell = |args: &[&str], entries: &[&[u8]]| -> Result<Vec<u8>> {
@@ -203,10 +236,11 @@ pub(crate) fn stage(wt: &Path, filters: &Filters, env: &[(&str, &OsStr)], limit:
         // deleted file was. Of a conflict the letters say nothing about the disk.
         let gone = |entry: &&[u8]| entry[1] == b'D' && !matches!(entry[0], b'U' | b'D');
         let (gone, here): (Vec<_>, Vec<_>) = entries.iter().partition(|entry| gone(entry));
-        tell(&["update-index", "--force-remove", "-z", "--stdin"], &gone)?;
+        // To write an index git reads the files again that changed a moment ago, whichever they are.
+        tell(&with(&["update-index", "--force-remove", "-z", "--stdin"]), &gone)?;
         let mut here: Vec<Vec<u8>> = here.into_iter().map(<[u8]>::to_vec).collect();
         let is_new = |entry: &[u8]| entry.starts_with(b"??") && entry.contains(&b'/');
-        if here.iter().any(|entry| is_new(entry)) && git::ignores_case(wt) {
+        if here.iter().any(|entry| is_new(entry)) && git::ignores_case(wt, env) {
             let listed = git::output_from(wt, &["ls-files", "-z"], env, Stdio::null(), limit)?.good(&["ls-files"])?;
             let folders = folders_of(&listed);
             for entry in here.iter_mut().filter(|entry| is_new(entry)) {
@@ -231,7 +265,7 @@ fn snapshot_tree(wt: &Path) -> Result<(String, Vec<FileRow>)> {
     let tmp = temp_index();
     let result = (|| {
         if Path::new(&index).is_file() {
-            std::fs::copy(&index, &tmp)?;
+            copy_index(Path::new(&index), &tmp)?;
         }
         let path = git::path_with_lfs();
         let env = [("GIT_INDEX_FILE", tmp.as_os_str()), ("PATH", &path)];
@@ -292,14 +326,14 @@ pub(crate) fn generated_by_name(path: &str) -> bool {
         || path.split('/').rev().skip(1).any(|dir| GENERATED_DIRS.contains(&dir))
 }
 
-/// Paths marked `linguist-generated` in `.gitattributes`.
-fn generated_by_attribute(wt: &Path, paths: &[&str]) -> HashSet<String> {
+/// Paths marked `linguist-generated` in `.gitattributes`. `env` can say which repository it is.
+pub(crate) fn generated_by_attribute(wt: &Path, paths: &[&str], env: &[(&str, &OsStr)]) -> HashSet<String> {
     if paths.is_empty() {
         return HashSet::new();
     }
     let mut args = vec!["check-attr", "-z", "linguist-generated", "--"];
     args.extend(paths.iter().take(2000));
-    let Ok(out) = git::run(wt, &args) else {
+    let Ok(out) = git::output(wt, &args, env).and_then(|out| out.good(&args)) else {
         return HashSet::new();
     };
     let text = String::from_utf8_lossy(&out);
@@ -362,6 +396,58 @@ fn parse_files(name_status: &[u8], numstat: &[u8]) -> Vec<FileRow> {
     rows
 }
 
+/// How a diff is made that starts no program and finds renamed files.
+pub(crate) const DIFF: [&str; 5] = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M"];
+
+/// The files that differ between two commits or trees, with their counts of lines. `git` runs
+/// one command.
+pub(crate) fn files_between(
+    git: &dyn Fn(&[&str]) -> Result<Vec<u8>>,
+    base: &str,
+    target: &str,
+) -> Result<Vec<FileRow>> {
+    if base == target {
+        return Ok(Vec::new());
+    }
+    let list = |format: &str| git(&[&DIFF[..], &["-z", format, base, target]].concat());
+    Ok(parse_files(&list("--name-status")?, &list("--numstat")?))
+}
+
+/// The commits that `head` has and `base` has not, the newest first. `branch` and `folder` of
+/// the worktree they were made in can say which agent made them.
+pub(crate) fn commits_between(
+    git: &dyn Fn(&[&str]) -> Result<Vec<u8>>,
+    base: &str,
+    head: &str,
+    branch: Option<&str>,
+    folder: Option<&str>,
+) -> Result<Vec<Value>> {
+    let range = format!("{base}..{head}");
+    let n = format!("-n{MAX_COMMITS}");
+    let out = git(&[
+        "log",
+        "--no-color",
+        "--no-show-signature",
+        &n,
+        "--format=%H%x1f%at%x1f%s%x1f%(trailers:key=Co-authored-by,valueonly,separator=%x1d)%x1e",
+        &range,
+        "--",
+    ])?;
+    let commits = String::from_utf8_lossy(&out)
+        .split('\u{1e}')
+        .filter_map(|rec| {
+            let f: Vec<&str> = rec.trim_start_matches('\n').split('\u{1f}').collect();
+            if f.len() < 3 || f[0].is_empty() {
+                return None;
+            }
+            let trailers: Vec<&str> = f.get(3).map(|t| t.split('\u{1d}').collect()).unwrap_or_default();
+            let agent = agents::agent_of(&trailers, branch, folder);
+            Some(json!({ "sha": f[0], "subject": f[2], "at": f[1].parse::<i64>().unwrap_or(0), "agent": agent }))
+        })
+        .collect();
+    Ok(commits)
+}
+
 /// What a worktree changed, before anything is said about its files and commits.
 pub(crate) struct Changed {
     pub st: git::Status,
@@ -394,26 +480,7 @@ pub(crate) fn changed(wt: &Path, default_ref: Option<&str>) -> Result<Changed> {
     };
     let (snapshot, mut left_out) = made.map_or((None, Vec::new()), |(tree, rows)| (Some(tree), rows));
     let target = snapshot.clone().unwrap_or_else(|| head.clone());
-    let diff_args = |format: &'static str| {
-        vec![
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "-M",
-            "-z",
-            format,
-            base.as_str(),
-            target.as_str(),
-        ]
-    };
-    let mut files = if base == target {
-        Vec::new()
-    } else {
-        let names = git::run(wt, &diff_args("--name-status"))?;
-        let counts = git::run(wt, &diff_args("--numstat"))?;
-        parse_files(&names, &counts)
-    };
+    let mut files = files_between(&|args| git::run(wt, args), &base, &target)?;
     left_out.retain(|row| files.iter().all(|f| f.path != row.path));
     if !left_out.is_empty() {
         files.append(&mut left_out);
@@ -441,39 +508,14 @@ pub(crate) fn prepare(wt: &Path, default_ref: Option<&str>) -> Result<Review> {
     } = changed(wt, default_ref)?;
     let dirty = st.changed.len();
     let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
-    let by_attribute = generated_by_attribute(wt, &paths);
+    let by_attribute = generated_by_attribute(wt, &paths, &[]);
     for f in &mut files {
         f.generated = generated_by_name(&f.path) || by_attribute.contains(&f.path);
     }
     let wt_text = wt.to_string_lossy().to_string();
     let commits = if st.oid.is_some() && base != head {
-        let range = format!("{base}..HEAD");
-        let n = format!("-n{MAX_COMMITS}");
-        let out = git::run(
-            wt,
-            &[
-                "log",
-                "--no-color",
-                "--no-show-signature",
-                &n,
-                "--format=%H%x1f%at%x1f%s%x1f%(trailers:key=Co-authored-by,valueonly,separator=%x1d)%x1e",
-                &range,
-                "--",
-            ],
-        )
-        .unwrap_or_default();
-        String::from_utf8_lossy(&out)
-            .split('\u{1e}')
-            .filter_map(|rec| {
-                let f: Vec<&str> = rec.trim_start_matches('\n').split('\u{1f}').collect();
-                if f.len() < 3 || f[0].is_empty() {
-                    return None;
-                }
-                let trailers: Vec<&str> = f.get(3).map(|t| t.split('\u{1d}').collect()).unwrap_or_default();
-                let agent = agents::agent_of(&trailers, st.branch.as_deref(), Some(&wt_text));
-                Some(json!({ "sha": f[0], "subject": f[2], "at": f[1].parse::<i64>().unwrap_or(0), "agent": agent }))
-            })
-            .collect()
+        let git = |args: &[&str]| git::run(wt, args);
+        commits_between(&git, &base, "HEAD", st.branch.as_deref(), Some(&wt_text)).unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -492,17 +534,7 @@ pub(crate) fn prepare(wt: &Path, default_ref: Option<&str>) -> Result<Review> {
 
 /// The unified diff of one file of `review`, as hunks of numbered lines.
 pub(crate) fn diff(wt: &Path, review: &Review, file: &FileRow) -> Result<Value> {
-    let mut args = vec![
-        "diff",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "-M",
-        "-U3",
-        review.base.as_str(),
-        review.target(),
-        "--",
-    ];
+    let mut args = [&DIFF[..], &["-U3", review.base.as_str(), review.target(), "--"]].concat();
     if let Some(old) = file.old_path.as_deref() {
         args.push(old);
     }
@@ -510,14 +542,15 @@ pub(crate) fn diff(wt: &Path, review: &Review, file: &FileRow) -> Result<Value> 
     let out = if file.binary || review.base == review.target() {
         Vec::new()
     } else {
-        git::run(wt, &args)?
+        // `app/[id]/page.tsx` is one file, and no pattern that `app/i/page.tsx` fits too.
+        git::output(wt, &args, &[("GIT_LITERAL_PATHSPECS", OsStr::new("1"))])?.good(&args)?
     };
     let (hunks, truncated) = parse_unified(&String::from_utf8_lossy(&out));
     Ok(json!({ "path": file.path, "truncated": truncated, "hunks": hunks }))
 }
 
 /// Hunks of a unified diff, cut after [`MAX_DIFF_LINES`] lines.
-fn parse_unified(text: &str) -> (Vec<Value>, bool) {
+pub(crate) fn parse_unified(text: &str) -> (Vec<Value>, bool) {
     let mut hunks: Vec<Value> = Vec::new();
     let mut lines: Vec<Value> = Vec::new();
     let mut header: Option<String> = None;
@@ -693,6 +726,28 @@ mod tests {
         let paths: Vec<&str> = review.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!((review.dirty, paths), (2, vec![".gitmodules", "a.txt"]));
         assert!(!mark.exists(), "a program of the submodule's settings ran");
+    }
+
+    #[test]
+    fn a_path_with_brackets_is_no_pattern() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run(root, &["init", "-q"]);
+        for (text, message) in [("one\n", "First"), ("two\n", "Second")] {
+            for folder in ["app/[id]", "app/i"] {
+                std::fs::create_dir_all(root.join(folder)).unwrap();
+                std::fs::write(root.join(folder).join("page.tsx"), format!("{folder} {text}")).unwrap();
+            }
+            if message == "First" {
+                run(root, &["add", "."]);
+                run(root, &["commit", "-qm", message]);
+            }
+        }
+        let review = prepare(root, None).unwrap();
+        let row = review.file("app/[id]/page.tsx").unwrap();
+        let hunks = diff(root, &review, row).unwrap()["hunks"].clone();
+        assert_eq!(hunks.as_array().unwrap().len(), 1, "{hunks}");
+        assert_eq!(hunks[0]["lines"][1]["text"], "app/[id] two");
     }
 
     #[test]

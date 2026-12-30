@@ -1,0 +1,64 @@
+{
+  "now": "2026-12-29T10:45:00Z",
+  "on": true,
+  "port": 8788,
+  "address": "192.168.1.20",
+  "addresses": [
+    {
+      "ip": "192.168.1.20",
+      "name": "en0",
+      "kind": "lan"
+    }
+  ],
+  "suggested_name": "Bat",
+  "device_name": "Mac of Bat",
+  "fingerprint": "5d17c0be94a2386f71e5d3084bc9a6f2e80d47b1365c92fa0e8b7d4163c5f29a",
+  "listening": true,
+  "error": null,
+  "workspaces": [
+    {
+      "id": "w_shop",
+      "name": "shop",
+      "project_id": "0718293a4b5c6d7e",
+      "role": "viewer",
+      "members": 8,
+      "online": 7,
+      "last_seq": 15,
+      "repos": [
+        {
+          "id": "r_7c1e4a90b2d35f68",
+          "name": "web",
+          "kind": "frontend",
+          "project_id": "0718293a4b5c6d7e"
+        },
+        {
+          "id": "r_2b9d6f03e8a14c57",
+          "name": "api",
+          "kind": "backend",
+          "project_id": "b2c3d4e5f6071829"
+        },
+        {
+          "id": "r_e5f0817a3c6d4b92",
+          "name": "deployment",
+          "kind": "deployment",
+          "project_id": null
+        },
+        {
+          "id": "r_9a3b5c7d1e2f4068",
+          "name": "docs",
+          "kind": "",
+          "project_id": null
+        }
+      ],
+      "branches": 5,
+      "conflicts": 0,
+      "joins": 0,
+      "named_seq": 0,
+      "needs": 0,
+      "free": 22,
+      "agent": null
+    }
+  ],
+  "joins": [],
+  "joining": []
+}

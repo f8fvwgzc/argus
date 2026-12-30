@@ -3,12 +3,15 @@
 //!
 //! | Ask | Dialog | Width |
 //! |---|---|---|
-//! | `NewWorkspace` | a name for the workspace of a project (`forms.rs`) | form |
-//! | `Join` | the link, the code, a name and the project; then it waits for the admin (`forms.rs`) | form |
+//! | `NewWorkspace` | a name, the own name and the repositories (`new_form.rs`) | form |
+//! | `Join` | the link, the code and a name; then it waits for the admin (`join_form.rs`) | form |
 //! | `Admit` | who asks, the fingerprint to compare, and the role (`forms.rs`) | form |
+//! | `Rename` | another name for a workspace (`forms.rs`) | form |
 //! | `Invite` | the link and the code to pass on, shown once (`invite.rs`) | form |
+//! | `MyAgent` | what the own agent may do when somebody asks (`agent_form.rs`) | form |
 //! | `ShareBranch` | which branch to offer (`share.rs`) | form |
-//! | `Members` | the members; the admin gives a role or removes one (`members.rs`) | large |
+//! | `NewBranch` | its name and its repositories (`new_branch.rs`) | form |
+//! | `PullRequest` | its title, its text and its repositories (`pull.rs`) | wide |
 //! | `OpenWorktree`, `Leave`, removing a member, a new identity | a question | small |
 //! | `LinkSettings` | no dialog: Settings > Team link | |
 //!
@@ -20,7 +23,7 @@ use gpui::{AnyElement, App, Entity, IntoElement, ParentElement as _, SharedStrin
 use gpui_component::{h_flex, v_flex};
 
 use super::data::TeamData;
-use super::{forms, invite, members, share};
+use super::{agent_form, forms, invite, join_form, new_branch, new_form, pull, repo_form, share};
 use crate::api::team;
 use crate::state::SettingsPage;
 use crate::theme::{self, Palette};
@@ -29,30 +32,42 @@ use crate::ui::overlay::Question;
 /// What a teammate's code means for this computer: said before a shared branch is opened.
 pub const TEAMMATE_CODE: &str = "This is a teammate's code. Running its tests runs that code on your computer.";
 /// What leaving means, for every member.
-pub const LEAVE_TEXT: &str = "Your teammates no longer see this computer, and this app no longer shows the channel.";
+pub const LEAVE_TEXT: &str = "Your teammates no longer see this computer, and this app no longer shows the workspace. \
+                              Your copies of its branches stay in their folders.";
 /// How a member who left comes back. Not said to the admin: nobody can invite the admin back.
 pub const LEAVE_BACK: &str = "To come back you need an invite.";
-/// What leaving means for the admin, after [`LEAVE_TEXT`]: it ends the workspace for everybody.
-pub const LEAVE_ADMIN: &str = "You are its admin: without this computer nobody can be invited, admitted or removed. \
-                               The workspace is then closed for everybody and cannot be opened again.";
+/// What leaving means for the admin, after [`LEAVE_TEXT`]: nobody else becomes the admin.
+pub const LEAVE_ADMIN: &str = "You are its admin: then nobody can be let in or removed any more, and that cannot be \
+                               changed back. The others go on with the chat and the branches.";
 /// What a new identity means.
-pub const RESET_TEXT: &str = "This computer gets a new fingerprint and leaves every workspace. To come back to one you \
-                              need an invite, and its admin must admit you again. Teammates who are not connected now are not told: \
+pub const RESET_TEXT: &str = "This computer gets a new fingerprint and leaves every workspace. You have to join \
+                              again, with a new invite or with one that is still open. Teammates who are not connected now are not told: \
                               ask the admin to remove the old entry of this computer.";
 
 /// What a page wants to ask.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ask {
-    /// A workspace for a project that has none.
-    NewWorkspace { project: SharedString },
-    /// The link and the code somebody passed on, for a project.
-    Join { project: SharedString },
+    /// A new workspace; `project`: the one whose repository is ticked in the form.
+    NewWorkspace { project: Option<SharedString> },
+    /// The link and the code somebody passed on.
+    Join,
+    /// Another name for a workspace (the admin).
+    Rename { workspace: String },
     /// Shows the link and the code of a workspace to pass on (the admin).
     Invite { workspace: String },
+    /// What the own agent may do in a workspace when somebody asks it.
+    MyAgent { workspace: String },
+    /// Repositories of this computer that come into a workspace.
+    AddRepos { workspace: String },
+    /// Another name for a repository of a workspace.
+    RenameRepo { workspace: String, repo: String },
     /// Which branch to offer to the team.
     ShareBranch { workspace: String },
-    /// The members with their roles; the admin changes a role or removes a member there.
-    Members { workspace: String },
+    /// A branch of the workspace, in one or several of its repositories; `name`: what was typed
+    /// for it already.
+    NewBranch { workspace: String, name: Option<String> },
+    /// A pull request from a branch of the workspace.
+    PullRequest { workspace: String, branch: String },
     /// Lets somebody in: the fingerprint to compare, and the role.
     Admit { join: String },
     /// A fetched branch of a teammate in a worktree of its own.
@@ -70,12 +85,17 @@ pub enum Ask {
 /// Opens what was asked for.
 pub fn open(ask: Ask, data: &Entity<TeamData>, window: &mut Window, cx: &mut App) {
     match ask {
-        Ask::NewWorkspace { project } => forms::open_new(data, &project, window, cx),
-        Ask::Join { project } => forms::open_join(data, &project, window, cx),
+        Ask::NewWorkspace { project } => new_form::open(data, project, window, cx),
+        Ask::Join => join_form::open(data, window, cx),
         Ask::Admit { join } => forms::open_admit(data, &join, window, cx),
+        Ask::Rename { workspace } => forms::open_rename(data, &workspace, window, cx),
         Ask::Invite { workspace } => invite::open(data, &workspace, window, cx),
+        Ask::MyAgent { workspace } => agent_form::open(data, &workspace, window, cx),
+        Ask::AddRepos { workspace } => repo_form::open(data, &workspace, window, cx),
+        Ask::RenameRepo { workspace, repo } => forms::open_rename_repo(data, &workspace, &repo, window, cx),
         Ask::ShareBranch { workspace } => share::open(data, &workspace, window, cx),
-        Ask::Members { workspace } => members::open(data, &workspace, window, cx),
+        Ask::NewBranch { workspace, name } => new_branch::open(data, &workspace, name, window, cx),
+        Ask::PullRequest { workspace, branch } => pull::open(data, &workspace, &branch, window, cx),
         Ask::OpenWorktree {
             workspace,
             shared,
@@ -95,12 +115,8 @@ pub fn open(ask: Ask, data: &Entity<TeamData>, window: &mut Window, cx: &mut App
             state.update(cx, |state, cx| state.select_settings(SettingsPage::Team, cx));
         }
         Ask::Leave { workspace, name } => {
-            let admin = data
-                .read(cx)
-                .link
-                .as_ref()
-                .and_then(|link| link.workspaces.iter().find(|row| row.id == workspace))
-                .is_some_and(|row| row.role == team::ADMIN);
+            let row = data.read(cx).row(&workspace);
+            let admin = row.is_some_and(|row| row.role == team::ADMIN);
             let data = data.clone();
             Question::new("Leave this workspace?")
                 .about(name)
@@ -292,11 +308,15 @@ mod tests {
         assert!(TEAMMATE_CODE.starts_with("This is a teammate's code."));
         assert!(TEAMMATE_CODE.contains("runs that code on your computer"));
         assert!(RESET_TEXT.contains("leaves every workspace"));
+        // An invite for the whole team is good for a second time: nobody has to ask for another.
+        assert!(RESET_TEXT.contains("You have to join again, with a new invite or with one that is still open."));
         assert_eq!(leave_text(false), format!("{LEAVE_TEXT} {LEAVE_BACK}"));
+        assert!(LEAVE_TEXT.contains("Your copies of its branches stay in their folders."));
         assert!(leave_text(false).ends_with("To come back you need an invite."));
-        // The admin's leaving closes the workspace for good: no invite brings anybody back.
+        // The admin's leaving is for good: no invite brings anybody back. The others go on.
         assert!(leave_text(true).ends_with(LEAVE_ADMIN));
         assert!(!leave_text(true).contains("invite."));
-        assert!(leave_text(true).contains("closed for everybody and cannot be opened again"));
+        assert!(leave_text(true).contains("nobody can be let in or removed any more"));
+        assert!(leave_text(true).contains("The others go on with the chat and the branches."));
     }
 }

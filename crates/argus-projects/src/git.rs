@@ -40,10 +40,50 @@ pub(crate) fn output(dir: &Path, args: &[&str], env: &[(&str, &OsStr)]) -> Resul
     output_from(dir, args, env, Stdio::null(), TIMEOUT)
 }
 
+/// Folders of copies. A test fails when git is started in one of them without being told where the
+/// repository is: it would ask a file that whoever works there can write.
+#[cfg(test)]
+pub(crate) mod copies {
+    use std::cell::{Cell, RefCell};
+    use std::ffi::OsStr;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static COPIES: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+        static STARTED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// How many gits this thread has started.
+    pub(crate) fn started() -> usize {
+        STARTED.get()
+    }
+
+    pub(crate) fn watch(folder: &Path) {
+        COPIES.with_borrow_mut(|copies| copies.push(folder.to_path_buf()));
+    }
+
+    /// For what is not made for a copy.
+    pub(crate) fn forget() {
+        COPIES.with_borrow_mut(Vec::clear);
+    }
+
+    pub(super) fn look(dir: &Path, args: &[&str], env: &[(&str, &OsStr)]) {
+        STARTED.set(STARTED.get() + 1);
+        let told = |name: &str| env.iter().any(|(known, _)| *known == name);
+        let is_copy = COPIES.with_borrow(|copies| copies.iter().any(|copy| dir.starts_with(copy)));
+        assert!(
+            !is_copy || told("GIT_DIR") && told("GIT_WORK_TREE"),
+            "git {args:?} asks the file .git of a copy where its repository is"
+        );
+    }
+}
+
 /// `git -C dir args…` as every call here starts it: no hooks, no prompts, no program
 /// that watches files, and nothing of the session this process was started from. In a
 /// process group of its own; the caller says where its input and output go.
 pub(crate) fn command(dir: &Path, args: &[&str], env: &[(&str, &OsStr)]) -> Command {
+    #[cfg(test)]
+    copies::look(dir, args, env);
     let mut cmd = Command::new("git");
     cmd.arg("--no-optional-locks")
         .args([
@@ -54,6 +94,12 @@ pub(crate) fn command(dir: &Path, args: &[&str], env: &[(&str, &OsStr)]) -> Comm
             // Else a diff starts git in a submodule, see `status`.
             "-c",
             "diff.submodule=short",
+            // A program for the commits of a repository that this one takes objects from.
+            "-c",
+            "core.alternateRefsCommand=true",
+            // Another place that a fetch would load commits from first.
+            "-c",
+            "fetch.bundleURI=",
             "-c",
             "core.quotepath=false",
             "-c",
@@ -73,6 +119,12 @@ pub(crate) fn command(dir: &Path, args: &[&str], env: &[(&str, &OsStr)]) -> Comm
     }
     own_group(&mut cmd);
     cmd
+}
+
+/// The folder of objects `path` as one of `GIT_ALTERNATE_OBJECT_DIRECTORIES`: in quotes, as a colon
+/// would end the path.
+pub(crate) fn in_a_list(path: &str) -> String {
+    format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// The same of a call that reads `stdin` and may take until `limit`.
@@ -176,6 +228,13 @@ pub(crate) struct RepoOf {
     pub toplevel: PathBuf,
 }
 
+/// The folder that all checkouts of the repository of `dir` share.
+pub(crate) fn common_dir(dir: &Path) -> Option<PathBuf> {
+    let said = text(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let common = PathBuf::from(said.trim_end_matches(['\n', '\r']));
+    (common.is_absolute()).then(|| common.canonicalize().unwrap_or(common))
+}
+
 /// The repository `dir` is in, or `None` for a folder outside any work tree.
 pub(crate) fn repo_of(dir: &Path) -> Option<RepoOf> {
     let out = text(
@@ -266,23 +325,25 @@ pub(crate) struct Status {
     pub behind: i64,
     /// Changed, staged, unmerged and untracked paths, in git's order.
     pub changed: Vec<String>,
+    /// The same as `git status --porcelain=v1 -z` writes them: two letters, a space and the path.
+    pub entries: Vec<Vec<u8>>,
     /// How many of them wait for somebody to settle a conflict.
     pub unmerged: usize,
 }
 
 /// Parse `git status --porcelain=v2 -z --branch --untracked-files=normal`.
 pub(crate) fn parse_status(bytes: &[u8]) -> Status {
-    let text = String::from_utf8_lossy(bytes);
     let mut st = Status::default();
     // Git lists a file that was only taken out of the index a second time, as a new one.
     let mut taken_out = BTreeSet::new();
-    let mut fields = text.split('\0');
+    let mut fields = bytes.split(|b| *b == 0);
     while let Some(field) = fields.next() {
         if field.is_empty() {
             continue;
         }
-        if let Some(header) = field.strip_prefix("# ") {
-            let (key, value) = header.split_once(' ').unwrap_or((header, ""));
+        if let Some(header) = field.strip_prefix(b"# ") {
+            let header = String::from_utf8_lossy(header);
+            let (key, value) = header.split_once(' ').unwrap_or((&header, ""));
             match key {
                 "branch.oid" if value != "(initial)" => st.oid = Some(value.to_string()),
                 "branch.head" if value != "(detached)" => st.branch = Some(value.to_string()),
@@ -300,29 +361,34 @@ pub(crate) fn parse_status(bytes: &[u8]) -> Status {
             }
             continue;
         }
-        let kind = field.as_bytes()[0];
         // Fields before the path: `1` has 8, `2` has 9 (then the original
         // path follows as its own NUL field), `u` has 10, `?` and `!` none.
-        let path = match kind {
+        let behind = |n: usize| field.splitn(n + 1, |b| *b == b' ').nth(n);
+        let path = match field[0] {
             b'1' => {
-                let path = field.splitn(9, ' ').nth(8);
-                taken_out.extend(path.filter(|_| field.starts_with("1 D")));
+                let path = behind(8);
+                taken_out.extend(path.filter(|_| field.starts_with(b"1 D")));
                 path
             }
             b'2' => {
-                let p = field.splitn(10, ' ').nth(9);
                 let _orig = fields.next();
-                p
+                behind(9)
             }
             b'u' => {
                 st.unmerged += 1;
-                field.splitn(11, ' ').nth(10)
+                behind(10)
             }
             b'?' => field.get(2..).filter(|path| !taken_out.contains(path)),
             _ => None,
         };
-        if let Some(p) = path {
-            st.changed.push(p.to_string());
+        if let Some(path) = path {
+            st.changed.push(String::from_utf8_lossy(path).into_owned());
+            let letters = match field {
+                [b'?', ..] => *b"??",
+                [_, _, x, y, ..] => [*x, *y].map(|letter| if letter == b'.' { b' ' } else { letter }),
+                _ => *b"  ",
+            };
+            st.entries.push([&letters[..], b" ", path].concat());
         }
     }
     st
@@ -353,21 +419,23 @@ pub(crate) fn status_with(dir: &Path, options: &[&str], limit: Duration) -> Resu
 }
 
 /// Whether the file system makes no difference between `a` and `A`, as git found
-/// when it made the repository at `dir`.
-pub(crate) fn ignores_case(dir: &Path) -> bool {
-    text(dir, &["config", "--type=bool", "core.ignorecase"]).is_some_and(|said| said == "true")
+/// when it made the repository at `dir`, or the one that `env` names.
+pub(crate) fn ignores_case(dir: &Path, env: &[(&str, &OsStr)]) -> bool {
+    let said = output(dir, &["config", "--type=bool", "core.ignorecase"], env);
+    said.is_ok_and(|said| said.ok && said.stdout.trim_ascii() == b"true")
 }
 
 /// The filters that a repository's own settings name. A filter is a program that
-/// git runs over a file to see whether it has changed: whoever could write the
-/// settings chose it. By default there are none, and every filter runs.
-#[derive(Debug, Default, PartialEq, Eq)]
+/// git runs over a file to see whether it has changed, and over one that it writes
+/// into a checkout: whoever could write the settings chose it. By default there are
+/// none, and every filter runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Filters {
     /// `-c` settings with which git starts none of them. What the user set up for
     /// the account (git-lfs) runs as always, also where the repository names
     /// something else for it.
     off: Vec<String>,
-    /// Those the account does not have.
+    /// Those the account does not have, of the ones that files are read through.
     pub foreign: Vec<String>,
 }
 
@@ -380,44 +448,60 @@ impl Filters {
 
 /// The [`Filters`] of the repository at `dir`.
 pub(crate) fn filters(dir: &Path) -> Result<Filters> {
+    filters_with(dir, &[])
+}
+
+/// The same with variables that say which repository it is.
+pub(crate) fn filters_with(dir: &Path, env: &[(&str, &OsStr)]) -> Result<Filters> {
     let args = [
         "config",
         "--show-scope",
         "-z",
         "--get-regexp",
-        r"^filter\..*\.(clean|process|required)$",
+        r"^filter\..*\.(clean|smudge|process|required)$",
     ];
-    let out = output(dir, &args, &[])?;
+    let out = output(dir, &args, env)?;
     // Git says nothing when there are none.
     if !out.ok && out.stderr.is_empty() {
         return Ok(Filters::default());
     }
     let text = String::from_utf8_lossy(&out.good(&args)?).into_owned();
     let mut fields = text.split('\0');
-    let mut of_repository = BTreeSet::new();
+    // Each with what the repository names of it.
+    let mut of_repository: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     let mut of_user = BTreeMap::new();
     while let (Some(scope), Some(setting)) = (fields.next(), fields.next()) {
         let (name, value) = setting.split_once('\n').unwrap_or((setting, "true"));
         if !matches!(scope, "local" | "worktree") {
             of_user.insert(name, value);
-        } else if let Some((filter, _)) = name.rsplit_once('.') {
-            of_repository.insert(filter);
+        } else if let Some((filter, key)) = name.rsplit_once('.') {
+            of_repository.entry(filter).or_default().insert(key);
         }
     }
     let mut filters = Filters::default();
-    for filter in of_repository {
+    for (filter, named) in of_repository {
         // `-c` ends a name at the first `=`.
         if filter.contains('=') {
             bail!("the settings of this repository name a filter with `=` in its name, which Argus cannot turn off");
         }
         let of_user = |key: &str| of_user.get(format!("{filter}.{key}").as_str()).copied();
-        for (key, off) in [("clean", ""), ("process", ""), ("required", "false")] {
+        // Only what is named: git takes an empty `process` for one, and asks neither of the
+        // other two then, which the account may have.
+        for key in &named {
+            let off = if *key == "required" { "false" } else { "" };
             let value = of_user(key).unwrap_or(off);
             filters
                 .off
                 .extend(["-c".to_string(), format!("{filter}.{key}={value}")]);
         }
-        if of_user("clean").or(of_user("process")).is_none() {
+        // Files are read through `clean` or `process`. The account's `clean` cannot be had where
+        // the repository names a `process` and the account has none.
+        let reads = named.iter().any(|key| *key != "smudge");
+        let has = match named.contains("process") {
+            true => of_user("process"),
+            false => of_user("clean").or(of_user("process")),
+        };
+        if reads && has.is_none() {
             let name = filter.strip_prefix("filter.").unwrap_or(filter);
             filters.foreign.push(name.to_string());
         }
@@ -527,7 +611,7 @@ pub(crate) fn strip_userinfo(url: &str) -> String {
 /// A remote URL in a form two spellings of the same repository share:
 /// `git@github.com:o/r.git`, `https://github.com/o/r` and `ssh://git@github.com/o/r.git`
 /// all become `github.com/o/r`.
-pub(crate) fn normalize_remote(url: &str) -> String {
+pub fn normalize_remote(url: &str) -> String {
     let url = url.trim();
     let rest = match url.split_once("://") {
         Some((_, rest)) => rest.to_string(),
@@ -597,6 +681,18 @@ mod tests {
         assert_eq!((s.ahead, s.behind), (2, 1));
         let changed = ["src/a b.rs", "gone.rs", "still here.rs", "new.rs", "untracked.txt"];
         assert_eq!(s.changed, changed, "each once");
+        let entries: Vec<_> = s.entries.iter().map(|entry| String::from_utf8_lossy(entry)).collect();
+        assert_eq!(
+            entries,
+            [
+                " M src/a b.rs",
+                "D  gone.rs",
+                "D  still here.rs",
+                "R  new.rs",
+                "?? untracked.txt"
+            ],
+            "as the older form has them"
+        );
         let d = parse_status(b"# branch.oid (initial)\0# branch.head (detached)\0");
         assert_eq!((d.oid, d.branch), (None, None));
     }

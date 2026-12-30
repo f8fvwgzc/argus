@@ -2,6 +2,7 @@
 //! started too, and helper commands with a time limit.
 
 use std::io::{Error, ErrorKind, Read, Result};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -21,6 +22,44 @@ pub enum Signal {
     Term,
     /// End now (SIGKILL).
     Kill,
+}
+
+/// The folder for files that Argus writes for git and removes in a moment: `argus-<uid>` in the
+/// temporary folder, which only this user can open. It is closed to an agent that works for a
+/// team's workspace, as the kept outputs in it are. The temporary folder itself, where no such
+/// folder can be had.
+pub fn scratch_dir() -> PathBuf {
+    let temp = std::env::temp_dir();
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid takes nothing and cannot fail.
+        let dir = temp.join(format!("argus-{}", unsafe { libc::geteuid() }));
+        if private_dir(&dir).is_ok() {
+            return dir;
+        }
+    }
+    temp
+}
+
+/// Make the folder `dir`, which only this user can open. An error where something else has that
+/// name: in a temporary folder everybody can make files.
+#[cfg(unix)]
+pub fn private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    // Several may do this at the same time: what counts is what is there after.
+    let made = std::fs::DirBuilder::new().mode(0o700).create(dir);
+    let Ok(about) = std::fs::symlink_metadata(dir) else {
+        return made;
+    };
+    // SAFETY: geteuid takes nothing and cannot fail.
+    let user = unsafe { libc::geteuid() };
+    match about.is_dir() && about.uid() == user && about.mode() & 0o077 == 0 {
+        true => Ok(()),
+        false => Err(Error::new(
+            ErrorKind::PermissionDenied,
+            format!("{} is not a folder that only you can open", dir.display()),
+        )),
+    }
 }
 
 /// Start `command` as the leader of a new process group, so that a signal
@@ -54,6 +93,25 @@ pub fn signal_group(group: i32, signal: Signal) {
 
 #[cfg(not(unix))]
 pub fn signal_group(_group: i32, _signal: Signal) {}
+
+/// When the process `id` began, in seconds and microseconds: its number goes to another one
+/// some time after its end, and by this nobody takes that one for it. `None` when there is no
+/// such process of this user, and where the system is not asked.
+#[cfg(target_os = "macos")]
+pub fn began(id: u32) -> Option<(u64, u64)> {
+    let id = libc::pid_t::try_from(id).ok().filter(|id| *id > 1)?;
+    // SAFETY: an all-zero value of that plain C struct is a valid one.
+    let mut about: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&about) as libc::c_int;
+    // SAFETY: `about` is live, and the call writes at most `size` bytes to it.
+    let written = unsafe { libc::proc_pidinfo(id, libc::PROC_PIDTBSDINFO, 0, (&raw mut about).cast(), size) };
+    (written == size).then_some((about.pbi_start_tvsec, about.pbi_start_tvusec))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn began(_id: u32) -> Option<(u64, u64)> {
+    None
+}
 
 /// Let this process, and what it starts, have as many files open as one program may
 /// on macOS. As a service it gets 256, and Codex's server has files open for each chat.
@@ -203,6 +261,46 @@ fn held(bytes: &Mutex<Option<Vec<u8>>>) -> MutexGuard<'_, Option<Vec<u8>>> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn only_its_user_opens_the_folder_for_scratch_files() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = scratch_dir();
+        let about = std::fs::symlink_metadata(&dir).unwrap();
+        assert_eq!(
+            dir.parent(),
+            Some(std::env::temp_dir().as_path())
+                .map(|t| std::path::Path::new(t.to_str().unwrap().trim_end_matches('/')))
+        );
+        assert!(about.is_dir() && about.mode() & 0o077 == 0, "{}", dir.display());
+        assert_eq!(
+            dir.file_name().unwrap().to_str().unwrap(),
+            format!("argus-{}", about.uid())
+        );
+        assert_eq!(scratch_dir(), dir);
+    }
+
+    #[test]
+    fn a_private_folder_is_not_taken_from_somebody_else() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let temp = tempfile::tempdir().unwrap();
+        let at = |name: &str| temp.path().join(name);
+        private_dir(&at("own")).unwrap();
+        std::fs::write(at("own/x"), "x").unwrap();
+        private_dir(&at("own")).unwrap();
+        assert!(at("own/x").is_file(), "one that is there stays as it is");
+
+        std::fs::create_dir(at("open")).unwrap();
+        std::fs::set_permissions(at("open"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(at("file"), "x").unwrap();
+        symlink(at("own"), at("link")).unwrap();
+        for other in ["open", "file", "link"] {
+            let error = private_dir(&at(other)).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{other}");
+        }
+        assert_eq!(private_dir(&at("no/parent")).unwrap_err().kind(), ErrorKind::NotFound);
+    }
 
     #[test]
     fn a_helper_gives_its_output_and_how_it_ended() {

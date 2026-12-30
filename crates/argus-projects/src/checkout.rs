@@ -2,24 +2,30 @@
 //! the two adds a branch and a checkout outside the repository's folder, and never
 //! touches an existing one.
 
-use crate::git::path_with_lfs;
+use crate::git::{parse_worktrees, path_with_lfs};
+use crate::place::{left_behind, Place};
 use crate::ProjectInfo;
 use anyhow::{anyhow, bail, Context, Result};
 use argus_core::process::{output, Output};
 use argus_core::programs::clean_env;
+use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 /// For calls that only look.
 const LOOK: Duration = Duration::from_secs(10);
 /// For a checkout: a large repository with hooks or LFS files takes minutes.
-const CHECKOUT: Duration = Duration::from_secs(300);
+pub(crate) const CHECKOUT: Duration = Duration::from_secs(300);
 /// Longest slug, in characters.
 const SLUG_MAX: usize = 40;
 /// How many names are tried before giving up.
-const NAMES: usize = 100;
+pub(crate) const NAMES: usize = 100;
+/// How many files a reason names.
+const NAMED: usize = 5;
+/// Settings with which git starts no hook.
+const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
 
 fn git(dir: &Path, args: &[&str], limit: Duration) -> Result<Output> {
     let mut command = Command::new("git");
@@ -65,6 +71,54 @@ pub fn repository(dir: &Path) -> Option<PathBuf> {
     checkout(dir).map(|(common, _)| common)
 }
 
+/// `path` without links, also when the end of it is not there.
+fn real(path: &Path) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut there = path;
+    loop {
+        if let Ok(real) = there.canonicalize() {
+            return missing.iter().rev().fold(real, |path, name| path.join(name));
+        }
+        let (Some(name), Some(parent)) = (there.file_name(), there.parent()) else {
+            return path.to_path_buf();
+        };
+        missing.push(name);
+        there = parent;
+    }
+}
+
+/// Whether the hooks of the repository at `root` lie among its files: `core.hooksPath`
+/// names a folder of a checkout (`.husky`), or a hook is a link to a file of one. They are
+/// what a branch brings, and that can be written by a teammate or an agent. The hooks in the
+/// repository's git folder are not, and neither is a folder of the account's. Yes as well when
+/// git cannot say it.
+fn hooks_in_tree(root: &Path) -> bool {
+    let absolute = |what: &[&str]| look(root, &[&["rev-parse", "--path-format=absolute"], what].concat());
+    let common = absolute(&["--git-common-dir"]).map(|dir| real(Path::new(&dir)));
+    let hooks = absolute(&["--git-path", "hooks"]).map(PathBuf::from);
+    let trees = crate::git::run(root, &["worktree", "list", "--porcelain", "-z"]);
+    let (Some(common), Some(hooks), Ok(trees)) = (common, hooks, trees) else {
+        return true;
+    };
+    let trees: Vec<PathBuf> = parse_worktrees(&trees)
+        .iter()
+        .map(|tree| real(Path::new(&tree.path)))
+        .collect();
+    let in_tree = |path: &Path| {
+        let path = real(path);
+        !path.starts_with(&common) && trees.iter().any(|tree| path.starts_with(tree))
+    };
+    let mut each = std::fs::read_dir(&hooks).into_iter().flatten().flatten();
+    in_tree(&hooks) || each.any(|hook| in_tree(&hook.path()))
+}
+
+/// Whether `branch` of the repository at `root` is the local one of a teammate's work, which
+/// [`add_worktree_from_ref`] made: `team/<member>/<branch>`.
+fn is_teammates(root: &Path, branch: &str) -> bool {
+    let fetched = format!("refs/argus/{branch}");
+    branch.starts_with("team/") && look(root, &["show-ref", "--verify", "--quiet", &fetched]).is_some()
+}
+
 /// The files that differ from the last commit in the worktree `dir`, new ones
 /// among them; none when git cannot say. The run can have named a program in the
 /// settings there, which no sandbox holds here, and none of them is started.
@@ -85,7 +139,7 @@ pub fn changed_tracked_files(dir: &Path) -> Vec<String> {
 }
 
 /// Where Argus puts the worktrees of all projects.
-fn worktrees_dir(data_dir: &Path) -> PathBuf {
+pub(crate) fn worktrees_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("worktrees")
 }
 
@@ -115,6 +169,24 @@ pub fn worktree_of(project: &ProjectInfo, data_dir: &Path, path: &str) -> Result
     bail!("{path} is not a worktree of {}", project.name)
 }
 
+/// Where `folder` belongs, when it is a worktree of `project` that Argus made: one below the
+/// folder it keeps them in, of which the repository has a note. Not a checkout of the user's, and
+/// not a repository that lies in such a worktree.
+pub(crate) fn made_here(project: &ProjectInfo, folder: &Path, data_dir: &Path) -> Result<Place> {
+    let no = || anyhow!("{} is not a worktree that Argus made", folder.display());
+    let base = worktrees_dir(data_dir).canonicalize().map_err(|_| no())?;
+    let here = folder.canonicalize().map_err(|_| no())?;
+    if here == base || !here.starts_with(&base) {
+        return Err(no());
+    }
+    let known = Place::known(&project.root, folder);
+    let place = known.map_err(|_| left_behind(folder).map_or_else(no, anyhow::Error::msg))?;
+    if place.is_main() {
+        return Err(no());
+    }
+    place.checked()
+}
+
 /// The ASCII words of `title`, lower-case and joined with `-`; whole words
 /// where they fit. Empty for a title without any.
 pub fn slug(title: &str) -> String {
@@ -134,7 +206,7 @@ pub fn slug(title: &str) -> String {
 }
 
 /// A project's name as one folder name.
-fn folder_name(name: &str) -> String {
+pub(crate) fn folder_name(name: &str) -> String {
     let safe: String = name
         .chars()
         .map(|c| {
@@ -185,13 +257,43 @@ pub struct Made {
     pub branch: String,
 }
 
+/// How long to wait before a worktree is made once more, in milliseconds.
+const AGAIN: [u64; 5] = [50, 100, 150, 200, 250];
+
+/// Make a worktree with `add`, once more when git met another one that was being made at this
+/// moment: it reads the file `commondir` of all of them, and gives up at one that is still empty.
+/// A lock would let everybody wait for a long checkout. `add` leaves nothing behind when it fails.
+pub(crate) fn add_again<T>(add: impl Fn() -> Result<T>) -> Result<T> {
+    for wait in AGAIN {
+        match add() {
+            Err(why) if format!("{why:#}").contains("/commondir: ") => {
+                std::thread::sleep(Duration::from_millis(wait));
+            }
+            done => return done,
+        }
+    }
+    add()
+}
+
 /// Check out a new branch `argus/<front>-<slug>` at
 /// `<data dir>/worktrees/<repo>/<front>-<slug>`: `front` is the number of an
 /// issue or `chat`, the slug comes from `title`. A name that is taken, as a
 /// branch or a folder, gets a number behind it.
+///
+/// The hooks and the filters of the user's account run, and the hooks in the
+/// repository's git folder: a project can need them for a checkout. What a branch can
+/// bring does not: no hook that lies among the files ([`hooks_in_tree`]), and no filter
+/// that only the repository's settings name, as the branch says which files go through
+/// it. A branch of a teammate's work is checked out without any hook, as when it was
+/// opened ([`add_worktree_from_ref`]).
 pub fn add_worktree(project: &ProjectInfo, data_dir: &Path, front: &str, title: &str, branch: &str) -> Result<Made> {
+    add_again(|| add_new(project, data_dir, front, title, branch))
+}
+
+fn add_new(project: &ProjectInfo, data_dir: &Path, front: &str, title: &str, branch: &str) -> Result<Made> {
     let root = &project.root;
-    let start = start_point(project, branch)?;
+    let from = branch;
+    let start = start_point(project, from)?;
     let parent = worktrees_dir(data_dir).join(folder_name(&project.name));
     // The real path, as git will list it.
     let parent = std::fs::create_dir_all(&parent)
@@ -220,18 +322,18 @@ pub fn add_worktree(project: &ProjectInfo, data_dir: &Path, front: &str, title: 
     let path_text = path
         .to_str()
         .ok_or_else(|| anyhow!("the folder {} has no readable name", path.display()))?;
-    // No upstream: a plain `git push` there must not aim at the default branch.
-    let args = [
-        "worktree",
-        "add",
-        "--quiet",
-        "--no-track",
-        "-b",
-        &branch,
-        path_text,
-        &start,
-    ];
-    let failure = match git(root, &args, CHECKOUT) {
+    let made = (|| {
+        let filters = crate::git::filters(root)?;
+        let mut args = filters.settings();
+        if is_teammates(root, from) || hooks_in_tree(root) {
+            args.extend(NO_HOOKS);
+        }
+        // No upstream: a plain `git push` there must not aim at the default branch.
+        args.extend(["worktree", "add", "--quiet", "--no-track", "-b"]);
+        args.extend([branch.as_str(), path_text, start.as_str()]);
+        git(root, &args, CHECKOUT)
+    })();
+    let failure = match made {
         Ok(out) if out.ok => return Ok(Made { path, branch }),
         Ok(out) => tail(&out.stderr),
         Err(e) => format!("{e:#}"),
@@ -250,12 +352,17 @@ pub fn add_worktree(project: &ProjectInfo, data_dir: &Path, front: &str, title: 
 ///
 /// The files there are a teammate's code. No hook runs when they are checked
 /// out: a hook that starts a script of the checkout, to install what the
-/// project needs, would start the teammate's. Whoever runs its tests runs
-/// that code.
+/// project needs, would start the teammate's. No filter of the repository's own
+/// settings runs either: the teammate's `.gitattributes` would say over which files.
+/// Whoever runs its tests runs that code.
 ///
 /// Refused when the local branch or the folder is there already; nothing is
 /// given another name, as the caller told its user this one.
 pub fn add_worktree_from_ref(project: &ProjectInfo, team_ref: &str, branch: &str, data_dir: &Path) -> Result<PathBuf> {
+    add_again(|| add_from_ref(project, team_ref, branch, data_dir))
+}
+
+fn add_from_ref(project: &ProjectInfo, team_ref: &str, branch: &str, data_dir: &Path) -> Result<PathBuf> {
     crate::bundle::check_team_ref(team_ref)?;
     crate::bundle::check_branch(branch)?;
     let named = branch.strip_prefix("team/").and_then(|rest| rest.split_once('/'));
@@ -300,11 +407,7 @@ pub fn add_worktree_from_ref(project: &ProjectInfo, team_ref: &str, branch: &str
         path_text,
         &start,
     ];
-    // The git of the looks: it starts no hook. With git-lfs where the user has it,
-    // as a checkout of files it keeps fails without.
-    let lfs = path_with_lfs();
-    let env: [(&str, &std::ffi::OsStr); 1] = [("PATH", &lfs)];
-    let made = crate::git::output_from(root, &args, &env, std::process::Stdio::null(), CHECKOUT);
+    let made = check_out(root, &args);
     let failure = match made {
         Ok(out) if out.ok => return Ok(path),
         Ok(out) => tail(&String::from_utf8_lossy(&out.stderr)),
@@ -314,21 +417,56 @@ pub fn add_worktree_from_ref(project: &ProjectInfo, team_ref: &str, branch: &str
     bail!("git could not make a worktree: {failure}")
 }
 
+/// Run a git that writes a teammate's files into a folder. It is the git of the looks, which
+/// starts no hook, with no filter of the repository's own settings. With git-lfs where the
+/// user has it, as a checkout of files it keeps fails without.
+fn check_out(dir: &Path, args: &[&str]) -> Result<crate::git::Output> {
+    let filters = crate::git::filters(dir)?;
+    let args = [&filters.settings(), args].concat();
+    let lfs = path_with_lfs();
+    let env: [(&str, &OsStr); 1] = [("PATH", &lfs)];
+    crate::git::output_from(dir, &args, &env, Stdio::null(), CHECKOUT)
+}
+
+/// The files that git did not write over, from what it said about a merge or a checkout
+/// that it refused for them.
+pub(crate) fn in_the_way(said: &str) -> Vec<&str> {
+    let untracked =
+        said.contains("untracked working tree files would be") || said.contains("would lose untracked files");
+    let named = said.lines().filter_map(|line| line.strip_prefix('\t'));
+    named.filter(|name| untracked && !name.is_empty()).collect()
+}
+
+/// The first of `files`, and how many more there are.
+pub(crate) fn some_of<T: AsRef<str>>(files: &[T]) -> String {
+    let named: Vec<&str> = files.iter().take(NAMED).map(AsRef::as_ref).collect();
+    match files.len() - named.len() {
+        0 => named.join(", "),
+        more => format!("{} and {more} more", named.join(", ")),
+    }
+}
+
 /// Move the worktree at `path`, which [`add_worktree_from_ref`] made for the local
 /// branch `branch`, forward to where `team_ref` points after the teammate's branch was
 /// fetched again. Nothing happens when it is there already.
 ///
 /// It moves only when nothing can be lost: the worktree is one Argus made for this
-/// project, it is on `branch`, no file git tracks is changed there, and the fetched
-/// commit builds on the one it has (`git merge --ff-only`). Else it stays as it is, and
-/// the error names the older commit it is at and says why. No hook runs, as when the
-/// worktree was made: the files are a teammate's.
+/// project, it is on `branch`, nobody works in it, no file git tracks is changed there, the
+/// fetched commit builds on the one it has (`git merge --ff-only`), and it brings no file
+/// where one lies that git does not track, ignored ones included: an `.env` of the user's
+/// is one. Else it stays as it is, and the error names the older commit it is at and says
+/// why. No hook and no filter of the repository's settings runs, as when the worktree was
+/// made: the files are a teammate's.
+///
+/// `works_in` says who works in a folder right now, `an agent works there`; it is asked only
+/// when the worktree would move.
 pub fn forward_worktree_to_ref(
     project: &ProjectInfo,
     team_ref: &str,
     branch: &str,
     path: &Path,
     data_dir: &Path,
+    works_in: &dyn Fn(&Path) -> Option<String>,
 ) -> Result<()> {
     crate::bundle::check_team_ref(team_ref)?;
     crate::bundle::check_branch(branch)?;
@@ -356,6 +494,10 @@ pub fn forward_worktree_to_ref(
     if on != branch {
         bail!("{still}: it is not on the branch {branch} any more. Check that branch out there, or remove the worktree and open the branch again.");
     }
+    // Before its changes are spoken of: those of somebody at work are not to be discarded.
+    if let Some(who) = works_in(&path) {
+        bail!("{still}: {who}. Wait until that is done or stop it, then open the branch again.");
+    }
     let tracked = crate::git::status_with(&path, &["--no-renames", "--untracked-files=no"], LOOK)
         .with_context(|| format!("{still}: git could not say whether files are changed there"))?;
     if !tracked.changed.is_empty() {
@@ -371,16 +513,27 @@ pub fn forward_worktree_to_ref(
         "submodule.recurse=false",
         "merge",
         "--ff-only",
+        // Else git writes over a file that it ignores, and says nothing.
+        "--no-overwrite-ignore",
+        // That starts the program that the settings name for it.
+        "--no-verify-signatures",
         "--no-edit",
         "--quiet",
         &target,
     ];
-    let lfs = path_with_lfs();
-    let env: [(&str, &std::ffi::OsStr); 1] = [("PATH", &lfs)];
-    let moved = crate::git::output_from(&path, &args, &env, std::process::Stdio::null(), CHECKOUT);
-    let failure = match moved {
+    let failure = match check_out(&path, &args) {
         Ok(out) if out.ok => return Ok(()),
-        Ok(out) => tail(&String::from_utf8_lossy(&out.stderr)),
+        Ok(out) => {
+            let said = String::from_utf8_lossy(&out.stderr);
+            let files = in_the_way(&said);
+            if !files.is_empty() {
+                bail!(
+                    "{still}: the fetched commit brings files where others lie that git does not track, and those would be lost: {}. Move them to another place, then open the branch again.",
+                    some_of(&files)
+                );
+            }
+            tail(&said)
+        }
         Err(e) => format!("{e:#}"),
     };
     bail!("{still}: git could not move it forward: {failure}")
@@ -388,15 +541,16 @@ pub fn forward_worktree_to_ref(
 
 /// Take back what a failed `git worktree add` left. The folder goes only when
 /// git has it registered as a worktree or it is empty, the branch only while it
-/// still is where it started; both names were free a moment ago.
-fn undo(root: &Path, path: &str, branch: &str, start: &str) {
+/// still is where it started; both names were free a moment ago. No hook is started.
+pub(crate) fn undo(root: &Path, path: &str, branch: &str, start: &str) {
+    let git = |args: &[&str]| crate::git::output_from(root, args, &[], Stdio::null(), LOOK);
     if Path::new(path).exists() {
-        let _ = git(root, &["worktree", "remove", "--force", "--force", path], LOOK);
+        let _ = git(&["worktree", "remove", "--force", "--force", path]);
         let _ = std::fs::remove_dir(path);
     }
     if !Path::new(path).exists() {
         let name = format!("refs/heads/{branch}");
-        let _ = git(root, &["update-ref", "-d", &name, start], LOOK);
+        let _ = git(&["update-ref", "-d", &name, start]);
     }
 }
 
@@ -435,6 +589,7 @@ pub(crate) fn last_lines(text: &str, lines: usize, chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lane::{make_copy, Whose};
 
     #[test]
     fn slugs_are_short_ascii_words() {
@@ -443,6 +598,54 @@ mod tests {
         assert_eq!(slug("修复缓存"), "");
         assert_eq!(slug(&"word ".repeat(20)), "word-word-word-word-word-word-word-word");
         assert_eq!(slug(&"x".repeat(60)).len(), SLUG_MAX);
+    }
+
+    #[test]
+    fn a_worktree_that_is_being_made_does_not_stop_another_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let run = |args: &[&str]| {
+            let me = ["-c", "user.name=Dev", "-c", "user.email=dev@example.com"];
+            assert!(git(&root, &[&me, args].concat(), LOOK).unwrap().ok, "git {args:?}");
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "x"]);
+        run(&["update-ref", "refs/argus/team/bat/fix", "HEAD"]);
+        run(&["worktree", "add", "-q", dir.path().join("new").to_str().unwrap()]);
+        let project = ProjectInfo {
+            id: "p".into(),
+            name: "repo".into(),
+            root: root.clone(),
+            git: true,
+            default_branch: None,
+            worktrees: Vec::new(),
+        };
+        let data = dir.path().join("data");
+        let at = commit(&root, "HEAD").unwrap();
+        let ways: [&(dyn Fn() -> Result<PathBuf> + Sync); 3] = [
+            &|| Ok(add_worktree(&project, &data, "chat", "Say hello", "")?.path),
+            &|| add_worktree_from_ref(&project, "refs/argus/team/bat/fix", "team/bat/fix", &data),
+            &|| Ok(make_copy(&project, &data, "fix", Whose::Own, &at)?.path),
+        ];
+        // Git makes this file of a new worktree first, and then writes into it.
+        let file = root.join(".git/worktrees/new/commondir");
+        let text = std::fs::read(&file).unwrap();
+        for way in ways {
+            std::fs::write(&file, "").unwrap();
+            let made = std::thread::scope(|threads| {
+                let made = threads.spawn(way);
+                std::thread::sleep(Duration::from_millis(300));
+                std::fs::write(&file, &text).unwrap();
+                made.join().unwrap()
+            });
+            assert!(made.unwrap().join(".git").exists());
+        }
+        // It ends when the file stays empty, and leaves no folder.
+        std::fs::write(&file, "").unwrap();
+        let why = make_copy(&project, &data, "docs", Whose::Own, &at).unwrap_err();
+        assert!(format!("{why:#}").contains("/commondir: "), "{why:#}");
+        assert_eq!(std::fs::read_dir(data.join("worktrees/repo")).unwrap().count(), 3);
     }
 
     #[test]
@@ -490,6 +693,100 @@ mod tests {
             "{failed:#}"
         );
         assert!(!data.join("worktrees/repo/chat-stuck").exists());
+    }
+
+    /// Hooks are taken from the repository's git folder and from a folder of the account's, and
+    /// never from among the files, however they get to be there.
+    #[cfg(unix)]
+    #[test]
+    fn no_hook_that_lies_among_the_files_runs_for_a_new_worktree() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().canonicalize().unwrap();
+        let (root, data, mark) = (dir.join("repo"), dir.join("data"), dir.join("ran"));
+        std::fs::create_dir_all(root.join(".hooks")).unwrap();
+        let run = |args: &[&str]| {
+            let me = ["-c", "user.name=Dev", "-c", "user.email=dev@example.com"];
+            assert!(git(&root, &[&me, args].concat(), LOOK).unwrap().ok, "git {args:?}");
+        };
+        run(&["init", "-q", "-b", "main"]);
+        let script = |path: &Path| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            // Through another process, else another test's child can hold it open for writing.
+            let text = format!("#!/bin/sh\ntouch '{}'\n", mark.display());
+            let made = Command::new("sh")
+                .args(["-c", "printf '%s' \"$1\" > \"$2\" && chmod +x \"$2\"", "sh", &text])
+                .arg(path)
+                .status();
+            assert!(made.unwrap().success());
+        };
+        script(&root.join(".hooks/post-checkout"));
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "x"]);
+        let project = ProjectInfo {
+            id: "p".into(),
+            name: "repo".into(),
+            root: root.clone(),
+            git: true,
+            default_branch: None,
+            worktrees: Vec::new(),
+        };
+        let ran = || {
+            let _ = std::fs::remove_file(&mark);
+            let made = add_worktree(&project, &data, "chat", "Say hello", "").unwrap();
+            assert!(made.path.join(".hooks/post-checkout").exists());
+            mark.exists()
+        };
+        // A folder of the checkout, by its short name, by its full one, and one of another
+        // checkout of the same repository.
+        run(&["config", "core.hooksPath", ".hooks"]);
+        assert!(!ran(), "a hook among the files ran");
+        let full = root.join(".hooks");
+        run(&["config", "core.hooksPath", full.to_str().unwrap()]);
+        assert!(!ran(), "a hook among the files ran");
+        let other = dir.join("other");
+        run(&["worktree", "add", "-q", "-b", "other", other.to_str().unwrap()]);
+        run(&["config", "core.hooksPath", other.join(".hooks").to_str().unwrap()]);
+        assert!(!ran(), "a hook of another worktree ran");
+        // One that is not there yet is among the files too.
+        run(&["config", "core.hooksPath", ".later/hooks"]);
+        assert!(hooks_in_tree(&root) && !ran());
+        run(&["config", "--unset", "core.hooksPath"]);
+
+        // The git folder's own, a link in there to a script of the project, and the folder as a
+        // whole a link.
+        let own = root.join(".git/hooks");
+        let _ = std::fs::remove_dir_all(&own);
+        script(&own.join("post-checkout"));
+        assert!(!hooks_in_tree(&root) && ran(), "the repository's own hook did not run");
+        std::fs::remove_file(own.join("post-checkout")).unwrap();
+        symlink("../../.hooks/post-checkout", own.join("post-checkout")).unwrap();
+        assert!(!ran(), "a link to a script among the files ran");
+        std::fs::remove_dir_all(&own).unwrap();
+        symlink("../.hooks", &own).unwrap();
+        assert!(!ran(), "a link to a folder among the files ran");
+
+        // The account's folder lies in no checkout.
+        let account = dir.join("account/hooks");
+        script(&account.join("post-checkout"));
+        run(&["config", "core.hooksPath", account.to_str().unwrap()]);
+        assert!(!hooks_in_tree(&root) && ran(), "the account's hook did not run");
+    }
+
+    #[test]
+    fn a_reason_names_the_first_files() {
+        assert_eq!(some_of(&["a"]), "a");
+        assert_eq!(some_of(&["a", "b", "c", "d", "e"]), "a, b, c, d, e");
+        assert_eq!(
+            some_of(&["a", "b", "c", "d", "e", "f", "g"]),
+            "a, b, c, d, e and 2 more"
+        );
+        let said = "error: The following untracked working tree files would be overwritten by merge:\n\t.env\n\ta b\nPlease move or remove them before you merge.\nerror: Updating the following directories would lose untracked files in them:\n\tcache\n\nAborting\n";
+        assert_eq!(in_the_way(said), [".env", "a b", "cache"]);
+        // A tracked file that is changed is another matter.
+        let said =
+            "error: Your local changes to the following files would be overwritten by merge:\n\ta.txt\nAborting\n";
+        assert_eq!(in_the_way(said), [] as [&str; 0]);
     }
 
     #[test]

@@ -121,7 +121,7 @@ fn thread_brief(
 /// into `pick` what its settings name now, a model, which brings their level with it, or only
 /// a level, which brings their model. Whether that is enough: where they name neither and
 /// somebody did for the last run, only a new thread has what Codex takes by itself.
-fn own_setting(pick: &mut Use, own: (Option<String>, Option<String>), was_named: bool) -> bool {
+pub(crate) fn own_setting(pick: &mut Use, own: (Option<String>, Option<String>), was_named: bool) -> bool {
     match own {
         (Some(model), _) => pick.model = model,
         (None, Some(effort)) => pick.effort = effort,
@@ -198,6 +198,7 @@ pub(crate) fn cli_start(
         mcp_url: host.mcp_url().filter(|_| tells),
         options,
         prompt,
+        fence: None,
     };
     Ok((start, note))
 }
@@ -228,7 +229,7 @@ fn halt(error: &anyhow::Error) -> (QueueState, String) {
 }
 
 /// `text` with a capital first letter, as a sentence of its own.
-fn capital(text: &str) -> String {
+pub(crate) fn capital(text: &str) -> String {
     let mut letters = text.chars();
     match letters.next() {
         Some(first) => first.to_uppercase().chain(letters).collect(),

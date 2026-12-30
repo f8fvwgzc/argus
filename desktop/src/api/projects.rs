@@ -337,6 +337,8 @@ wire! {
         pub dirty: i64,
         pub commits: Vec<ReviewCommit>,
         pub files: Vec<ReviewFile>,
+        /// How many files more are changed: the engine cuts a list that would get too long.
+        pub more: i64,
     }
 
     /// A commit between base and head.
@@ -357,6 +359,9 @@ wire! {
         pub deletions: i64,
         pub generated: bool,
         pub binary: bool,
+        /// Why only its name is told, as the end of a sentence. Of a file that is not shown,
+        /// which is `binary` too.
+        pub not_shown: Option<String>,
     }
 
     /// `GET projects/<id>/review/diff?worktree=&path=`.
@@ -364,6 +369,10 @@ wire! {
         pub path: String,
         pub truncated: bool,
         pub hunks: Vec<Hunk>,
+        /// Why nothing of it is shown, as the end of a sentence.
+        pub not_shown: Option<String>,
+        /// Values in it are hidden.
+        pub masked: bool,
     }
 
     /// A diff hunk.

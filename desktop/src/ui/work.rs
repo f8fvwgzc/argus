@@ -7,10 +7,9 @@
 //!  Conversations   Chats | Sessions | Live, and
 //!                  under it the list of that kind    ChatsView, SessionPage or LiveView
 //!  Reviews         ReviewListView                    ReviewerView
-//!  Team            none                              TeamView: the workspace of the project
 //! ```
 //!
-//! Each of the six views is made the first time its part is shown, once, and kept for the life
+//! Each of the five views is made the first time its part is shown, once, and kept for the life
 //! of the window, as the shell keeps its sections: what was typed, scrolled to and asked for is
 //! there again when the user comes back. Which one is shown follows the place alone
 //! ([`Place::part`](crate::state::Place) and [`Place::conversations`](crate::state::Place)).
@@ -23,7 +22,7 @@ use super::live::{LiveData, LiveView};
 use super::projects::SessionPage;
 use super::projects::data::ProjectData;
 use super::reviewer::{ReviewData, ReviewerView};
-use super::team::{TeamData, TeamView};
+use super::team::TeamData;
 use crate::state::{AppState, ConvKind, ProjectPart};
 
 /// The data the parts of a project show. The shell owns each of them once and shares them with
@@ -47,7 +46,6 @@ pub struct WorkView {
     sessions: Option<Entity<SessionPage>>,
     live: Option<Entity<LiveView>>,
     reviews: Option<Entity<ReviewerView>>,
-    team: Option<Entity<TeamView>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -62,7 +60,6 @@ impl WorkView {
             sessions: None,
             live: None,
             reviews: None,
-            team: None,
             _subscriptions: subscriptions,
         }
     }
@@ -86,11 +83,6 @@ impl WorkView {
             (ProjectPart::Reviews, _) => self
                 .reviews
                 .get_or_insert_with(|| cx.new(|cx| ReviewerView::new(state, data.reviews, window, cx)))
-                .clone()
-                .into(),
-            (ProjectPart::Team, _) => self
-                .team
-                .get_or_insert_with(|| cx.new(|cx| TeamView::new(state, data.team, window, cx)))
                 .clone()
                 .into(),
             (ProjectPart::Conversations, ConvKind::Chats) => self

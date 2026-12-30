@@ -219,6 +219,12 @@ pub fn connect_snippets(base: &str) -> (String, String) {
     )
 }
 
+/// What the user agrees to before Argus is stopped. The team link ends with it.
+const STOP_TEXT: &str = "While the proxy is stopped, Codex's model requests and the graph tools fail until it runs \
+                         again, unless you disconnect Codex first. The chats, the work on issues, the reviews and what \
+                         your agent does for a workspace stop too, and the members of your workspaces see this \
+                         computer as away.";
+
 /// What the user agrees to before an update is installed.
 fn update_text(to: &str) -> String {
     format!("Argus {to} replaces the installed version and the proxy restarts. This {STOPS}")
@@ -1414,8 +1420,7 @@ impl SettingsView {
                                 window,
                                 cx,
                                 "Stop Argus?",
-                                "While the proxy is stopped, Codex's model requests and the graph tools fail until \
-                                 it runs again, unless you disconnect Codex first.",
+                                STOP_TEXT,
                                 "Stop Argus",
                                 |this, window, cx| this.run_daemon(DaemonAction::Stop, window, cx),
                             )
@@ -2302,8 +2307,16 @@ mod tests {
         assert_eq!(
             update_text("0.1.1"),
             "Argus 0.1.1 replaces the installed version and the proxy restarts. This pauses Codex's requests for a few \
-             seconds and stops the chats, the work on issues and the reviews that run now."
+             seconds and stops what runs now: the chats, the work on issues, the reviews and what your agent does for \
+             a workspace."
         );
+        // Stopping it for good names the same, and what the others see then.
+        for stops in [
+            "the reviews and what your agent does for a workspace stop",
+            "see this computer as away",
+        ] {
+            assert!(STOP_TEXT.contains(stops), "{stops}");
+        }
     }
 
     #[test]

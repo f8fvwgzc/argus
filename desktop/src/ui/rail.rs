@@ -6,6 +6,8 @@
 //!  ▥ •     Projects (⌘1): a dot while a run goes on in a project, or something waits for the user
 //!  ⑂       Repository (⌘2): the repository of the same chosen project
 //!  ▦       Dashboard (⌘3)
+//!  ⚇ •     Workspaces (⌘4): a dot while something waits for this person there (somebody wants in,
+//!          changes do not fit, a new post names them) or an own agent works; the tooltip says it
 //!          each has a tooltip that names it and its shortcut; the chosen one stands on the
 //!          surface with a light ring
 //!
@@ -31,6 +33,7 @@ use super::chats::{self, ChatData};
 use super::projects::style;
 use super::reviewer::ReviewData;
 use super::sidebar::{EngineNote, Lead, rail_icon};
+use super::team::{TeamData, words};
 use super::{icons, parts, search};
 use crate::state::{AppState, Rail, SettingsPage};
 use crate::theme::{self, Palette};
@@ -41,6 +44,7 @@ pub struct IconRail {
     board: Entity<BoardData>,
     reviews: Entity<ReviewData>,
     chats: Entity<ChatData>,
+    team: Entity<TeamData>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -50,6 +54,7 @@ impl IconRail {
         board: Entity<BoardData>,
         reviews: Entity<ReviewData>,
         chats: Entity<ChatData>,
+        team: Entity<TeamData>,
         cx: &mut Context<Self>,
     ) -> Self {
         // The dots follow what runs and what waits.
@@ -58,18 +63,23 @@ impl IconRail {
             cx.observe(&board, |_, _, cx| cx.notify()),
             cx.observe(&reviews, |_, _, cx| cx.notify()),
             cx.observe(&chats, |_, _, cx| cx.notify()),
+            cx.observe(&team, |_, _, cx| cx.notify()),
         ];
         Self {
             state,
             board,
             reviews,
             chats,
+            team,
             _subscriptions: subscriptions,
         }
     }
 
     /// The places, from the top. Projects carries the dot the six icons of 0.5.5 had between
     /// them: a session, an issue, a review or a chat is at work, or a chat waits for the user.
+    /// Workspaces has one while something waits for this person, or an own agent works there: the
+    /// numbers are in the status, which is asked for always; the names of those who want in are
+    /// known while the workspaces are asked for.
     fn places(&self, p: &Palette, cx: &Context<Self>) -> Vec<AnyElement> {
         let state = self.state.read(cx);
         let current = state.place.section.rail();
@@ -78,12 +88,20 @@ impl IconRail {
             .projects
             .as_ref()
             .is_some_and(|all| all.projects.iter().any(|p| p.running > 0));
+        let team = self.team.read(cx);
+        let counted = state.status.as_ref().and_then(|status| status.team.clone());
+        let counted = counted.or_else(|| team.link.as_ref().map(|link| link.counted()));
+        let waits = words::waits(counted.as_ref(), &state.prefs.team_seen);
+        let (joins, working) = counted.as_ref().map_or((0, 0), |team| (team.joins, team.working));
+        let there = words::waits_words(waits, team.joins(), joins).or_else(|| words::agents_at_work(working));
         let works = Works {
             sessions,
             board: self.board.read(cx).any_running(),
             reviews: self.reviews.read(cx).any_running(),
             chats: open_chats.iter().any(|chat| chat.is_running()),
             waits: open_chats.iter().any(|chat| chat.is_waiting()),
+            asked: waits > 0,
+            agents: working > 0,
         };
         Rail::TOP
             .into_iter()
@@ -92,8 +110,13 @@ impl IconRail {
                 let dot =
                     mark.map(|mark| style::dot(SharedString::from(format!("rail-dot-{rail:?}")), mark, theme::DOT, p));
                 let name = format!("{} ({})", rail.label(), rail.shortcut());
-                let words = match chats::words::at_work(open_chats).filter(|_| rail == Rail::Projects) {
-                    Some(at_work) => format!("{name}\nChats: {at_work}"),
+                let more = match rail {
+                    Rail::Projects => chats::words::at_work(open_chats).map(|at_work| format!("Chats: {at_work}")),
+                    Rail::Workspaces => there.clone(),
+                    _ => None,
+                };
+                let words = match more {
+                    Some(more) => format!("{name}\n{more}"),
                     None => name,
                 };
                 let state = self.state.clone();
@@ -155,7 +178,7 @@ fn look_button(dark: bool) -> (Icon, &'static str) {
     }
 }
 
-/// What goes on under the Projects icon.
+/// What goes on under the icons that can have a dot.
 #[derive(Debug, Clone, Copy, Default)]
 struct Works {
     sessions: bool,
@@ -164,16 +187,21 @@ struct Works {
     chats: bool,
     /// A chat waits for the user.
     waits: bool,
+    /// Something waits for the user in a workspace.
+    asked: bool,
+    /// An agent of this computer works for a workspace.
+    agents: bool,
 }
 
 impl Works {
     /// The dot of an icon. Waiting comes before working: it is the user's turn.
     fn mark(self, rail: Rail) -> Option<style::Live> {
-        if rail != Rail::Projects {
-            return None;
-        }
-        let works = self.sessions || self.board || self.reviews || self.chats;
-        match (self.waits, works) {
+        let (waits, works) = match rail {
+            Rail::Projects => (self.waits, self.sessions || self.board || self.reviews || self.chats),
+            Rail::Workspaces => (self.asked, self.agents),
+            Rail::Repository | Rail::Dashboard | Rail::Settings => (false, false),
+        };
+        match (waits, works) {
             (true, _) => Some(style::Live::NeedsYou),
             (false, true) => Some(style::Live::Working),
             (false, false) => None,
@@ -270,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn only_projects_has_a_dot_and_waiting_comes_first() {
+    fn projects_and_workspaces_have_a_dot_and_waiting_comes_first() {
         let none = Works::default();
         for rail in Rail::ALL {
             assert_eq!(none.mark(rail), None);
@@ -285,6 +313,7 @@ mod tests {
             assert_eq!(works.mark(Rail::Projects), Some(style::Live::Working), "{works:?}");
             assert_eq!(works.mark(Rail::Repository), None);
             assert_eq!(works.mark(Rail::Dashboard), None);
+            assert_eq!(works.mark(Rail::Workspaces), None);
             assert_eq!(works.mark(Rail::Settings), None);
         }
         let waits = Works {
@@ -293,5 +322,13 @@ mod tests {
             ..none
         };
         assert_eq!(waits.mark(Rail::Projects), Some(style::Live::NeedsYou));
+        // What waits in a workspace, and an agent that works there, are under its icon alone.
+        let agents = Works { agents: true, ..none };
+        let asked = Works { asked: true, ..agents };
+        for rail in Rail::ALL {
+            let dot = |live: style::Live| (rail == Rail::Workspaces).then_some(live);
+            assert_eq!(agents.mark(rail), dot(style::Live::Working), "{rail:?}");
+            assert_eq!(asked.mark(rail), dot(style::Live::NeedsYou), "{rail:?}");
+        }
     }
 }

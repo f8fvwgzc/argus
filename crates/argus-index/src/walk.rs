@@ -9,6 +9,7 @@
 use crate::checkout::{is_checkout, is_inside_another, is_submodule};
 use crate::{git, lang_of, SKIP_DIRS};
 use anyhow::Result;
+use argus_core::inside::is_file_inside;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -22,7 +23,7 @@ pub(crate) struct Found {
     pub path: PathBuf,
     /// Its size.
     pub bytes: u64,
-    /// The path is a link, to a file that can be anywhere.
+    /// The path is a link, to a file that lies somewhere else in the folder.
     pub is_link: bool,
 }
 
@@ -57,14 +58,14 @@ pub(crate) fn walk(root: &Path) -> Result<Walked> {
         if holds_others && is_checkout_of_another(&entry) {
             checkouts.push(entry.into_path());
         } else {
-            walked.files.extend(file(entry));
+            walked.files.extend(file(root, entry));
         }
     }
     let tracked = tracked_besides(root, &checkouts, &walked.files);
     if !tracked.is_empty() {
         for entry in walker(root, Some(tracked)).build() {
             let entry = walked.opened(entry)?;
-            walked.files.extend(entry.and_then(file));
+            walked.files.extend(entry.and_then(|entry| file(root, entry)));
         }
     }
     add_go_files(root, &mut walked);
@@ -99,8 +100,8 @@ impl Walked {
         }
     }
 
-    /// Keeps a link to a source, which can be anywhere, and the `.ignore` of a folder, which
-    /// can be ignored itself.
+    /// Keeps a link to a source, whose file git may not know, and the `.ignore` of a folder,
+    /// which can be ignored itself.
     fn note(&mut self, entry: &ignore::DirEntry) {
         let path = entry.path();
         let found = if entry.path_is_symlink() {
@@ -145,7 +146,12 @@ fn walker(root: &Path, only: Option<HashSet<PathBuf>>) -> ignore::WalkBuilder {
     walk
 }
 
-fn file(entry: ignore::DirEntry) -> Option<Found> {
+/// `None` for a link that leads out of `root`: what lies there is no part of the project, and
+/// the graph tells what a file says to programs that cannot read the rest of the disk.
+fn file(root: &Path, entry: ignore::DirEntry) -> Option<Found> {
+    if entry.path_is_symlink() && !is_file_inside(root, entry.path()) {
+        return None;
+    }
     // Of what a link leads to, not of the link.
     let on_disk = std::fs::metadata(entry.path()).ok().filter(|m| m.is_file())?;
     Some(Found {
@@ -201,7 +207,7 @@ fn add_go_files(root: &Path, walked: &mut Walked) {
                 .to_str()
                 .is_some_and(|n| GO_FILES.iter().any(|go| n.eq_ignore_ascii_case(go)));
             let path = entry.path();
-            if is_go && path.is_file() && !known.contains(&path) {
+            if is_go && is_file_inside(root, &path) && !known.contains(&path) {
                 walked.unreported.insert(path.clone());
                 walked.files.push(Found {
                     path,
@@ -423,15 +429,37 @@ mod tests {
     #[test]
     fn a_link_to_a_file_that_is_too_large_is_left_out_like_the_file() {
         let dir = tempfile::tempdir().unwrap();
-        let outside = dir.path().canonicalize().unwrap();
-        let root = outside.join("shop");
+        let root = dir.path().canonicalize().unwrap();
         write(&root, &["app.py"]);
         for (name, bytes) in [("large.c", 17 << 20), ("small.c", 1 << 10)] {
-            fs::File::create(outside.join(name)).unwrap().set_len(bytes).unwrap();
-            std::os::unix::fs::symlink(outside.join(name), root.join(name)).unwrap();
-            fs::copy(outside.join(name), root.join(format!("own_{name}"))).unwrap();
+            fs::File::create(root.join(name)).unwrap().set_len(bytes).unwrap();
+            std::os::unix::fs::symlink(name, root.join(format!("link_to_{name}"))).unwrap();
         }
-        assert_eq!(scanned(&root), ["app.py", "own_small.c", "small.c"]);
+        assert_eq!(scanned(&root), ["app.py", "link_to_small.c", "small.c"]);
+    }
+
+    /// Whoever writes to a repository makes the links in it, and the graph is read by programs
+    /// that cannot read the disk.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_leads_out_of_the_folder_is_no_file_of_it() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().canonicalize().unwrap();
+        let root = outside.join("shop");
+        write(&outside, &["notes.py", "go.mod", "others/api.ts"]);
+        write(&root, &["app.py", "web/a.ts"]);
+        symlink("../notes.py", root.join("notes.py")).unwrap();
+        symlink(outside.join("notes.py"), root.join("web/whole.py")).unwrap();
+        symlink("web/whole.py", root.join("by_two.py")).unwrap();
+        symlink("../go.mod", root.join("go.mod")).unwrap();
+        symlink("../others", root.join("others")).unwrap();
+        symlink("app.py", root.join("own.py")).unwrap();
+        assert_eq!(scanned(&root), ["app.py", "own.py", "web/a.ts"]);
+        // Also one that git keeps in spite of a `.gitignore`.
+        track(&root, &["app.py", "notes.py"]);
+        append(&root, ".gitignore", "notes.py\n");
+        assert_eq!(scanned(&root), ["app.py", "own.py", "web/a.ts"]);
     }
 
     /// `CLAUDE.md` is often a link to `AGENTS.md`.
@@ -443,7 +471,16 @@ mod tests {
         let outside = dir.path().canonicalize().unwrap();
         let root = outside.join("shop");
         write(&outside, &["rules.md"]);
-        write(&root, &["AGENTS.md", "app.py", "private/notes.md", "web/theme.css"]);
+        write(
+            &root,
+            &[
+                "AGENTS.md",
+                "app.py",
+                "private/notes.md",
+                "private/rules.md",
+                "web/theme.css",
+            ],
+        );
         append(&root, ".gitignore", "private/\n");
         let links = [
             ("AGENTS.md", "CLAUDE.md"),
@@ -451,12 +488,13 @@ mod tests {
             ("../CLAUDE.md", "web/CLAUDE.md"),
             ("web/theme.css", "theme.css"),
             // The text of these is nowhere else, and is given once.
-            ("../rules.md", "RULES.md"),
+            ("private/rules.md", "RULES.md"),
             ("private/notes.md", "NOTES.md"),
             ("../private/notes.md", "web/NOTES.md"),
             // Another module in each folder.
             ("../app.py", "web/app.py"),
             ("gone.md", "OLD.md"),
+            ("../rules.md", "OUT.md"),
         ];
         for (to, link) in links {
             symlink(to, root.join(link)).unwrap();

@@ -43,6 +43,7 @@ pub use tables::{nearest_tables, TableCandidate};
 pub use text::render;
 
 use anyhow::{bail, Result};
+use argus_core::inside::{is_file_inside, read_inside};
 use argus_core::NodeRec;
 use argus_index::wording::Reach;
 use argus_store::GraphStore;
@@ -166,7 +167,7 @@ impl Asked {
                 let mut files: Vec<String> = known
                     .filter(|f| everything || f == path || f.starts_with(&inside))
                     .collect();
-                if files.is_empty() && root.join(path).is_file() {
+                if files.is_empty() && is_file_inside(root, path) {
                     files.push(path.to_string());
                 }
                 if files.is_empty() {
@@ -240,7 +241,7 @@ pub fn report(store: &dyn GraphStore, root: &Path, asked: &Asked, until: Instant
 /// `None` when one is gone, or when they are no longer as alike as `same` says.
 pub fn now(root: &Path, same: &Same) -> Option<Same> {
     let find = |node: &NodeRec| {
-        let src = std::fs::read(root.join(&node.file_path)).ok()?;
+        let src = read_inside(root, &node.file_path).ok()?;
         let file = read_file(&node.file_path, &src);
         file.functions.into_iter().find(|f| f.node.id == node.id)
     };
@@ -283,7 +284,7 @@ fn look(store: &dyn GraphStore, root: &Path, files: &[String], opts: &SameOption
         let changed: Vec<String> = old
             .into_iter()
             .filter(|path| {
-                let now = std::fs::read(root.join(path)).map(|src| argus_core::content_hash(&src));
+                let now = read_inside(root, path).map(|src| argus_core::content_hash(&src));
                 now.ok().as_deref() != hashes.get(path).copied()
             })
             .map(str::to_string)

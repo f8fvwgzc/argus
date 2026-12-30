@@ -3998,8 +3998,8 @@ fn a_run_of_the_issue_board_keeps_the_effort_the_user_chose() {
     );
     // Also behind a brief longer than what the router reads.
     let long = format!("Issue #1: x\n\n{}\n\n{BOARD_RULES}", "brief ".repeat(5_000));
-    assert!(inspect(&first_request(&cwd, "c", &long)).board_run);
-    assert!(!inspect(&first_request(&cwd, "c", ABOUT_ONE_FILE)).board_run);
+    assert!(inspect(&first_request(&cwd, "c", &long)).own_run);
+    assert!(!inspect(&first_request(&cwd, "c", ABOUT_ONE_FILE)).own_run);
 
     // It has its brief in either arm, so it is in none.
     r.api("/argus/api/settings", &json!({ "holdout_share": 1.0 }));

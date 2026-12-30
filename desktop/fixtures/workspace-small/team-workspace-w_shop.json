@@ -1,0 +1,166 @@
+{
+  "now": "2026-12-29T10:45:00Z",
+  "id": "w_shop",
+  "name": "shop",
+  "project_id": "0718293a4b5c6d7e",
+  "role": "participant",
+  "admin": "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93",
+  "me": "5d17c0be94a2386f71e5d3084bc9a6f2e80d47b1365c92fa0e8b7d4163c5f29a",
+  "agents_read": true,
+  "invite": null,
+  "repos": [
+    {
+      "id": "r_7c1e4a90b2d35f68",
+      "name": "web",
+      "kind": "frontend",
+      "first": true,
+      "project_id": "0718293a4b5c6d7e",
+      "path": "/Users/bat/src/shop-web",
+      "candidates": [],
+      "here": [
+        "5d17c0be94a2386f71e5d3084bc9a6f2e80d47b1365c92fa0e8b7d4163c5f29a",
+        "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93"
+      ],
+      "can_remove": false
+    }
+  ],
+  "branches": [
+    {
+      "id": "b_0000000000000001",
+      "name": "fix-login",
+      "state": "open",
+      "made_by": {
+        "member": "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93",
+        "name": "Saraa",
+        "agent": true
+      },
+      "made_at": "2026-12-29T09:00:00Z",
+      "at": "2026-12-29T10:44:20Z",
+      "repos": [
+        {
+          "repo": "r_7c1e4a90b2d35f68",
+          "connected": true,
+          "line": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+          "start": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+          "files": 3,
+          "ahead": 4,
+          "waits_for": null,
+          "copy": {
+            "worktree": "/Users/bat/.argus/worktrees/web/fix-login",
+            "branch": "argus/fix-login",
+            "state": "changed",
+            "files": 2,
+            "why": null,
+            "marked": [],
+            "by": null
+          },
+          "agent_copy": null,
+          "others": [
+            {
+              "member": "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93",
+              "name": "Saraa",
+              "agent": true,
+              "state": "working",
+              "files": 2
+            },
+            {
+              "member": "d09b5f37a2e84c16b3f70d9e15c8a42670e3b1f9d4a86c2507b9e1d38f4a6c52",
+              "name": "Tomo",
+              "agent": false,
+              "state": "changed",
+              "files": 1
+            }
+          ],
+          "conflicts": [],
+          "stuck": [],
+          "pull": {
+            "number": 12,
+            "state": "open",
+            "draft": true,
+            "url": "https://github.com/example/shop-web/pull/12",
+            "by": "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93",
+            "by_name": "Saraa",
+            "mine": false,
+            "behind": 2
+          },
+          "pull_ready": {
+            "ok": true,
+            "why": null,
+            "base": "main"
+          },
+          "publishing": null
+        }
+      ]
+    }
+  ],
+  "agent": {
+    "chosen": true,
+    "level": "answers",
+    "program": "codex",
+    "label": "Codex",
+    "use": null,
+    "draft": true,
+    "per_hour": 10,
+    "per_day": 40,
+    "state": "ready",
+    "why": null,
+    "until": null,
+    "hour": 0,
+    "today": 1,
+    "turn": null,
+    "waiting": []
+  },
+  "members": [
+    {
+      "id": "5d17c0be94a2386f71e5d3084bc9a6f2e80d47b1365c92fa0e8b7d4163c5f29a",
+      "name": "Bat",
+      "role": "participant",
+      "me": true,
+      "state": "online",
+      "last_seen": "2026-12-29T10:44:50Z",
+      "handle": "bat",
+      "version": 2,
+      "takes_part": true,
+      "agent": {
+        "handle": "bat-agent",
+        "by": "codex",
+        "level": "answers",
+        "state": "ready",
+        "branch": null,
+        "since": null,
+        "until": null,
+        "why": null
+      },
+      "worktrees": [],
+      "running": []
+    },
+    {
+      "id": "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93",
+      "name": "Saraa",
+      "role": "admin",
+      "me": false,
+      "state": "online",
+      "last_seen": "2026-12-29T10:44:50Z",
+      "handle": "saraa",
+      "version": 2,
+      "takes_part": true,
+      "agent": {
+        "handle": "saraa-agent",
+        "by": "claude",
+        "level": "changes",
+        "state": "ready",
+        "branch": null,
+        "since": null,
+        "until": null,
+        "why": null
+      },
+      "worktrees": [],
+      "running": []
+    }
+  ],
+  "shared": [],
+  "overlaps": [],
+  "drafts": [],
+  "last_seq": 3,
+  "agents_paused": null
+}

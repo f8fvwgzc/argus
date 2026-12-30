@@ -732,12 +732,30 @@ fn a_worktree_is_looked_at_and_committed() {
         meta("thread-chat", cwd.to_str().unwrap(), extra)
             + &line(&now_iso(), "event_msg", json!({ "type": "task_started" }))
     };
+    assert!(!p.chat_in(&ctx, &f.repo));
     std::fs::write(&chat, begun("argus")).unwrap();
     let busy = act(&p, &f, &id, step(&repo), None).unwrap_err();
     assert!(busy.starts_with("a chat is at work in this worktree"), "{busy}");
     assert_eq!(git(&f.repo, &["rev-parse", "HEAD"]), f.second);
+    // Whoever else asks hears the same, for this checkout and for no other of the project.
+    let inside = f.home.join("inside");
+    assert!(p.chat_in(&ctx, &f.repo) && !p.chat_in(&ctx, &f.wt) && !p.chat_in(&ctx, &inside));
     let ended = line(&now_iso(), "event_msg", json!({ "type": "task_complete" }));
     std::fs::write(&chat, begun("argus") + &ended).unwrap();
+    assert!(!p.chat_in(&ctx, &f.repo));
+    // A chat in a checkout that was made a moment ago, which lies in the other one.
+    let below = f.repo.join("copies/12");
+    git(&f.repo, &["worktree", "add", "-q", "--detach", below.to_str().unwrap()]);
+    let new_chat = f
+        .home
+        .join("sessions/2026/01/01/rollout-2026-01-01T00-00-10-00000000-0000-0000-0000-000000000010.jsonl");
+    let extra = json!({ "originator": "argus", "source": "vscode" });
+    let there = meta("thread-new", below.to_str().unwrap(), extra);
+    let open = line(&now_iso(), "event_msg", json!({ "type": "task_started" }));
+    std::fs::write(&new_chat, there + &open).unwrap();
+    assert!(p.chat_in(&ctx, &below), "a checkout that is in no list yet");
+    std::fs::remove_file(&new_chat).unwrap();
+    git(&f.repo, &["worktree", "remove", "--force", below.to_str().unwrap()]);
 
     // Two clicks: the second one comes while a hook of the first one runs.
     let (began, go) = (f.home.join("began"), f.home.join("go"));
@@ -785,6 +803,55 @@ fn a_worktree_is_looked_at_and_committed() {
     let new = f.home.join("new");
     git(&f.repo, &["worktree", "add", "-q", "-b", "x", new.to_str().unwrap()]);
     assert_eq!(look(new.to_str().unwrap()).unwrap()["branch"], "x");
+}
+
+/// Whoever works in a worktree can write the file that says which repository it is of.
+#[cfg(unix)]
+#[test]
+fn nothing_is_done_in_a_worktree_that_was_led_to_another_repository() {
+    let f = fixture();
+    let p = Projects::new();
+    let id = id_of(&p, &f, "repo-a");
+    let (new, other, mark) = (f.home.join("new"), f.home.join("other"), f.home.join("ran"));
+    std::fs::create_dir(&other).unwrap();
+    git(&other, &["init", "-q", "-b", "x"]);
+    for repo in [&f.repo, &other] {
+        let hooks = repo.join(".git/hooks");
+        for (name, value) in [
+            ("user.name", "Dev"),
+            ("user.email", "dev@example.com"),
+            ("commit.gpgSign", "false"),
+            ("core.hooksPath", hooks.to_str().unwrap()),
+        ] {
+            git(repo, &["config", name, value]);
+        }
+    }
+    let hook = other.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", mark.display())).unwrap();
+    let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&hook, executable).unwrap();
+
+    git(&f.repo, &["worktree", "add", "-q", "-b", "x", new.to_str().unwrap()]);
+    std::fs::write(new.join("c.rs"), "fn c() {}\n").unwrap();
+    let written = std::fs::read(new.join(".git")).unwrap();
+    std::fs::write(new.join(".git"), format!("gitdir: {}\n", other.join(".git").display())).unwrap();
+    let step = json!({ "worktree": new, "do": "commit", "message": "Add c" });
+    let done = act(&p, &f, &id, step.clone(), None);
+    assert!(!mark.exists(), "a program of the other repository ran: {done:?}");
+    let why = done.unwrap_err();
+    assert!(why.contains("somebody changed the file .git"), "{why}");
+    let query = format!("worktree={}", enc(new.to_str().unwrap()));
+    for page in ["git", "review"] {
+        let why = get(&p, &f, &format!("projects/{id}/{page}"), &query)
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("somebody changed the file .git"), "{page}: {why}");
+    }
+
+    std::fs::write(new.join(".git"), written).unwrap();
+    act(&p, &f, &id, step, None).unwrap();
+    assert_eq!(git(&f.repo, &["log", "-1", "--format=%s", "x"]), "Add c");
 }
 
 /// Whoever works in a repository can write its settings, and they can name

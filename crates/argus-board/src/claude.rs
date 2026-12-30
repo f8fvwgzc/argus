@@ -2,18 +2,23 @@
 //! it prints (code.claude.com/docs, "Headless mode" and "Sandboxing"). A
 //! message this version does not know is skipped.
 
-use crate::cli::{Dialect, Start, GRAPH};
+use crate::cli::{Dialect, Fence, Start, GRAPH, MEMORY};
 use crate::events::{error_text, is_thread_id, plain_values, shown_path, text_of, Event};
 use crate::model::Mode;
 use crate::permissions;
+use crate::visit::closed::any_letter;
 use argus_providers::{Heard, Tokens};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The tools a run that changes files has of Claude Code's own. The others, for
 /// teams, timers and messages, have no use here and double its prompt.
 const WORK_TOOLS: &str = "Bash,Read,Edit,Write,NotebookEdit,Glob,Grep,Skill";
+/// The same with a fence, where the skills of the developer and of the folder do not count.
+const FENCED_WORK_TOOLS: &str = "Bash,Read,Edit,Write,NotebookEdit,Glob,Grep";
+const READ_TOOLS: &str = "Read,Grep,Glob";
 
 pub(crate) const DIALECT: Dialect = Dialect {
     args,
@@ -34,7 +39,8 @@ pub(crate) const DIALECT: Dialect = Dialect {
 
 /// `claude -p --output-format stream-json --verbose [--model <model>]
 /// [--effort <effort>] [--resume <id>]`, then what it may do. Nobody is there
-/// to be asked: what is not allowed here is refused.
+/// to be asked: what is not allowed here is refused. A run with a fence has
+/// [`fenced`] in place of all that.
 fn args(start: &Start) -> Vec<OsString> {
     let mut args: Vec<String> = ["-p", "--output-format", "stream-json", "--verbose"]
         .map(String::from)
@@ -49,9 +55,12 @@ fn args(start: &Start) -> Vec<OsString> {
     if let Some(thread) = &start.thread {
         add("--resume", thread.clone());
     }
+    if let Some(fence) = &start.fence {
+        args.extend(fenced(start, fence));
+        return args.into_iter().map(OsString::from).collect();
+    }
     if let Some(url) = start.graph_url() {
-        let server = json!({ "mcpServers": { GRAPH: { "type": "http", "url": url } } });
-        add("--mcp-config", server.to_string());
+        add("--mcp-config", server(&url));
         add("--allowedTools", format!("mcp__{GRAPH}"));
     }
     // Settings can name a command (a hook, `apiKeyHelper`, `awsAuthRefresh` and
@@ -67,7 +76,7 @@ fn args(start: &Start) -> Vec<OsString> {
     }
     match start.mode {
         Mode::Discuss | Mode::Plan => {
-            add("--tools", "Read,Grep,Glob".to_string());
+            add("--tools", READ_TOOLS.to_string());
             add("--permission-mode", "dontAsk".to_string());
         }
         Mode::Work => {
@@ -80,6 +89,128 @@ fn args(start: &Start) -> Vec<OsString> {
     // Only Argus's server, whatever the user or the project set up.
     args.push("--strict-mcp-config".to_string());
     args.into_iter().map(OsString::from).collect()
+}
+
+/// Argus's server for the graph tools, at `url`.
+fn server(url: &str) -> String {
+    json!({ "mcpServers": { GRAPH: { "type": "http", "url": url } } }).to_string()
+}
+
+/// What a run with a fence may do, as tried with Claude Code 2.1.302.
+///
+/// `--restricted` leaves out all that the developer and the folder set up: settings, rules,
+/// memories, skills and hooks. The developer's own settings may allow every file to be read,
+/// and what is written to a memory is believed in the next conversation. The tools for files
+/// keep to the folders named here then.
+///
+/// - To read, there is no shell, and nothing of the network. What git keeps is closed: the
+///   address of the remote can have a key in it.
+/// - To work, all commands run in the sandbox and none is asked about: no network, the home folder closed but for what
+///   the work needs, the nearer path wins. An added folder can be written to, so those that
+///   are only to be read are closed for writing, and so is what a program would start by
+///   itself when somebody opens the copy.
+fn fenced(start: &Start, fence: &Fence) -> Vec<String> {
+    let works = start.mode == Mode::Work;
+    let mut args: Vec<String> = ["--restricted", "--strict-mcp-config", "--disable-slash-commands"]
+        .map(String::from)
+        .into();
+    let mut add = |name: &str, value: String| args.extend([name.to_string(), value]);
+    let mut allowed = Vec::new();
+    if let Some(url) = start.graph_url() {
+        add("--mcp-config", server(&url));
+        allowed.push(format!("mcp__{GRAPH}"));
+        // What a teammate wrote does not become a fact of the developer's, and none of
+        // those is told to the others.
+        let closed = MEMORY.map(|tool| format!("mcp__{GRAPH}__{tool}"));
+        add("--disallowedTools", closed.join(","));
+    }
+    if works {
+        // The sandbox is what holds a command back. Without this Claude Code also refuses
+        // what it cannot read through beforehand: a loop, `export`, `sed -i`, a script in
+        // the command. Nobody is there to be asked.
+        allowed.push("Bash".into());
+    }
+    if !allowed.is_empty() {
+        add("--allowedTools", allowed.join(","));
+    }
+    for folder in fence.write.iter().chain(&fence.read).filter(|one| **one != start.dir) {
+        add("--add-dir", folder.to_string_lossy().into_owned());
+    }
+    let names: BTreeSet<&str> = fence.closed.named.iter().map(|(_, name)| *name).collect();
+    let mut deny: Vec<String> = names.iter().map(|name| format!("Read(//**/{name})")).collect();
+    for file in &fence.closed.files {
+        deny.push(rule("Read", file));
+        if file.is_dir() {
+            deny.push(rule("Read", &file.join("**")));
+        }
+    }
+    for folder in [&start.dir].into_iter().chain(&fence.read).chain(&fence.write) {
+        // What the project forbids holds here too. Nobody is there to be asked.
+        let theirs = permissions::of_project(folder, folder).unwrap_or_default();
+        let theirs = ["deny", "ask"].into_iter().filter_map(|key| theirs[key].as_array());
+        deny.extend(theirs.flatten().filter_map(Value::as_str).map(String::from));
+    }
+    let (tools, mode) = match works {
+        true => (FENCED_WORK_TOOLS, "acceptEdits"),
+        false => (READ_TOOLS, "dontAsk"),
+    };
+    let mut settings = json!({ "disableAllHooks": true });
+    if works {
+        let starts_programs = ["/.claude/**", "/.codex/**", "/.mcp.json", "/.git", "/.git/**"];
+        deny.extend(starts_programs.map(|path| format!("Edit(//**{path})")));
+        deny.extend(fence.read.iter().map(|folder| rule("Edit", &folder.join("**"))));
+        settings["sandbox"] = fenced_sandbox(fence);
+    } else {
+        deny.push("Read(//**/.git/**)".to_string());
+    }
+    settings["permissions"] = json!({ "deny": deny });
+    add("--tools", tools.to_string());
+    add("--permission-mode", mode.to_string());
+    add("--settings", settings.to_string());
+    args
+}
+
+/// The rule for `tool` and one path, where a letter that means something in a rule stands
+/// for any letter.
+fn rule(tool: &str, path: &Path) -> String {
+    let (folder, rest) = match path.ends_with("**") {
+        true => (path.parent().unwrap_or(path), "/**"),
+        false => (path, ""),
+    };
+    let folder = any_letter(folder).replace(['(', ')'], "?");
+    format!("{tool}(/{folder}{rest})")
+}
+
+/// The sandbox of a run with a fence. Paths are written as they are.
+fn fenced_sandbox(fence: &Fence) -> Value {
+    let Fence {
+        read,
+        write,
+        git,
+        closed,
+        temp,
+        ..
+    } = fence;
+    let is_unused = |place: &&PathBuf| !closed.open.iter().any(|open| open.starts_with(place));
+    let mut only_read: Vec<PathBuf> = git.iter().chain(read).cloned().collect();
+    only_read.extend(write.iter().map(|folder| folder.join(".git")));
+    only_read.extend(closed.places.iter().filter(is_unused).cloned());
+    let secret = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"];
+    json!({
+        "enabled": true,
+        "failIfUnavailable": true,
+        "autoAllowBashIfSandboxed": true,
+        "allowUnsandboxedCommands": false,
+        "filesystem": {
+            "denyRead": closed.places.iter().chain(&closed.files).collect::<Vec<_>>(),
+            "allowRead": closed.open,
+            "allowWrite": temp.iter().collect::<Vec<_>>(),
+            "denyWrite": only_read,
+        },
+        "network": { "strictAllowlist": true, "allowedDomains": [] },
+        // The program keeps the key it was given, its commands do not see it.
+        "credentials": { "envVars": secret.map(|name| json!({ "name": name, "mode": "deny" })) },
+    })
 }
 
 /// Shell commands run without asking, in the sandbox, which can write to the
@@ -109,6 +240,16 @@ fn read(message: &Value, dir: &Path) -> Vec<Event> {
         }
         "assistant" => assistant(message["session_id"].as_str(), content, dir),
         "user" => parts(content).filter_map(|(_, part)| result(part)).collect(),
+        "system" if message["subtype"] == "init" => {
+            let servers = message["mcp_servers"].as_array().into_iter().flatten();
+            let names: Vec<String> = servers
+                .filter_map(|server| server["name"].as_str().map(String::from))
+                .collect();
+            (!names.is_empty())
+                .then_some(Event::Servers(names))
+                .into_iter()
+                .collect()
+        }
         "system" if message["subtype"] == "api_retry" => {
             let error = message["error"].as_str().unwrap_or("no answer").replace('_', " ");
             vec![Event::Error(format!(
@@ -213,6 +354,7 @@ fn tokens(usage: &Value) -> Tokens {
 mod tests {
     use super::*;
     use crate::cli::example;
+    use crate::visit::closed::Closed;
     use argus_providers::ProviderId;
 
     fn arguments(start: &Start) -> Vec<String> {
@@ -286,6 +428,129 @@ mod tests {
                                  "allowUnsandboxedCommands": false, "filesystem": { "denyWrite": ["/repo/.git"] } } })
         );
         assert!(!args.iter().any(|a| a.contains("dangerously")));
+    }
+
+    /// A turn of a workspace in `/w t`.
+    fn behind_a_fence(mode: Mode) -> Start {
+        let mut start = example(ProviderId::Claude, mode, Some("id-1"));
+        start.pick.model = "claude-opus-5-5".into();
+        start.mcp_url = Some("http://127.0.0.1:1/mcp".into());
+        start.fence = Some(Fence {
+            graph: "/h/shop".into(),
+            read: vec!["/h/shop".into(), "/h/api (old)".into()],
+            git: vec!["/h/shop/.git".into()],
+            closed: Closed {
+                places: vec!["/h".into(), "/disks".into()],
+                open: vec!["/h/shop".into(), "/h/.cargo".into()],
+                files: vec!["/h/.cargo/[credentials]".into()],
+                named: vec![
+                    ("/w t".into(), ".env"),
+                    ("/w t".into(), "*.p12"),
+                    ("/h/shop".into(), ".env"),
+                ],
+            },
+            temp: Some("/h/.argus/t/x".into()),
+            ..Fence::default()
+        });
+        start
+    }
+
+    #[test]
+    fn a_fence_leaves_only_what_is_named() {
+        let mut args = arguments(&behind_a_fence(Mode::Discuss));
+        let settings: Value = serde_json::from_str(&args.pop().unwrap()).unwrap();
+        let server = r#"{"mcpServers":{"local_graph":{"type":"http","url":"http://127.0.0.1:1/mcp?repo=/h/shop&also=/h/api%20%28old%29&memory=off"}}}"#;
+        assert_eq!(
+            args.join("|"),
+            format!(
+                "-p|--output-format|stream-json|--verbose|--model|claude-opus-5-5|--resume|id-1|\
+                 --restricted|--strict-mcp-config|--disable-slash-commands|--mcp-config|{server}|\
+                 --disallowedTools|mcp__local_graph__recall_memory,mcp__local_graph__retain_memory|--allowedTools|mcp__local_graph|\
+                 --add-dir|/h/shop|--add-dir|/h/api (old)|\
+                 --tools|Read,Grep,Glob|--permission-mode|dontAsk|--settings"
+            )
+        );
+        assert_eq!(
+            settings,
+            json!({ "disableAllHooks": true, "permissions": { "deny": [
+                "Read(//**/*.p12)", "Read(//**/.env)", "Read(//h/.cargo/?credentials?)", "Read(//**/.git/**)"
+            ] } })
+        );
+        // What the runs of the board are told of the folder's own rules has no place here.
+        let command = behind_a_fence(Mode::Discuss).command(None);
+        assert!(!command
+            .get_envs()
+            .any(|(name, value)| name == "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD" && value.is_some()));
+    }
+
+    #[test]
+    fn work_behind_a_fence_changes_only_the_copies() {
+        let mut start = behind_a_fence(Mode::Work);
+        start.fence.as_mut().unwrap().write = vec!["/w t".into(), "/w2".into()];
+        let mut args = arguments(&start);
+        let settings: Value = serde_json::from_str(&args.pop().unwrap()).unwrap();
+        assert_eq!(
+            args[15..].join("|"),
+            "--allowedTools|mcp__local_graph,Bash|--add-dir|/w2|--add-dir|/h/shop|--add-dir|/h/api (old)|\
+             --tools|Bash,Read,Edit,Write,NotebookEdit,Glob,Grep|--permission-mode|acceptEdits|--settings"
+        );
+        assert_eq!(
+            settings["permissions"],
+            json!({ "deny": [
+                "Read(//**/*.p12)", "Read(//**/.env)", "Read(//h/.cargo/?credentials?)",
+                "Edit(//**/.claude/**)", "Edit(//**/.codex/**)", "Edit(//**/.mcp.json)", "Edit(//**/.git)",
+                "Edit(//**/.git/**)", "Edit(//h/shop/**)", "Edit(//h/api ?old?/**)"
+            ] })
+        );
+        assert_eq!(
+            settings["sandbox"],
+            json!({
+                "enabled": true, "failIfUnavailable": true, "autoAllowBashIfSandboxed": true,
+                "allowUnsandboxedCommands": false,
+                "filesystem": {
+                    "denyRead": ["/h", "/disks", "/h/.cargo/[credentials]"],
+                    "allowRead": ["/h/shop", "/h/.cargo"],
+                    "allowWrite": ["/h/.argus/t/x"],
+                    "denyWrite": ["/h/shop/.git", "/h/shop", "/h/api (old)", "/w t/.git", "/w2/.git", "/disks"],
+                },
+                "network": { "strictAllowlist": true, "allowedDomains": [] },
+                "credentials": { "envVars": [
+                    { "name": "ANTHROPIC_API_KEY", "mode": "deny" }, { "name": "ANTHROPIC_AUTH_TOKEN", "mode": "deny" },
+                    { "name": "CLAUDE_CODE_OAUTH_TOKEN", "mode": "deny" },
+                ] },
+            })
+        );
+        assert!(!args.iter().any(|a| a.contains("dangerously")));
+    }
+
+    #[test]
+    fn what_a_project_forbids_holds_behind_a_fence_too() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".claude")).unwrap();
+        let theirs =
+            json!({ "permissions": { "allow": ["Read(//**)"], "deny": ["Read(/plans/**)"], "ask": ["Grep"] } });
+        std::fs::write(dir.path().join(".claude/settings.json"), theirs.to_string()).unwrap();
+        let mut start = behind_a_fence(Mode::Discuss);
+        start.fence.as_mut().unwrap().read = vec![dir.path().into()];
+        let settings: Value = serde_json::from_str(arguments(&start).last().unwrap()).unwrap();
+        let deny = settings["permissions"]["deny"].as_array().unwrap();
+        let plans = format!("Read(/{}/plans/**)", dir.path().display());
+        assert_eq!(deny[3..5], [json!(plans), json!("Grep")]);
+        assert!(!settings.to_string().contains("allow"));
+    }
+
+    #[test]
+    fn the_servers_it_started_with_are_told() {
+        let init = |servers: Value| {
+            events(json!({ "type": "system", "subtype": "init", "session_id": "s-1", "mcp_servers": servers }))
+        };
+        let servers =
+            json!([{ "name": "local_graph", "status": "connected" }, { "name": "mail", "status": "pending" }]);
+        assert_eq!(
+            init(servers),
+            [Event::Servers(vec!["local_graph".into(), "mail".into()])]
+        );
+        assert_eq!(init(json!([])), []);
     }
 
     #[test]

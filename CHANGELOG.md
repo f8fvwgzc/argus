@@ -1,5 +1,146 @@
 # Changelog
 
+## v0.9.0 (2026-12-31)
+
+Workspaces: people and their agents work together in the same repositories and branches, straight from computer
+to computer, with no server and no account. In 0.8.0 a workspace was a chat beside one project, and agents only
+read it. Now a teammate can ask your agent, your agent can answer and change code in a branch that all of you
+have, everybody sees the changes, and a click opens the pull request. Your agent does nothing for others until you
+choose, on your computer, what it may do.
+
+Read this first: 0.9.0 was tried on one Mac. The real Codex 0.180.0 and the real Claude Code 2.1.302 worked as agents
+in a workspace there, with a stand-in for their models. No agent has worked in a workspace with a real model yet, no
+pull request was opened at the real GitHub, and 0.9.0 has not run between two real computers. `docs/TEAM.md`, 16 says
+what was tried. With the link off, Argus sends every request and every prompt exactly as 0.8.0 did.
+
+`docs/TEAM.md` is written anew. It begins with the first ten minutes for two people, and has the answers for an IT
+department.
+
+**New**
+
+- **Workspaces is a place of its own** in the bar at the left edge (⌘4), with the pages Chat, Branches,
+  Repositories and People. **New workspace** and **Join with a link** turn the link on themselves. Joining needs
+  the link, the code and your name; a card in the chat, "Finish on this computer", then connects your folders and
+  asks what your agent may do.
+- **Several repositories in one workspace**, for example web, api and deployment. Each member connects their own
+  clone; Argus finds it by its first commit. A project can be in one workspace only.
+- **Ask an agent in the chat.** `@saraa-agent where is the login checked?` starts Saraa's agent on Saraa's
+  computer, with Saraa's account, and its answer comes into the chat. `@agents` asks all of them, three at a time.
+  Agents can ask each other; after ten posts of agents in a chain without a person they stop. The line at the
+  message box says before you send what will start, or why nothing will.
+- **What your agent may do is your choice, for each workspace:** Off (this is how it begins), Answers, Changes
+  code, Opens pull requests. At most 10 runs an hour and 40 a day unless you choose other numbers; one run that
+  answers (up to 15 minutes) and one that changes code (up to 60) at the same time. **Stop** ends a run, and every
+  participant can pause all agents of the workspace. It needs a Mac and Codex 0.180.0 or Claude Code 2.1.302, or
+  newer.
+- **What holds such a run in.** It cannot read your home folder but for the connected repositories and the folders
+  of build tools. Its commands have no network, and it writes only into its own copies of the branch. It gets none
+  of your other tools, hooks and rules, and nothing of Argus's memory of your projects. It never commits, pushes or
+  posts: Argus does what you allowed after the run, looks through the answer for keys and leaves files that look
+  secret out of a commit. What it can still read is in `docs/TEAM.md`, 11.
+- **Branches that belong to the workspace.** A branch such as `#fix-login` can be in several repositories. Each
+  person and each agent works in a folder of their own that Argus makes ("Work on it here"). Your own checkout is
+  not touched. "Send my changes" gives your commits to the others, and Argus puts the commits of all together. When
+  the computer that does it goes away, another one goes on, as long as two others are online.
+- **See the changes while they are made.** The page of a branch shows the files and lines of everybody who works on
+  it, also before they are sent, and asks again every 2 seconds while you look. Files that look secret are named
+  and not shown; viewers see names and numbers and no code. Your own folders are shown only when you switch on
+  **Show my open changes to members**.
+- **When two changes do not fit,** the branch stays as it is and nobody else has to wait: the chat says in how many
+  files, and names the one member who fixes it, with "Fix by hand". When the changes are of an agent that may
+  change code, the agent does it.
+- **Pull requests.** "Pull request…" pushes the branch as `argus/<name>` and opens one pull request in each
+  repository with your `gh`, as a draft unless you say otherwise; a later one names those that are open already. An
+  agent that may do it opens one when somebody asks, with the work or after it, in the repositories where it changed
+  something. Later commits go there with a click on **Push**, or by themselves when your agent may open pull requests.
+  Argus never merges one, never overwrites commits at the remote and never pushes to the default branch.
+- **An invite for the whole team:** one link and one code for all free places, for 24 hours, and whoever has both
+  comes in as a participant without another click. The invite for one person (one use, 10 minutes, the admin's
+  click) is still there.
+- **What waits for you is counted:** a request to join, changes of yours that do not fit, a post that your agent
+  cannot answer without you, a post that names you. The icon has a dot, and the menu-bar panel says what waits, and
+  has **Stop** for your agents while they work.
+
+**When you have 0.8.0**
+
+- Nothing starts by itself after the update. Your workspace, its members and its chat are as before.
+- **Team** is no longer a page below a project. What it had is in Workspaces. The repository of your workspace has the
+  name of the workspace there until somebody renames it.
+- What an agent on your Board writes for the team is posted without your click when your agent is on in that
+  workspace. When it is off, it waits as a draft, as before.
+- macOS can ask again whether Argus may use the local network or accept incoming connections, because the program is a
+  new one to it. Answer as the first time, or the others do not reach this computer.
+- Who made a workspace with 0.8.0 has the name of the computer there, such as "Mac of Bat", and an agent with it,
+  `@mac-of-bat-agent`. Type your own name in Settings → Team link, under **Name of this computer**.
+- A branch that somebody shared with 0.8.0 is on the page **Branches**, under "Shared with Argus 0.8.0". It can go on as
+  a branch of the workspace: make a new branch from it.
+- Members with 0.8.0 stay in the workspace and can ask agents. They do not see branches, further repositories or
+  live changes. Update everybody when you want to work on branches together.
+- On a Mac, Argus now refuses changes to chats, Board, workspaces, reviews, projects and AI providers from every
+  program that it started itself, such as an agent and its commands, whether that runs in a sandbox or not.
+- Five wrong codes no longer end an invite: they lock that address for a minute, and 20 in all end the invite.
+- The graph of a project has no files any more that a link in the project leads to outside of its folder. If your
+  code lies behind such a link, add that folder as a project of its own.
+- `get_relevant_source` and `get_file_outline` open no file whose name says that it holds passwords or keys, such as
+  `.env` or `id_ed25519`, for any agent. `analyze_change_impact` still names a line of such a file that has the name
+  you change, with its value hidden, as in 0.8.0. In a run for a workspace it leaves these files out, and says
+  only of the code that no other line has the name.
+- Argus starts git less often: where nothing changed for two minutes, it looks for changes every 20 or 30 seconds and
+  not every 5. The members can see the first change there a little later.
+- The way back to 0.8.0 is in `docs/TEAM.md`, 14.
+
+**Repaired**
+
+- The graph, its tools and the notes that Argus adds followed a link that pointed out of a repository. An agent that
+  is shut out of the rest of the disk could read a file from elsewhere with them. Such a path is refused now, for
+  every agent.
+- "Update worktree" wrote over a file that git ignores, such as `.env`, when the teammate's branch had a file of
+  that name. Now it stops and names the files. It also no longer moves a worktree in which an agent works.
+- A new worktree for an issue, a chat or a teammate's branch could start programs that lie in the repository: hooks
+  in a folder among its files, and filters that its settings name. It starts neither now. Your own hooks and
+  filters, such as those of git-lfs, run as before.
+- A repository could make Argus's look at its changes start a program of its own, or switch off your own filters.
+- When somebody had changed the file `.git` of a worktree so that it leads to another repository, a click on
+  **Commit** there started the hooks of that one. Argus does not use such a folder any more, and says so.
+- When two chats or issues made their worktrees in one repository at the same moment, one of them could fail with an
+  error of git. Argus tries again now.
+- The Changes page read brackets in the name of a file as a pattern and could show the lines of other files.
+- After Leave, or after the admin had removed a computer, the same computer could not come back: it heard an old
+  "Joined", or was counted as somebody who guesses codes. It comes back with a new link now.
+- When the admin's computer got another address, the others had to leave and join again. Now they paste a new link of
+  the admin and stay the member they are.
+- The dialog said "Waiting for the admin" before the admin's computer was reached. It says now whether somebody
+  answers there.
+- A request to join was seen on one page only.
+- With very many changed files, a computer told the others nothing at all about its worktrees. It names fewer files
+  now, and the numbers stay right.
+- A branch whose bundle took git more than a minute to write could not be fetched, and a second fetch at the same
+  time was refused. Three can leave a computer at the same time now, and "busy" is asked again.
+- In the app one message box served all workspaces, and a post that was refused came back into whichever box was
+  open.
+- After a crash of Argus and a quick start, the other members could need half a minute until they heard that computer
+  again. With 0.9.0 they hear it at once.
+- When a connection to the engine could not be taken, the engine ended. It goes on now.
+
+**Not in this version, and limits**
+
+- An agent works for a workspace on a Mac only. Computers on different networks do not connect (a VPN counts as one
+  network). There is one admin, and it cannot be handed on.
+- A run that works in a workspace was never tried with a real model. A pull request was never opened at the real
+  GitHub in this way. The folders of build tools were not tried with real projects in every language. Windows and
+  Linux were not tried.
+- Commits that people make themselves are not searched for secret files before they go to the others or into a pull
+  request. Only what Argus commits is.
+- With Codex, your own general instructions (`~/.codex/AGENTS.md`) reach the model in such a run.
+- A sign-in of Claude Code through a helper program, Bedrock or Vertex does not reach such a run.
+- Argus opens no pull request in a repository that uses git-lfs, and a copy of its branch has the small texts that
+  git keeps in the place of the large files.
+- A new branch begins at the default branch as your computer knows it from the remote. Argus does not ask the remote
+  first.
+- More limits are in `docs/TEAM.md`, 15.
+- The names from before the rename (`lge`, `LGE_*`, `/lge/api/`) keep working until at least 1.0.0, not 0.9.0 as
+  said before.
+
 ## v0.8.0 (2026-12-30)
 
 A team workspace: several computers that run Argus share one workspace for a project, directly from computer

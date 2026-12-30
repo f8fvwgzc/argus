@@ -30,7 +30,7 @@ pub const LAUNCHD_LABEL: &str = "io.github.f8fvwgzc.argus.daemon";
 /// The old launchd label, booted out and removed by the installer.
 pub const LEGACY_LAUNCHD_LABEL: &str = "dev.lge.daemon";
 /// The release until which, at least, the old names keep working.
-pub const LEGACY_UNTIL: &str = "0.9.0";
+pub const LEGACY_UNTIL: &str = "1.0.0";
 
 /// Environment variables as (new, old) pairs. The old name is read when the
 /// new one is unset; see [`legacy_env`].
@@ -327,6 +327,9 @@ mod tests {
         assert!(is_legacy_invocation("lge"));
         assert!(!is_legacy_invocation("/usr/local/bin/argus"));
         assert!(!is_legacy_invocation("/opt/lge/argus"));
-        assert!(legacy_bin_notice().starts_with("lge is now argus;"));
+        assert_eq!(
+            legacy_bin_notice(),
+            "lge is now argus; the lge name keeps working until at least 1.0.0"
+        );
     }
 }

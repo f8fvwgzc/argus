@@ -3,13 +3,14 @@
 
 use crate::{Server, MENTIONS_TIME};
 use anyhow::Result;
+use argus_core::inside::{is_file_inside, open_inside};
 use argus_core::names::is_own_dir;
 use argus_core::{kind, NodeLabel, NodeRec};
+use argus_projects::commit::looks_secret;
 use argus_retrieve::names::clean_target;
 use argus_retrieve::{is_constructor, is_document, is_property, lang_of, withhold, Impact, Later};
 use std::collections::BTreeSet;
-use std::fs::File;
-use std::io::{ErrorKind, Read};
+use std::io::Read;
 use std::path::Path;
 use std::time::Instant;
 
@@ -60,7 +61,12 @@ impl Server {
             if rel.split('/').next().is_some_and(is_own_dir) {
                 continue;
             }
-            let text = match content_of(&self.root.join(rel)) {
+            if self.for_others && looks_secret(rel) {
+                // It can have the name: nobody may read that no file has it.
+                read = read.min(Looked::AllCode);
+                continue;
+            }
+            let text = match content_of(&self.root, rel) {
                 Content::Text(text) if text.contains(needle) => text,
                 Content::Text(_) | Content::NoText => continue,
                 Content::NotRead => {
@@ -215,16 +221,17 @@ enum Content {
     NotRead,
 }
 
-fn content_of(path: &Path) -> Content {
-    match text_of(path) {
+/// What a link leads to outside of `root` is none of its files.
+fn content_of(root: &Path, path: &str) -> Content {
+    match text_of(root, path) {
         Ok(content) => content,
-        Err(e) if e.kind() == ErrorKind::NotFound => Content::NoText,
+        Err(_) if !is_file_inside(root, path) => Content::NoText,
         Err(_) => Content::NotRead,
     }
 }
 
-fn text_of(path: &Path) -> std::io::Result<Content> {
-    let mut file = File::open(path)?;
+fn text_of(root: &Path, path: &str) -> std::io::Result<Content> {
+    let mut file = open_inside(root, path)?;
     let mut bytes = Vec::new();
     // What is no text has a byte of zero near its start.
     file.by_ref().take(8 * 1024).read_to_end(&mut bytes)?;
@@ -281,7 +288,7 @@ mod tests {
         let content = |bytes: &[u8]| {
             let path = dir.path().join("a");
             std::fs::write(&path, bytes).unwrap();
-            match content_of(&path) {
+            match content_of(dir.path(), "a") {
                 Content::Text(text) => format!("{} characters", text.chars().count()),
                 Content::NoText => "no text".to_string(),
                 Content::NotRead => "not read".to_string(),
@@ -297,6 +304,6 @@ mod tests {
             "no text"
         );
         assert_eq!(content(b""), "0 characters");
-        assert!(matches!(content_of(&dir.path().join("gone")), Content::NoText));
+        assert!(matches!(content_of(dir.path(), "gone"), Content::NoText));
     }
 }

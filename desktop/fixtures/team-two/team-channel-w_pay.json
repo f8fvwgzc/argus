@@ -1,0 +1,93 @@
+{
+ "now": "2026-12-29T10:45:00Z",
+ "posts": [
+  {
+   "seq": 1,
+   "id": "q_0001",
+   "at": "2026-12-29T08:50:12Z",
+   "kind": "joined",
+   "text": "Bat joined as a participant.",
+   "author": {
+    "member": "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93",
+    "name": "Saraa",
+    "kind": "argus",
+    "agent": null
+   },
+   "refs": {}
+  },
+  {
+   "seq": 2,
+   "id": "q_0002",
+   "at": "2026-12-29T08:52:30Z",
+   "kind": "say",
+   "text": "The refund notice goes out twice when the gateway answers late.",
+   "author": {
+    "member": "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93",
+    "name": "Saraa",
+    "kind": "person",
+    "agent": null
+   },
+   "refs": {}
+  },
+  {
+   "seq": 3,
+   "id": "q_0003",
+   "at": "2026-12-29T08:55:03Z",
+   "kind": "say",
+   "text": "I take it. The notice gets a key, so the second one is dropped.",
+   "author": {
+    "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+    "name": "Bat",
+    "kind": "person",
+    "agent": null
+   },
+   "refs": {}
+  },
+  {
+   "seq": 4,
+   "id": "q_0004",
+   "at": "2026-12-29T10:08:44Z",
+   "kind": "note",
+   "text": "A refund has one notice now: notice.go keeps the key of the refund.",
+   "author": {
+    "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+    "name": "Bat",
+    "kind": "agent",
+    "agent": "codex"
+   },
+   "refs": {}
+  },
+  {
+   "seq": 5,
+   "id": "q_0005",
+   "at": "2026-12-29T10:11:05Z",
+   "kind": "shared",
+   "text": "",
+   "author": {
+    "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+    "name": "Bat",
+    "kind": "argus",
+    "agent": null
+   },
+   "refs": {
+    "branch": "feat/refund-notice",
+    "files": 2
+   }
+  },
+  {
+   "seq": 6,
+   "id": "q_0006",
+   "at": "2026-12-29T10:12:21Z",
+   "kind": "say",
+   "text": "It is shared. Can you look at it before noon?",
+   "author": {
+    "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+    "name": "Bat",
+    "kind": "person",
+    "agent": null
+   },
+   "refs": {}
+  }
+ ],
+ "last_seq": 6
+}

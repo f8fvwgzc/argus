@@ -6,6 +6,9 @@
 //! code of 0.7.0 (`RECORD_TO=<file>` writes instead of comparing). Only the temporary
 //! folder and the daemon's port are masked. A change that is meant to alter one of these
 //! texts needs a new recording; any other difference is a mistake.
+//!
+//! The same holds where a workspace was made, and where the agent may do everything in it,
+//! as soon as the link is off again.
 
 use argus_proxy::server::{bind, Config, Daemon};
 use serde_json::{json, Value};
@@ -72,6 +75,31 @@ fn read(response: ureq::http::Response<ureq::Body>) -> (u16, Value) {
 // The only test of this file: it changes PATH, which is the whole process's.
 #[test]
 fn a_daemon_without_a_team_sends_what_0_7_0_sent() {
+    for has_team in [false, true] {
+        let record = sent(has_team);
+        if let Some(file) = std::env::var_os("RECORD_TO") {
+            std::fs::write(&file, &record).unwrap();
+            return;
+        }
+        if record != RECORDED {
+            let (now, then): (Vec<&str>, Vec<&str>) = (record.lines().collect(), RECORDED.lines().collect());
+            let at = (0..now.len().max(then.len()))
+                .find(|n| now.get(*n) != then.get(*n))
+                .unwrap_or(0);
+            panic!(
+                "with a team that is switched off: {has_team}. Line {} differs from what 0.7.0 sent.\n  0.7.0: {:?}\n  \
+                 now:   {:?}\n\nall of it now:\n{record}",
+                at + 1,
+                then.get(at),
+                now.get(at)
+            );
+        }
+    }
+}
+
+/// Everything a daemon sent, on a computer of its own. `has_team`: with a workspace for the
+/// project, and an agent in it that may do everything, but with the link switched off.
+fn sent(has_team: bool) -> String {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let (repo, bin, day) = (
@@ -120,6 +148,8 @@ fn a_daemon_without_a_team_sends_what_0_7_0_sent() {
     cfg.port = 0;
     cfg.codex_home = Some(root.join("codex"));
     cfg.upstream_api = upstream;
+    // Else it links to no address of this computer itself.
+    cfg.team.link.lab = has_team;
     let daemon = Daemon::open(cfg).unwrap();
     let (server, addr) = bind(&daemon).unwrap();
     let serving = daemon.clone();
@@ -181,6 +211,24 @@ fn a_daemon_without_a_team_sends_what_0_7_0_sent() {
         json!({ "project_id": project, "title": "Count the tax", "body": "The total leaves the tax out." }),
     );
     let id = issue["id"].as_str().unwrap();
+    if has_team {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        drop(socket);
+        post(
+            "team",
+            json!({ "on": true, "address": "127.0.0.1", "port": port, "device_name": "Bat" }),
+        );
+        let made = post("team/workspaces", json!({ "project_id": project, "name": "cart-demo" }));
+        let space = format!("team/workspaces/{}", made["workspace"]["id"].as_str().unwrap());
+        post(
+            &format!("{space}/channel"),
+            json!({ "text": "@bat-agent Is the tax in the total?" }),
+        );
+        post(&format!("{space}/agent"), json!({ "level": "pulls" }));
+        post("team", json!({ "on": false }));
+        assert_eq!(get(&space)["agent"]["level"], "pulls");
+    }
     let run = format!("board/issues/{id}/run");
     for body in [
         json!({ "mode": "discuss", "message": "Where is the total counted?" }),
@@ -221,28 +269,16 @@ fn a_daemon_without_a_team_sends_what_0_7_0_sent() {
     ));
 
     // Nothing of the team was made on the way.
-    assert!(!data.join("team").exists() && !data.join("team.json").exists());
-    if let Some(team) = get("status").get("team") {
-        assert_eq!(team, &json!({ "on": false, "online": 0 }));
-    }
-
-    let record = record
-        .replace(root.to_str().unwrap(), "<root>")
-        .replace(&addr.to_string(), "<daemon>");
-    if let Some(file) = std::env::var_os("RECORD_TO") {
-        std::fs::write(&file, &record).unwrap();
-        return;
-    }
-    if record != RECORDED {
-        let (now, then): (Vec<&str>, Vec<&str>) = (record.lines().collect(), RECORDED.lines().collect());
-        let at = (0..now.len().max(then.len()))
-            .find(|n| now.get(*n) != then.get(*n))
-            .unwrap_or(0);
-        panic!(
-            "line {} differs from what 0.7.0 sent.\n  0.7.0: {:?}\n  now:   {:?}\n\nall of it now:\n{record}",
-            at + 1,
-            then.get(at),
-            now.get(at)
+    assert_eq!(data.join("team").exists() || data.join("team.json").exists(), has_team);
+    if let Some(team) = get("status").get("team").filter(|_| !has_team) {
+        assert_eq!(
+            team,
+            &json!({ "on": false, "online": 0, "joins": 0, "needs": 0, "working": 0, "named": {} })
         );
     }
+
+    daemon.end_runs();
+    record
+        .replace(root.to_str().unwrap(), "<root>")
+        .replace(&addr.to_string(), "<daemon>")
 }

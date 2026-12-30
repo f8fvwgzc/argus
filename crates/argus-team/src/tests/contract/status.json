@@ -1,0 +1,10 @@
+{
+ "on": true,
+ "online": 3,
+ "joins": 1,
+ "needs": 2,
+ "working": 1,
+ "named": {
+  "w_shop": 41
+ }
+}

@@ -4,7 +4,7 @@
 use argus_projects::ProjectInfo;
 use argus_store::GraphStore;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The most changed file names one worktree tells the others.
 pub const CHANGED_FILES: usize = 200;
@@ -17,6 +17,7 @@ pub trait Host: Send + Sync + 'static {
     fn data_dir(&self) -> PathBuf;
     /// Unix seconds.
     fn now(&self) -> i64;
+    /// It is asked on a thread that may wait, outside every lock of this crate.
     fn projects(&self) -> Vec<ProjectInfo>;
     /// What is true on this computer for `project` right now. It is asked every few
     /// seconds, outside every lock of this crate. [`crate::worktrees_of`] fills the
@@ -25,6 +26,25 @@ pub trait Host: Send + Sync + 'static {
     /// The branch of the worktree of an issue of the board: `None` when the daemon cannot
     /// say, `Some("")` when the issue has no worktree yet.
     fn issue_branch(&self, _project_id: &str, _issue_id: &str) -> Option<String> {
+        None
+    }
+    /// Who works in the checkout `folder` right now, as the beginning of a sentence: `an agent
+    /// works there`. `None` when nobody does. It is asked before the files there change,
+    /// outside every lock of this crate.
+    fn works_in(&self, _folder: &Path) -> Option<String> {
+        None
+    }
+    /// The text of the file `path` of a repository without the secret values in it. It is
+    /// asked for every text of a file that is shown to a teammate, outside every lock of this
+    /// crate. There is no default: one that is forgotten would show them.
+    fn mask(&self, path: &str, text: &str) -> String;
+    /// The user's GitHub CLI, when it is on this computer.
+    fn gh(&self) -> Option<PathBuf> {
+        None
+    }
+    /// The first name of this computer's user as git knows it, to offer it as the name in a
+    /// workspace. It is asked on a thread that may wait.
+    fn person(&self) -> Option<String> {
         None
     }
 }
@@ -69,6 +89,12 @@ pub struct Worktree {
     pub changed_files: Vec<String>,
     /// How many files are changed, also when not all are named.
     pub changed_count: usize,
+    /// The branch of the workspace this is a copy of.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
+    /// Its owner lets the others look at its open changes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub open: bool,
 }
 
 /// A run of a model on an issue.

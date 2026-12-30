@@ -28,7 +28,7 @@ pub(crate) const CODEX_SAYS: &str = "Codex says: ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum Kind {
+pub enum Kind {
     User,
     Assistant,
     Reasoning,
@@ -70,7 +70,7 @@ pub(crate) struct FromTeam {
 
 /// One row, in the shape of a review's (`argus-agent`, `Item`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Item {
+pub struct Item {
     /// Counted from 1.
     pub seq: i64,
     /// Unix milliseconds.
@@ -79,10 +79,10 @@ pub(crate) struct Item {
     pub text: String,
     /// Of a run only.
     #[serde(flatten)]
-    pub ran: Option<Ran>,
+    pub(crate) ran: Option<Ran>,
     /// Of a row of the team only.
     #[serde(flatten)]
-    pub team: Option<FromTeam>,
+    pub(crate) team: Option<FromTeam>,
     pub tool: Option<String>,
     pub args: Option<String>,
     pub output: Option<String>,
@@ -250,6 +250,14 @@ impl Talk {
         state.rows.iter().filter(wanted).map(|r| r.item.clone()).collect()
     }
 
+    /// The rows that were added or changed after the count `seen`, as they are now, and the
+    /// count of now. 0 is the count before the first row.
+    pub(crate) fn news(&self, seen: u64) -> (Vec<Item>, u64) {
+        let state = lock(&self.state);
+        let news = state.rows.iter().filter(|r| r.updated > seen);
+        (news.map(|r| r.item.clone()).collect(), state.clock)
+    }
+
     /// Whether the note `text` was made and holds: one of Argus's own until another one
     /// takes its place, and what Codex says for good.
     pub(crate) fn noted(&self, text: &str) -> bool {
@@ -389,6 +397,25 @@ mod tests {
         assert_eq!(numbers(Some(2)), [1, 3]);
         assert!(numbers(Some(3)).is_empty());
         assert_eq!(talk.change(9, |_| {}), None);
+    }
+
+    #[test]
+    fn each_change_of_a_row_is_news_once() {
+        let talk = Talk::default();
+        assert_eq!(talk.news(0), (Vec::new(), 0));
+        let first = talk.add(Item::new(Kind::Tool, "a"));
+        talk.add(Item::new(Kind::Tool, "b"));
+        let numbers = |seen| {
+            let (news, now) = talk.news(seen);
+            (news.iter().map(|i| i.seq).collect::<Vec<_>>(), now)
+        };
+        let (news, seen) = numbers(0);
+        assert_eq!(news, [1, 2]);
+        assert_eq!(numbers(seen), (vec![], seen));
+        talk.change(first, |item| item.ok = false);
+        let (news, seen) = numbers(seen);
+        assert_eq!(news, [1]);
+        assert_eq!(numbers(seen).0, [] as [i64; 0]);
     }
 
     #[test]

@@ -2,10 +2,12 @@
 //! source files behind them.
 
 use crate::names::{language, Language};
+use argus_core::inside::{open_inside, read_inside};
 use argus_core::{content_hash, kind, SymbolRec};
 use serde::Deserialize;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Largest source file that is read for a line or a hash.
@@ -54,11 +56,13 @@ impl Sources {
     }
 
     fn load(&self, path: &str) -> Option<Vec<String>> {
-        let full = self.root.join(path).canonicalize().ok()?;
-        if !full.starts_with(&self.root) || !full.metadata().is_ok_and(|m| m.is_file() && m.len() <= MAX_SOURCE) {
+        let mut file = open_inside(&self.root, path).ok()?;
+        if !file.metadata().is_ok_and(|m| m.len() <= MAX_SOURCE) {
             return None;
         }
-        let text = String::from_utf8_lossy(&std::fs::read(full).ok()?).into_owned();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
         Some(text.lines().map(str::to_string).collect())
     }
 
@@ -371,9 +375,8 @@ impl<'a> Code<'a> {
                 if !seen.insert(file.clone()) {
                     break;
                 }
-                let Ok(text) = std::fs::read_to_string(root.join(&file)) else {
-                    continue;
-                };
+                let text = read_inside(root, &file).ok().and_then(|b| String::from_utf8(b).ok());
+                let Some(text) = text else { continue };
                 if manifest == "Cargo.toml" {
                     self.add_crates(&folder, &text);
                 } else if let Some(module) = go_module(&text) {

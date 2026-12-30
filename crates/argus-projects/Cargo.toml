@@ -18,6 +18,8 @@ toml = { version = "1.2.1", default-features = false, features = ["std", "serde"
 # The local UTC offset, for day and hour buckets in local time, and whether a Codex
 # holds the lock of a thread.
 libc = "0.2"
+# Names that are written in two ways and are one file on a Mac.
+icu_normalizer = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 argus-core = { path = "../argus-core" }
 argus-usage = { path = "../argus-usage" }
 

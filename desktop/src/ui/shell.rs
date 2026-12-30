@@ -54,7 +54,7 @@ use crate::ui::reviewer::{ReviewData, ReviewListView};
 use crate::ui::search::SearchPanel;
 use crate::ui::settings::SettingsView;
 use crate::ui::sidebar::Sidebar;
-use crate::ui::team::TeamData;
+use crate::ui::team::{TeamData, TeamView};
 use crate::ui::work::{WorkData, WorkView};
 use crate::ui::{cache, folders, icons, overlay, overview, parts, prompts, replay, rules, savings, sessions, setup};
 
@@ -94,7 +94,16 @@ impl Shell {
         let board = cx.new(|cx| BoardData::new(state.clone(), cx));
         let chats = crate::app::chats(cx);
         let team = cx.new(|cx| TeamData::new(state.clone(), cx));
-        let rail = cx.new(|cx| IconRail::new(state.clone(), board.clone(), reviews.clone(), chats.clone(), cx));
+        let rail = cx.new(|cx| {
+            IconRail::new(
+                state.clone(),
+                board.clone(),
+                reviews.clone(),
+                chats.clone(),
+                team.clone(),
+                cx,
+            )
+        });
         let sidebar = cx.new(|cx| Sidebar::new(state.clone(), board.clone(), reviews.clone(), team.clone(), cx));
         let session_list = cx.new(|cx| SessionListView::new(state.clone(), project.clone(), cx));
         let live_list = cx.new(|cx| LiveListView::new(state.clone(), live.clone(), cx));
@@ -151,8 +160,8 @@ impl Shell {
         }
     }
 
-    /// What is known of the team: the link of this computer and the workspace of the chosen
-    /// project. The dialogs of the team are opened with it.
+    /// What is known of the team: the link of this computer and its workspaces. The dialogs of
+    /// the team are opened with it.
     pub fn team(&self) -> &Entity<TeamData> {
         &self.team
     }
@@ -189,6 +198,11 @@ impl Shell {
             Section::Repository => {
                 let data = self.project.clone();
                 cx.new(|cx| ProjectView::new(state, data, window, cx)).into()
+            }
+            // What this computer shares with teammates.
+            Section::Workspaces => {
+                let team = self.team.clone();
+                cx.new(|cx| TeamView::new(state, team, window, cx)).into()
             }
             Section::Sessions => cx.new(|cx| sessions::SessionsView::new(state, window, cx)).into(),
             Section::Savings => cx.new(|cx| savings::SavingsView::new(state, window, cx)).into(),
@@ -340,7 +354,7 @@ fn page_text(section: Section) -> &'static str {
         Section::Folders => "The repositories Argus has read into its graph",
         Section::Replay => "What the rules would have removed from your past sessions",
         Section::Prompts => "Your messages next to what Codex sent on",
-        Section::Overview | Section::Projects | Section::Repository | Section::Settings => "",
+        Section::Overview | Section::Projects | Section::Repository | Section::Workspaces | Section::Settings => "",
     }
 }
 

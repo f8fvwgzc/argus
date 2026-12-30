@@ -2,8 +2,9 @@
 //! stored when it is done.
 
 use crate::job::Task;
+use crate::model::Mode;
 use crate::rows::Rows;
-use crate::talk::{Item, Kind, Talk, CODEX_SAYS};
+use crate::talk::{Item, Kind, Ran, Talk, CODEX_SAYS};
 use crate::Host;
 use argus_projects::one_line;
 use argus_providers::{Heard, Tokens};
@@ -24,7 +25,9 @@ struct Open {
 
 /// The rows of a run that goes on.
 pub(crate) struct Steps {
-    issue: String,
+    /// Where its rows are stored; `None` for a run outside every issue, whose rows its
+    /// caller gets.
+    issue: Option<String>,
     talk: Arc<Talk>,
     /// The developer's message, and the run that answers it.
     pub asked: i64,
@@ -47,7 +50,7 @@ impl Steps {
             since: Instant::now(),
         };
         let mut steps = Steps {
-            issue: task.issue.clone(),
+            issue: Some(task.issue.clone()),
             talk: task.talk.clone(),
             asked,
             run,
@@ -67,6 +70,28 @@ impl Steps {
         steps
     }
 
+    /// The rows of a run outside every issue, the run itself first. Nothing of it is stored.
+    pub(crate) fn apart(mode: Mode, ran: Ran) -> Steps {
+        let talk = Arc::new(Talk::default());
+        let run = Open {
+            seq: talk.add(Item::run(mode, ran)),
+            since: Instant::now(),
+        };
+        Steps {
+            issue: None,
+            talk,
+            asked: 0,
+            run,
+            tools: HashMap::new(),
+            text: None,
+            over: false,
+        }
+    }
+
+    pub(crate) fn talk(&self) -> &Talk {
+        &self.talk
+    }
+
     /// Add a note to the developer, unless it was made before and still holds.
     fn note(&mut self, host: &dyn Host, note: &str) {
         if self.over || self.talk.noted(note) {
@@ -84,11 +109,11 @@ impl Steps {
 
     /// Change a row and store it.
     fn change(&self, host: &dyn Host, seq: i64, change: impl FnOnce(&mut Item)) {
-        let Some(item) = self.talk.change(seq, change) else {
+        let (Some(item), Some(issue)) = (self.talk.change(seq, change), &self.issue) else {
             return;
         };
-        if Rows(host.store()).put_item(&self.issue, &item, host.now()).is_err() {
-            eprintln!("argus: issue {}: a step of its run could not be stored", self.issue);
+        if Rows(host.store()).put_item(issue, &item, host.now()).is_err() {
+            eprintln!("argus: issue {issue}: a step of its run could not be stored");
         }
     }
 

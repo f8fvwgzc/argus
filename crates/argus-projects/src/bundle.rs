@@ -16,7 +16,12 @@
 //!
 //! [`add_worktree_from_ref`]: crate::checkout::add_worktree_from_ref
 
+mod lane;
+
+pub use lane::{lane_bundle, lane_fetch};
+
 use crate::checkout::last_lines;
+use crate::lane::check_with;
 use crate::{after, git, review, ProjectInfo};
 use anyhow::{anyhow, bail, Context, Result};
 use argus_core::process::Collected;
@@ -42,6 +47,9 @@ const NAME_MAX: usize = 250;
 const HEADER_MAX: usize = 256 * 1024;
 /// For writing a bundle, checking one and fetching from one.
 const LONG: Duration = Duration::from_secs(300);
+/// How long git may look at the commits of a small bundle, and a second more for each MB: some
+/// bytes can hold a file of gigabytes, which git reads through to know what it is.
+const READ: Duration = Duration::from_secs(30);
 /// For `git bundle verify`, which walks the commits of the repository.
 const VERIFY: Duration = Duration::from_secs(60);
 
@@ -94,7 +102,7 @@ pub fn check_team_ref(name: &str) -> Result<()> {
 }
 
 /// A name from elsewhere for an error message: short, and on one line.
-fn shown(name: &str) -> String {
+pub(crate) fn shown(name: &str) -> String {
     let clean = |c: char| if c.is_control() { '?' } else { c };
     name.chars().take(80).map(clean).collect()
 }
@@ -199,6 +207,18 @@ pub struct Bundled {
 /// `cap` bytes, which is ended as soon as it has grown past them.
 pub fn bundle_create(repository: &Path, branch: &str, have: &[String], output: &Path, cap: u64) -> Result<Bundled> {
     check_branch(branch)?;
+    write_bundle(repository, &format!("refs/heads/{branch}"), branch, have, output, cap)
+}
+
+/// The same for the ref with the full name `name`, which the user knows as `branch`.
+fn write_bundle(
+    repository: &Path,
+    name: &str,
+    branch: &str,
+    have: &[String],
+    output: &Path,
+    cap: u64,
+) -> Result<Bundled> {
     if have.len() > HAVE_MAX {
         bail!(
             "{} commits are named as known, at most {HAVE_MAX} are taken",
@@ -211,8 +231,7 @@ pub fn bundle_create(repository: &Path, branch: &str, have: &[String], output: &
     if !output.is_absolute() {
         bail!("the bundle needs a full path");
     }
-    let name = format!("refs/heads/{branch}");
-    let Some(head) = commit(repository, &name) else {
+    let Some(head) = commit(repository, name) else {
         bail!("there is no branch {branch} with a commit here");
     };
     let known = have.iter().filter(|id| commit(repository, id).is_some());
@@ -227,7 +246,7 @@ pub fn bundle_create(repository: &Path, branch: &str, have: &[String], output: &
             without = parents.map(|id| format!("^{id}")).collect();
         }
     }
-    let mut args = vec!["bundle", "create", "-", name.as_str()];
+    let mut args = vec!["bundle", "create", "-", name];
     args.extend(without.iter().map(String::as_str));
 
     // Not over a file that is there: the path is the caller's, the name could be anyone's.
@@ -272,11 +291,30 @@ pub fn bundle_create(repository: &Path, branch: &str, have: &[String], output: &
     // The branch can have moved since it was looked at: the file says what it holds.
     let header = read_header(&mut File::open(output)?)?;
     let head = match &header.refs[..] {
-        [(id, held)] if *held == name => id.clone(),
+        [(id, held)] if held == name => id.clone(),
         _ => bail!("git wrote a bundle that does not hold {branch} alone"),
     };
     gone.keep();
     Ok(Bundled { head, bytes })
+}
+
+/// What git has against the commits in a bundle, as the end of a sentence. Its own words are lines
+/// about the ids of objects, as `error: object 3646144b…: hasDotgit: contains '.git'`.
+fn not_allowed(said: &str) -> String {
+    let rule = |line: &str| {
+        line.strip_prefix("error: object ")?
+            .split(": ")
+            .nth(1)
+            .map(String::from)
+    };
+    match said.lines().find_map(rule).as_deref() {
+        Some("hasDotgit") => "it has a file or a folder with the name .git".to_string(),
+        Some(rule) => format!("it breaks a rule of git: {rule}"),
+        None => {
+            let why = last_lines(said, 1, 400);
+            format!("the bundle is damaged or holds something git does not allow: {why}")
+        }
+    }
 }
 
 fn too_large(branch: &str, cap: u64) -> String {
@@ -293,17 +331,42 @@ fn too_large(branch: &str, cap: u64) -> String {
 /// In this order: the names and the id are checked; the file must be a bundle
 /// that holds `branch` at `head` and nothing else; `git bundle verify` must
 /// find every commit it builds on; every object in it is checked in a folder
-/// beside it; then git fetches it with its own check of the objects on, hooks
+/// beside it, and the files of the commit are measured there
+/// ([`crate::lane::check_tree`]); then git fetches it with its own check of the objects on, hooks
 /// off, without tags and without submodules. Nothing of a working tree or an
 /// index is touched. When any step fails, `dest` is as it was before: absent,
 /// or at the commit of an earlier fetch.
 pub fn bundle_fetch(repository: &Path, bundle: &Path, branch: &str, dest: &str, head: &str) -> Result<()> {
-    let mut gone = Gone {
+    let gone = Gone {
         file: Some(bundle),
         folder: None,
     };
     check_branch(branch)?;
     check_team_ref(dest)?;
+    let name = format!("refs/heads/{branch}");
+    let is_it = |held: &str| held == name;
+    let taken = take_bundle(repository, bundle, gone, branch, &is_it, dest, head, &|_| Ok(None))?;
+    taken.map_err(|why| anyhow!("{branch} cannot be taken here: {why}"))
+}
+
+/// A reason why a commit cannot be taken, looked for with the variables that let git see it.
+type WhyNot<'a> = &'a dyn Fn(&[(&str, &OsStr)]) -> Result<Option<String>>;
+
+/// The work of [`bundle_fetch`]; `is_it` says whether the ref of this full name can be the one in
+/// the bundle, which the user knows as `branch`. The inner error is a reason in what the bundle
+/// holds, as the end of a sentence: it is the same when it comes again. `why_not` looks at the
+/// commit before a ref is there.
+#[allow(clippy::too_many_arguments)]
+fn take_bundle(
+    repository: &Path,
+    bundle: &Path,
+    mut gone: Gone,
+    branch: &str,
+    is_it: &dyn Fn(&str) -> bool,
+    dest: &str,
+    head: &str,
+    why_not: WhyNot,
+) -> Result<Result<(), String>> {
     if !is_commit_id(head) {
         bail!("`{}` is not a full commit id", shown(head));
     }
@@ -318,16 +381,15 @@ pub fn bundle_fetch(repository: &Path, bundle: &Path, branch: &str, dest: &str, 
     if meta.len() > BUNDLE_MAX {
         bail!("the bundle is larger than {} MB", BUNDLE_MAX / (1024 * 1024));
     }
-    let name = format!("refs/heads/{branch}");
     let mut file = File::open(bundle).context("cannot read the bundle")?;
     let header = read_header(&mut file)?;
-    match &header.refs[..] {
-        [(id, held)] if *held == name && id == head => {}
-        [(_, held)] if *held == name => {
+    let name = match &header.refs[..] {
+        [(id, held)] if is_it(held) && id == head => held,
+        [(_, held)] if is_it(held) => {
             bail!("the bundle holds another commit of {branch} than the one that was shared")
         }
         _ => bail!("the bundle does not hold {branch} alone"),
-    }
+    };
 
     let verify = ["bundle", "verify", "--quiet", path];
     let out = git::output_from(repository, &verify, &[], Stdio::null(), VERIFY)?;
@@ -349,15 +411,30 @@ pub fn bundle_fetch(repository: &Path, bundle: &Path, branch: &str, dest: &str, 
     std::fs::create_dir(&scratch).context("cannot make a folder to check the bundle in")?;
     gone.folder = Some(scratch.clone());
     file.seek(SeekFrom::Start(header.pack_at))?;
+    let objects = git::in_a_list(&objects);
     let apart: [(&str, &OsStr); 2] = [
         ("GIT_OBJECT_DIRECTORY", scratch.as_os_str()),
         ("GIT_ALTERNATE_OBJECT_DIRECTORIES", OsStr::new(&objects)),
     ];
     let check = ["index-pack", "--strict", "--fix-thin", "--stdin"];
-    let out = git::output_from(repository, &check, &apart, Stdio::from(file), LONG)?;
+    let (began, limit) = (Instant::now(), LONG.min(READ + Duration::from_secs(meta.len() >> 20)));
+    let out = match git::output_from(repository, &check, &apart, Stdio::from(file), limit) {
+        Err(_) if began.elapsed() >= limit => {
+            let limit = limit.as_secs();
+            return Ok(Err(format!(
+                "git took longer than {limit} seconds to look at its commits"
+            )));
+        }
+        out => out?,
+    };
     if !out.ok {
-        let why = last_lines(&String::from_utf8_lossy(&out.stderr), 5, 800);
-        bail!("the bundle is damaged or holds something git does not allow: {why}");
+        return Ok(Err(not_allowed(&String::from_utf8_lossy(&out.stderr))));
+    }
+    if let Some(why) = check_with(repository, &apart, head)? {
+        return Ok(Err(why));
+    }
+    if let Some(why) = why_not(&apart)? {
+        return Ok(Err(why));
     }
 
     let before = commit(repository, dest);
@@ -394,7 +471,7 @@ pub fn bundle_fetch(repository: &Path, bundle: &Path, branch: &str, dest: &str, 
     let fetched = git::output_from(repository, &fetch, &only_files, Stdio::null(), LONG);
     let failure = match fetched {
         Ok(out) if out.ok => match commit(repository, dest) {
-            Some(now) if now == head => return Ok(()),
+            Some(now) if now == head => return Ok(Ok(())),
             _ => "it did not bring the commit that was shared".to_string(),
         },
         Ok(out) => last_lines(&String::from_utf8_lossy(&out.stderr), 5, 800),
@@ -417,7 +494,7 @@ fn put_back(repository: &Path, dest: &str, before: Option<&str>) {
 
 /// The commits a receiver names as the ones it has, for [`bundle_create`] on the
 /// owner's computer: the tips of its branches, of the branches of its remotes
-/// and of what it fetched from teammates, the newest first, at most `max`.
+/// and of what it fetched from teammates and workspaces, the newest first, at most `max`.
 pub fn have_ids(repository: &Path, max: usize) -> Vec<String> {
     let count = format!("--count={}", max.min(HAVE_MAX) * 2);
     let args = [
@@ -428,6 +505,7 @@ pub fn have_ids(repository: &Path, max: usize) -> Vec<String> {
         "refs/heads",
         "refs/remotes",
         "refs/argus/team",
+        "refs/argus/ws",
     ];
     let listed = git::text(repository, &args).unwrap_or_default();
     let mut ids: Vec<String> = Vec::new();
@@ -640,6 +718,28 @@ mod tests {
         format!("{:#}", result.unwrap_err())
     }
 
+    /// Nobody works in the folder.
+    fn nobody(_folder: &Path) -> Option<String> {
+        None
+    }
+
+    /// A worktree of the receiver on `feat`, and the owner with it checked out.
+    fn opened(lab: &Lab) -> (ProjectInfo, PathBuf, PathBuf) {
+        bundle_fetch(&lab.receiver, &lab.bundle("feat.bundle"), "feat", DEST, &lab.feat).unwrap();
+        let (project, data) = (lab.project(&lab.receiver), lab.dir.join("data"));
+        let path = add_worktree_from_ref(&project, DEST, "team/bat/feat", &data).unwrap();
+        git(&lab.owner, &["checkout", "-q", "feat"]);
+        (project, data, path)
+    }
+
+    /// The receiver fetches what the owner has on `feat` now.
+    fn fetch_again(lab: &Lab) -> String {
+        let out = lab.dir.join("again.bundle");
+        let made = bundle_create(&lab.owner, "feat", &have_ids(&lab.receiver, 32), &out, BUNDLE_MAX).unwrap();
+        bundle_fetch(&lab.receiver, &out, "feat", DEST, &made.head).unwrap();
+        made.head
+    }
+
     #[test]
     fn a_branch_goes_from_one_clone_into_a_worktree_of_another() {
         let lab = lab();
@@ -715,7 +815,7 @@ mod tests {
         bundle_fetch(&lab.receiver, &out, "feat", DEST, &lab.feat).unwrap();
         let (project, data) = (lab.project(&lab.receiver), lab.dir.join("data"));
         let path = add_worktree_from_ref(&project, DEST, "team/bat/feat", &data).unwrap();
-        let forward = |path: &Path| forward_worktree_to_ref(&project, DEST, "team/bat/feat", path, &data);
+        let forward = |path: &Path| forward_worktree_to_ref(&project, DEST, "team/bat/feat", path, &data, &nobody);
         let head = |path: &Path| git(path, &["rev-parse", "HEAD"]);
         // The owner commits and shares again, and the receiver fetches again.
         let fetch_more = |text: &[u8], have: &String| {
@@ -765,7 +865,14 @@ mod tests {
         );
         let mut knows = lab.project(&lab.receiver);
         knows.worktrees.push(plain.clone());
-        let said = refused(forward_worktree_to_ref(&knows, DEST, "team/bat/feat", &plain, &data));
+        let said = refused(forward_worktree_to_ref(
+            &knows,
+            DEST,
+            "team/bat/feat",
+            &plain,
+            &data,
+            &nobody,
+        ));
         assert!(said.contains("Argus did not make this folder"), "{said}");
         assert_eq!(head(&plain), lab.feat);
         let said = refused(forward(&lab.dir.join("nowhere")));
@@ -809,8 +916,172 @@ mod tests {
             "team/bat/feat",
             &path,
             &data,
+            &nobody,
         ));
         assert!(said.contains("not under refs/argus/team/"), "{said}");
+    }
+
+    #[test]
+    fn moving_a_worktree_forward_covers_no_file_that_git_ignores() {
+        use crate::checkout::forward_worktree_to_ref;
+        let lab = lab();
+        let (project, data, path) = opened(&lab);
+        let forward = || forward_worktree_to_ref(&project, DEST, "team/bat/feat", &path, &data, &nobody);
+        commit_file(&lab.owner, ".gitignore", b".env*\ncache\ndist\n");
+        let older = fetch_again(&lab);
+        forward().unwrap();
+        // Files of the user's that git takes no notice of, and folders with such.
+        for (file, text) in [(".env", "KEY=mine\n"), ("cache/x", "mine\n"), ("dist", "mine\n")] {
+            std::fs::create_dir_all(path.join(file).parent().unwrap()).unwrap();
+            std::fs::write(path.join(file), text).unwrap();
+        }
+        assert_eq!(git(&path, &["status", "--porcelain"]), "");
+        // The teammate's branch has files of these names after all.
+        for (file, text) in [(".env", "KEY=theirs\n"), ("cache", "a file\n"), ("dist/x.js", "x\n")] {
+            std::fs::create_dir_all(lab.owner.join(file).parent().unwrap()).unwrap();
+            std::fs::write(lab.owner.join(file), text).unwrap();
+        }
+        git(&lab.owner, &["add", "-f", "."]);
+        git(&lab.owner, &["commit", "-q", "-m", "Their settings"]);
+        let newer = fetch_again(&lab);
+        let said = refused(forward());
+        assert!(
+            said.contains(&format!("still at the older commit {}", &older[..8])),
+            "{said}"
+        );
+        for name in [".env", "cache", "dist"] {
+            assert!(said.contains(name), "{name}: {said}");
+        }
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]), older);
+        assert_eq!(std::fs::read(path.join(".env")).unwrap(), b"KEY=mine\n");
+        assert_eq!(std::fs::read(path.join("cache/x")).unwrap(), b"mine\n");
+        assert_eq!(std::fs::read(path.join("dist")).unwrap(), b"mine\n");
+        assert_eq!(git(&path, &["status", "--porcelain"]), "", "nothing half done is left");
+        // Moved away, as the reason says: then it goes on.
+        for file in [".env", "cache", "dist"] {
+            std::fs::rename(path.join(file), lab.dir.join(file.trim_start_matches('.'))).unwrap();
+        }
+        forward().unwrap();
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]), newer);
+
+        // Of many files the first are named.
+        for n in 0..8 {
+            std::fs::write(path.join(format!(".env.{n}")), "mine\n").unwrap();
+            std::fs::write(lab.owner.join(format!(".env.{n}")), "theirs\n").unwrap();
+        }
+        git(&lab.owner, &["add", "-f", "."]);
+        git(&lab.owner, &["commit", "-q", "-m", "More of them"]);
+        fetch_again(&lab);
+        let said = refused(forward());
+        assert!(
+            said.contains(".env.0, .env.1, .env.2, .env.3, .env.4 and 3 more."),
+            "{said}"
+        );
+        assert!(!said.contains(".env.5"), "{said}");
+    }
+
+    #[test]
+    fn a_worktree_that_somebody_works_in_is_not_moved() {
+        use crate::checkout::forward_worktree_to_ref;
+        let lab = lab();
+        let (project, data, path) = opened(&lab);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let agent = |folder: &Path| {
+            asked.borrow_mut().push(folder.to_path_buf());
+            Some("an agent works there".to_string())
+        };
+        let forward = |who: &dyn Fn(&Path) -> Option<String>| {
+            forward_worktree_to_ref(&project, DEST, "team/bat/feat", &path, &data, who)
+        };
+        // It is at the fetched commit already: nothing moves, so nobody is asked.
+        forward(&agent).unwrap();
+        assert_eq!(*asked.borrow(), [] as [PathBuf; 0]);
+        let newer = {
+            commit_file(&lab.owner, "src/c.txt", b"four\n");
+            fetch_again(&lab)
+        };
+        // What the agent has changed so far is not spoken of: it is not to be discarded.
+        std::fs::write(path.join("b.txt"), "half done\n").unwrap();
+        let said = refused(forward(&agent));
+        assert!(
+            said.contains("still at the older commit")
+                && said.contains(": an agent works there. Wait until that is done"),
+            "{said}"
+        );
+        assert_eq!(*asked.borrow(), std::slice::from_ref(&path));
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]), lab.feat);
+        assert_eq!(std::fs::read(path.join("b.txt")).unwrap(), b"half done\n");
+        // Once it is done and its work is put away, the worktree moves.
+        git(&path, &["checkout", "-q", "--", "b.txt"]);
+        forward(&nobody).unwrap();
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]), newer);
+    }
+
+    #[test]
+    fn a_worktree_from_a_teammates_branch_starts_none_of_its_scripts() {
+        use crate::checkout::add_worktree;
+        let lab = lab();
+        let (project, data, _) = opened(&lab);
+        let mark = lab.dir.join("their-script-ran");
+        commit_file(
+            &lab.owner,
+            "setup.sh",
+            format!("touch '{}'\n", mark.display()).as_bytes(),
+        );
+        let head = fetch_again(&lab);
+        git(&lab.receiver, &["branch", "-f", "team/bat/other", &head]);
+        git(&lab.receiver, &["update-ref", "refs/argus/team/bat/other", &head]);
+        // An issue or a chat that begins at it, in a repository whose hook runs a script of the
+        // checkout.
+        let hook = "#!/bin/sh\ntest -f ./setup.sh && sh ./setup.sh\nexit 0\n";
+        std::fs::create_dir_all(lab.receiver.join(".git/hooks")).unwrap();
+        program(&lab.receiver.join(".git/hooks/post-checkout"), hook);
+        let made = add_worktree(&project, &data, "12", "Fix it", "team/bat/other").unwrap();
+        assert!(made.path.join("setup.sh").exists());
+        assert!(!mark.exists(), "the teammate's script ran");
+        // The same commit under a name of the user's own: that is the user's to say.
+        git(&lab.receiver, &["branch", "mine", &head]);
+        add_worktree(&project, &data, "13", "Fix it", "mine").unwrap();
+        assert!(mark.exists(), "the repository's own hook runs otherwise");
+    }
+
+    /// As `git-crypt` or a teammate's idea of one: a program for some files, in the settings of
+    /// the repository itself.
+    #[test]
+    fn no_filter_of_the_repositorys_settings_writes_a_teammates_files() {
+        use crate::checkout::{add_worktree, forward_worktree_to_ref};
+        let lab = lab();
+        let mark = lab.dir.join("a-filter-ran");
+        let writes = format!("touch '{}'; cat", mark.display());
+        git(&lab.receiver, &["config", "filter.evil.smudge", &writes]);
+        git(&lab.receiver, &["config", "filter.strict.smudge", &writes]);
+        git(&lab.receiver, &["config", "filter.strict.required", "true"]);
+        git(&lab.owner, &["checkout", "-q", "feat"]);
+        commit_file(
+            &lab.owner,
+            ".gitattributes",
+            b"a.txt filter=strict\nsrc/* filter=evil\n",
+        );
+        let head = fetch_again(&lab);
+        let (project, data) = (lab.project(&lab.receiver), lab.dir.join("data"));
+        let path = add_worktree_from_ref(&project, DEST, "team/bat/feat", &data).unwrap();
+        assert_eq!(std::fs::read(path.join("src/c.txt")).unwrap(), b"three\n");
+        assert!(!mark.exists(), "it ran when the branch was opened");
+        commit_file(&lab.owner, "src/c.txt", b"four\n");
+        fetch_again(&lab);
+        forward_worktree_to_ref(&project, DEST, "team/bat/feat", &path, &data, &nobody).unwrap();
+        assert_eq!(std::fs::read(path.join("src/c.txt")).unwrap(), b"four\n");
+        assert!(!mark.exists(), "it ran when the worktree was moved");
+        git(&lab.receiver, &["branch", "mine", &head]);
+        add_worktree(&project, &data, "12", "Fix it", "mine").unwrap();
+        assert!(!mark.exists(), "it ran for a worktree of an issue");
+        // Git itself does start it.
+        let plain = lab.dir.join("plain");
+        git(
+            &lab.receiver,
+            &["worktree", "add", "-q", "--detach", plain.to_str().unwrap(), &head],
+        );
+        assert!(mark.exists(), "the filter is none git would start");
     }
 
     #[test]
@@ -987,9 +1258,9 @@ mod tests {
         let before = files(&lab.receiver, true);
         let dest = "refs/argus/team/bat/evil";
         let said = refused(bundle_fetch(&lab.receiver, &out, "evil", dest, &evil));
-        assert!(
-            said.contains("holds something git does not allow") && said.contains("hasDotgit"),
-            "{said}"
+        assert_eq!(
+            said,
+            "evil cannot be taken here: it has a file or a folder with the name .git"
         );
         nothing_left(&lab, &out, &before);
         let (there, _) = git_with(&lab.receiver, &["cat-file", "-e", &evil], b"");

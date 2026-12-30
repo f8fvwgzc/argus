@@ -15,6 +15,7 @@
    "kind": "vpn"
   }
  ],
+ "suggested_name": "Tomo",
  "device_name": "Mac of Tomo",
  "fingerprint": "d09b5f37a2e84c16b3f70d9e15c8a42670e3b1f9d4a86c2507b9e1d38f4a6c52",
  "listening": true,

@@ -39,7 +39,7 @@ const NO_BRANCH: &str =
     "this worktree is on no branch: make one for its work with `git switch -c <name>` in a terminal first";
 
 /// The default branch and the ref to compare with (`main`, `origin/main`).
-type Main = (String, String);
+pub(crate) type Main = (String, String);
 
 /// A worktree as it is now.
 #[derive(Debug, Default)]
@@ -65,9 +65,9 @@ pub(crate) struct Look {
 
 /// Where a push goes.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Goal {
+pub(crate) struct Goal {
     /// The name of the remote, or its address where the settings have that.
-    remote: String,
+    pub remote: String,
     /// The branch there, as this repository saw it last (`origin/x`). Empty
     /// while there is none.
     branch: String,
@@ -76,7 +76,7 @@ struct Goal {
     /// The branch follows none yet, so the push has it follow this one.
     first: bool,
     /// Why there is no saying where it goes.
-    unclear: Option<String>,
+    pub unclear: Option<String>,
 }
 
 impl Goal {
@@ -138,29 +138,33 @@ pub(crate) fn look(dir: &Path, main: Option<&Main>) -> Result<Look> {
 }
 
 /// Why no commit can be made now.
-fn stopped(dir: &Path, unmerged: usize) -> Result<Option<String>> {
+pub(crate) fn stopped(dir: &Path, unmerged: usize) -> Result<Option<String>> {
     let folder = read(dir, &["rev-parse", "--absolute-git-dir"])?;
-    let folder = Path::new(folder.trim_end_matches(['\n', '\r']));
-    Ok(match STOPS.iter().find(|(file, _)| folder.join(file).exists()) {
+    Ok(stopped_at(Path::new(folder.trim_end_matches(['\n', '\r'])), unmerged))
+}
+
+/// The same for the checkout whose index is in `folder`.
+pub(crate) fn stopped_at(folder: &Path, unmerged: usize) -> Option<String> {
+    match STOPS.iter().find(|(file, _)| folder.join(file).exists()) {
         Some((_, what)) => Some(format!(
             "{what} is not finished in this worktree: finish it or take it back in a terminal, then commit"
         )),
         None if unmerged > 0 => Some(format!(
-            "{} still in conflict: settle that first, then commit",
+            "{} still in conflict: fix that first, then commit",
             match unmerged {
                 1 => "1 file is".to_string(),
                 n => format!("{n} files are"),
             }
         )),
         None => None,
-    })
+    }
 }
 
 /// Where a push of `branch` goes: to a branch of the same name, at the remote
 /// that its settings name or at the only one there is. Never to one of another
 /// name: a branch that was cut from `origin/main` follows that, and its work
 /// must not land there.
-fn aim(dir: &Path, branch: &str, main: Option<&Main>) -> Result<Goal> {
+pub(crate) fn aim(dir: &Path, branch: &str, main: Option<&Main>) -> Result<Goal> {
     let remotes = read(dir, &["remote"])?;
     let remotes: Vec<&str> = remotes.lines().collect();
     let settings = "--format=%(push:remotename)%00%(upstream:remotename)%00%(upstream:remoteref)";
@@ -291,7 +295,7 @@ fn borrowed(variables: &Variables) -> Vec<(&str, &OsStr)> {
 
 /// The last words of a program that failed. A hook may have said why on
 /// standard output.
-fn words(out: &Output) -> String {
+pub(crate) fn words(out: &Output) -> String {
     let said = last_lines(&format!("{}\n{}", out.stdout, out.stderr), 12, 1_600);
     match said.is_empty() {
         true => "it gave no reason, a hook may have stopped it".to_string(),
@@ -408,7 +412,7 @@ impl Hands {
 
     /// `program` as a terminal in `dir` starts it, only that no git asks for a
     /// name, a password or a text.
-    fn command(&self, program: &OsStr, dir: &Path) -> Command {
+    pub(crate) fn command(&self, program: &OsStr, dir: &Path) -> Command {
         let mut command = Command::new(program);
         let has = |name: &str| match &self.terminal {
             Some(all) => all.iter().any(|(known, _)| known == name),
@@ -432,7 +436,7 @@ impl Hands {
         command
     }
 
-    fn finish(&self, command: Command) -> Result<Output> {
+    pub(crate) fn finish(&self, command: Command) -> Result<Output> {
         output(command, self.limit).map_err(|e| match e.kind() {
             ErrorKind::TimedOut => anyhow!(
                 "it took longer than {} s and was stopped. A hook, a signing key or the network may wait for something: \
@@ -906,7 +910,7 @@ mod tests {
     #[test]
     fn a_new_file_goes_into_the_folder_that_git_knows() {
         let p = Place::new();
-        if !git::ignores_case(&p.repo) {
+        if !git::ignores_case(&p.repo, &[]) {
             return;
         }
         p.write("components/ui/a.tsx", "a\n");
@@ -1287,7 +1291,7 @@ mod tests {
         assert!(!p.try_git(&p.repo, &["stash", "pop"]).0);
         assert_eq!(
             p.refused(commit()),
-            "1 file is still in conflict: settle that first, then commit"
+            "1 file is still in conflict: fix that first, then commit"
         );
     }
 

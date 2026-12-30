@@ -1,0 +1,51 @@
+{
+ "suggested_name": "Bat",
+ "workspaces": [
+  {
+   "id": "w_shop",
+   "name": "shop",
+   "project_id": "p1",
+   "role": "admin",
+   "members": 4,
+   "online": 3,
+   "last_seq": 41,
+   "repos": [
+    {
+     "id": "r_web",
+     "name": "web",
+     "kind": "frontend",
+     "project_id": "p1"
+    },
+    {
+     "id": "r_deploy",
+     "name": "deploy",
+     "kind": "",
+     "project_id": null
+    }
+   ],
+   "branches": 2,
+   "conflicts": 1,
+   "joins": 1,
+   "named_seq": 41,
+   "needs": 2,
+   "free": 8,
+   "agent": {
+    "chosen": true,
+    "level": "changes",
+    "state": "working"
+   }
+  }
+ ],
+ "joins": [],
+ "joining": [
+  {
+   "id": "g1",
+   "workspace_name": "docs",
+   "project_id": "",
+   "host": "192.168.1.44:8788",
+   "state": "waiting",
+   "reached": false,
+   "why": null
+  }
+ ]
+}

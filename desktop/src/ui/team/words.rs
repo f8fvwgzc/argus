@@ -1,4 +1,5 @@
-//! What the Team page says, worked out from the answers of the engine. Nothing here draws.
+//! What the pages of a workspace say, worked out from the answers of the engine. Nothing here
+//! draws.
 //!
 //! - [`rows`]: the channel as rows: a line where the day changes, the words of a person or an
 //!   agent, and the facts Argus wrote down.
@@ -6,13 +7,20 @@
 //! - [`unread`]: how many posts came since the channel was read.
 //! - [`branch_state`]: what can be done with a shared branch.
 //! - [`standing`]: what became of the workspace (this computer was removed, the admin left).
-//! - [`asked_to_join`]: which requests to join the page of a project lists.
-//! - The short texts of the side panel: [`running`], [`files`], [`work_of`], [`fingerprint`].
+//! - [`asked_to_join`]: which requests of this computer to join are listed, and [`joining_line`]
+//!   how each stands.
+//! - [`wants_to_join`]: who asks to be let into a workspace of this computer.
+//! - [`waits`], [`waits_words`], [`agents_at_work`]: what the icon of the workspaces and the
+//!   menu-bar panel say of all workspaces together.
+//! - The short texts of the panel and the lists: [`running`], [`files`], [`work_of`],
+//!   [`fingerprint`].
 
 use std::collections::BTreeMap;
 
-use crate::api::team::{self, Author, Joining, Member, MemberWorktree, Post, Running, Shared, unix_of};
-use crate::ui::widgets::{LocalTime, MONTHS, day_number};
+use crate::api::team::{
+    self, Author, JoinRequest, Joining, Member, MemberWorktree, Post, Running, Shared, TeamStatus, unix_of,
+};
+use crate::ui::widgets::{DotState, LocalTime, MONTHS, day_number};
 
 /// After this many seconds of silence the same speaker gets the name line again.
 const NAME_AGAIN_AFTER: i64 = 300;
@@ -65,7 +73,8 @@ pub fn agent_name(agent: &str) -> String {
     }
 }
 
-/// Who says something, as the name line has it: "Bat", "Bat's Codex", "Your Codex".
+/// Who says something, as the name line has it: "Bat", "Bat's agent", "Your agent". The program
+/// behind an agent stands small beside it.
 pub fn speaker(author: &Author) -> String {
     let name = match author.name.trim() {
         "" => "Someone",
@@ -74,10 +83,9 @@ pub fn speaker(author: &Author) -> String {
     if author.kind != team::author::AGENT {
         return name.to_string();
     }
-    let agent = agent_name(author.agent.as_deref().unwrap_or_default());
     match author.me {
-        true => format!("Your {agent}"),
-        false => format!("{name}'s {agent}"),
+        true => "Your agent".into(),
+        false => format!("{name}'s agent"),
     }
 }
 
@@ -134,13 +142,39 @@ pub fn line_of(post: &Post) -> Option<String> {
             Some(branch) => joined(vec![Some(format!("{who} shared {branch}")), changed]),
             None => format!("{who} shared a branch"),
         },
+        team::post::REPO | team::post::BRANCH | team::post::PULL => done_by(who, post.text.trim()),
         _ => post.text.trim().to_string(),
     };
     Some(line)
 }
 
+/// What the engine writes of a repository, a branch or a pull request begins with what was done
+/// ("Made the branch #fix-login in web."): who did it stands before it here. A sentence about
+/// the thing itself ("Pull request 12 for #fix-login is merged.") stays as it is.
+fn done_by(who: &str, text: &str) -> String {
+    const DONE: [&str; 6] = ["Added", "Closed", "Made", "Opened", "Removed", "Renamed"];
+    match text.split_once(' ').filter(|(first, _)| DONE.contains(first)) {
+        Some((done, rest)) => format!("{who} {} {rest}", done.to_lowercase()),
+        None => text.to_string(),
+    }
+}
+
 /// The moment of a post as the clock of this computer shows it.
 pub type Local<'a> = &'a dyn Fn(i64) -> Option<LocalTime>;
+
+/// When something is or was, on the clock of this computer: `at 14:02`, `tomorrow, 14:02`,
+/// `yesterday, 14:02`, `on Dec 3, 14:02`.
+pub fn moment(at: i64, now: i64, local: Local) -> Option<String> {
+    let (time, today) = (local(at)?, local(now)?);
+    let clock = format!("{:02}:{:02}", time.hour, time.minute);
+    let day = |t: &LocalTime| day_number(t.year, t.month, t.day);
+    Some(match day(&time) - day(&today) {
+        0 => format!("at {clock}"),
+        1 => format!("tomorrow, {clock}"),
+        -1 => format!("yesterday, {clock}"),
+        _ => format!("on {} {}, {clock}", MONTHS[time.month as usize - 1], time.day),
+    })
+}
 
 /// The label of a day line.
 fn day_label(day: &LocalTime, today: Option<&LocalTime>) -> String {
@@ -219,6 +253,16 @@ pub fn unread(last_seq: i64, seen: Option<i64>) -> usize {
         Some(seen) => (last_seq - seen).max(0) as usize,
         None => 0,
     }
+}
+
+/// How many posts after the number `seen` name the person `me`: not those to the agent, and not
+/// the own ones.
+pub fn naming(posts: &[Post], me: &str, seen: i64) -> usize {
+    let names = |post: &&Post| {
+        let mut named = post.mentions.iter();
+        post.seq > seen && !post.author.me && named.any(|name| !name.agent && name.member.as_deref() == Some(me))
+    };
+    posts.iter().filter(names).count()
 }
 
 /// What can be done with a shared branch.
@@ -361,9 +405,9 @@ pub fn fingerprint_lines(fingerprint: &str) -> Vec<String> {
 }
 
 /// Why a viewer cannot write.
-pub const VIEWER_REASON: &str = "You are a viewer here. A viewer reads the channel and does not post.";
+pub const VIEWER_REASON: &str = "You are a viewer here. A viewer reads the chat and does not post.";
 /// The line over the channel on a computer the admin removed.
-pub const REMOVED: &str = "The admin removed this computer from the workspace. Leave it to make or join another.";
+pub const REMOVED: &str = "The admin removed this computer from the workspace. Your folders stay on this computer.";
 /// The line over the channel after the admin left.
 pub const CLOSED: &str = "The admin left this workspace. Nobody can be admitted or removed any more.";
 /// What stands in the place of the message box on a computer the admin removed.
@@ -387,32 +431,135 @@ pub fn role_of(member: &Member) -> &str {
     }
 }
 
-/// How long a request to join that ended without letting this computer in stays on the page,
-/// in seconds.
+/// How long a request to join that ended without letting this computer in stays listed, in
+/// seconds.
 pub const ENDED_SHOWN: i64 = 300;
 
-/// The requests to join that the page of a project lists under "You asked to join": those that
+/// The requests to join that are listed under "You asked to join" and in the sidebar: those that
 /// still wait, and those that were refused or failed a short time ago. One that let this
-/// computer in is not listed: its workspace is there. `ended`: when this app first saw each
-/// request ended (the engine gives no time). A request the engine names a project for shows on
-/// that project alone; one without a project shows on every project that has no workspace.
-pub fn asked_to_join<'a>(
-    joining: &'a [Joining],
-    project: &str,
-    ended: &BTreeMap<String, i64>,
-    now: i64,
-) -> Vec<&'a Joining> {
-    let here = |joining: &&Joining| match joining.project_id.as_deref().map(str::trim) {
-        Some(asked) if !asked.is_empty() => asked == project,
-        _ => true,
+/// computer in is not listed: its workspace is there. Nor is one that ended (a mistyped code)
+/// when another one to the same workspace let it in. `ended`: when this app first saw each
+/// request ended (the engine gives no time).
+pub fn asked_to_join<'a>(joining: &'a [Joining], ended: &BTreeMap<String, i64>, now: i64) -> Vec<&'a Joining> {
+    // The engine lists them in the order they were sent.
+    let got_in_later = |at: usize, of: &Joining| {
+        let same = |other: &Joining| (&other.host, &other.workspace_name) == (&of.host, &of.workspace_name);
+        let mut later = joining[at + 1..].iter();
+        later.any(|other| other.state == team::state::JOINED && same(other))
     };
-    let shown = |joining: &&Joining| match joining.state.as_str() {
+    let shown = |(at, joining): &(usize, &Joining)| match joining.state.as_str() {
         team::state::JOINED => false,
+        team::state::REFUSED | team::state::FAILED if got_in_later(*at, joining) => false,
         team::state::REFUSED | team::state::FAILED => ended.get(&joining.id).is_none_or(|at| now - at < ENDED_SHOWN),
         // Waiting, or a state of a later engine.
         _ => true,
     };
-    joining.iter().filter(here).filter(shown).collect()
+    let shown = joining.iter().enumerate().filter(shown);
+    shown.map(|(_, joining)| joining).collect()
+}
+
+/// The address of a host without its port: what a person reads on the other computer.
+pub fn host_of(host: &str) -> &str {
+    let host = host.trim();
+    match host.rsplit_once(':') {
+        // `[fe80::1]:8788`, and an address of the old kind with one colon.
+        Some((address, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            match address.strip_prefix('[').and_then(|a| a.strip_suffix(']')) {
+                Some(inside) => inside,
+                None if !address.contains(':') => address,
+                None => host,
+            }
+        }
+        _ => host,
+    }
+}
+
+/// The workspace of a request to join, by its name; before the host was asked only its address
+/// may be known.
+pub fn joining_name(joining: &Joining) -> &str {
+    match joining.workspace_name.trim() {
+        "" => host_of(&joining.host),
+        name => name,
+    }
+}
+
+/// How a request to join that this computer sent stands. While the host was not reached the line
+/// says that: that the admin has not answered would promise that somebody can see the request.
+pub fn joining_line(joining: &Joining) -> (DotState, String) {
+    let name = joining_name(joining);
+    let why = joining.why.as_deref().map(str::trim).filter(|why| !why.is_empty());
+    match joining.state.as_str() {
+        team::state::WAITING if joining.reached == Some(false) => (
+            DotState::Working,
+            match joining.workspace_name.trim() {
+                "" => format!("Looking for {name}"),
+                name => format!("{name}: looking for {}", host_of(&joining.host)),
+            },
+        ),
+        team::state::WAITING => (DotState::Working, format!("{name}: the admin has not let you in yet")),
+        team::state::JOINED => (DotState::Up, format!("{name}: you are in")),
+        team::state::REFUSED => (
+            DotState::Down,
+            match why {
+                Some(why) => format!("{name}: refused. {why}"),
+                None => format!("{name}: refused"),
+            },
+        ),
+        team::state::FAILED => (DotState::Down, format!("{name}: {}", why.unwrap_or("it did not work"))),
+        other => (DotState::Unknown, format!("{name}: {other}")),
+    }
+}
+
+/// Who asks to be let into a workspace of this computer, in one line: "Tomo wants to join
+/// cart-demo", "Tomo and 1 more want to join". `count`: how many there are by the status, which
+/// is all that is known before the names were asked for. `None`: nobody asks.
+pub fn wants_to_join(joins: &[JoinRequest], count: i64) -> Option<String> {
+    let who = |join: &JoinRequest| match join.name.trim() {
+        "" => "Someone".to_string(),
+        name => name.to_string(),
+    };
+    Some(match joins {
+        [] if count <= 0 => return None,
+        [] if count == 1 => "A computer wants to join a workspace".into(),
+        [] => format!("{count} computers want to join"),
+        [one] => match one.workspace_name.trim() {
+            "" => format!("{} wants to join a workspace", who(one)),
+            workspace => format!("{} wants to join {workspace}", who(one)),
+        },
+        [first, rest @ ..] => format!("{} and {} more want to join", who(first), rest.len()),
+    })
+}
+
+/// What waits for this person in all workspaces: computers that want in, changes that do not fit
+/// and posts the own agent cannot answer, and posts that name the person and were not read.
+/// `seen`: for each workspace the number of the newest post that was read.
+pub fn waits(status: Option<&TeamStatus>, seen: &BTreeMap<String, i64>) -> i64 {
+    let Some(status) = status else {
+        return 0;
+    };
+    // A chat that was never opened here has nothing new, as in `unread`.
+    let new = |(id, named): &(&String, &i64)| seen.get(*id).is_some_and(|seen| *named > seen);
+    let named = status.named.iter().filter(new).count() as i64;
+    status.joins.max(0) + status.needs.max(0) + named
+}
+
+/// The same in words: who wants in while nothing else waits, else the number.
+pub fn waits_words(waits: i64, joins: &[JoinRequest], counted: i64) -> Option<String> {
+    match waits {
+        ..=0 => None,
+        n if n == counted => wants_to_join(joins, counted),
+        1 => Some("1 thing waits for you".into()),
+        n => Some(format!("{n} things wait for you")),
+    }
+}
+
+/// How many agents of this computer work for a workspace now.
+pub fn agents_at_work(working: i64) -> Option<String> {
+    match working {
+        ..=0 => None,
+        1 => Some("1 agent works".into()),
+        n => Some(format!("{n} agents work")),
+    }
 }
 
 /// Notes when each request to join was first seen ended, and forgets those the engine no
@@ -477,7 +624,7 @@ mod tests {
                 agent: (by == "agent").then(|| "codex".to_string()),
                 me: member == SARAA,
             },
-            refs: Refs::default(),
+            ..Default::default()
         }
     }
 
@@ -494,8 +641,8 @@ mod tests {
         // The agent of this computer is not the person at it.
         let agent = post(3, "2026-12-29T10:00:00Z", SARAA, "Saraa", "note", "Done.");
         assert!(!is_mine(&agent) && is_words(&agent));
-        assert_eq!(speaker(&agent.author), "Your Codex");
-        assert_eq!(speaker(&post(4, "", BAT, "Bat", "note", "x").author), "Bat's Codex");
+        assert_eq!(speaker(&agent.author), "Your agent");
+        assert_eq!(speaker(&post(4, "", BAT, "Bat", "note", "x").author), "Bat's agent");
         assert_eq!(speaker(&theirs.author), "Bat");
         // A fact about this computer is not its words either.
         let fact = post(5, "2026-12-29T10:00:00Z", SARAA, "Saraa", "joined", "");
@@ -507,9 +654,9 @@ mod tests {
         // A name that is missing, and an agent of another kind.
         let mut nobody = post(7, "", "", " ", "note", "x");
         nobody.author.agent = Some("claude".into());
-        assert_eq!(speaker(&nobody.author), "Someone's Claude");
+        assert_eq!(speaker(&nobody.author), "Someone's agent");
         nobody.author.agent = None;
-        assert_eq!(speaker(&nobody.author), "Someone's Agent");
+        assert_eq!(speaker(&nobody.author), "Someone's agent");
     }
 
     #[test]
@@ -574,6 +721,36 @@ mod tests {
             "Bat shared fix/price-rounding · 7 files"
         );
         assert_eq!(fact("shared", "Bat", BAT, Refs::default()), "Bat shared a branch");
+        // What was done to a branch, a pull request or a repository begins with the verb.
+        assert_eq!(
+            told("branch", "Bat", BAT, "Made the branch #fix-login in web and api."),
+            "Bat made the branch #fix-login in web and api."
+        );
+        assert_eq!(
+            told("branch", "Saraa", SARAA, "Closed the branch #prices."),
+            "You closed the branch #prices."
+        );
+        assert_eq!(
+            told(
+                "pull",
+                "Bat",
+                BAT,
+                "Opened pull request 12 for #fix-login in web, as a draft."
+            ),
+            "Bat opened pull request 12 for #fix-login in web, as a draft."
+        );
+        assert_eq!(
+            told("repo", "Bat", BAT, "Added the repository docs."),
+            "Bat added the repository docs."
+        );
+        for about in [
+            ("pull", "Pull request 12 for #fix-login in web is merged."),
+            ("conflict", "#prices in web: the conflict is fixed."),
+            ("conflict", "#prices in web: Bat fixes the conflict by hand."),
+            ("agent", "Bat's agent could not answer."),
+        ] {
+            assert_eq!(told(about.0, "Bat", BAT, about.1), about.1);
+        }
         // A fact of a later engine: its own text.
         let mut later = post(1, "", BAT, "Bat", "renamed", " The workspace is called shop now. ");
         assert_eq!(line_of(&later).unwrap(), "The workspace is called shop now.");
@@ -670,7 +847,7 @@ mod tests {
             [
                 (1, "Bat", false),
                 (2, "", false),
-                (3, "Bat's Codex", true),
+                (3, "Bat's agent", true),
                 (4, "Bat", false),
                 (5, "Bat", false),
                 (7, "Bat", false),
@@ -825,6 +1002,8 @@ mod tests {
         assert_eq!(standing(false, true), Some(CLOSED));
         assert_eq!(standing(true, true), Some(REMOVED));
         assert!(REMOVED.starts_with("The admin removed this computer"));
+        // Nobody has to leave it for another one: a computer can be in several.
+        assert!(REMOVED.ends_with("Your folders stay on this computer."));
         assert!(CLOSED.starts_with("The admin left this workspace."));
         let member = |role: &str, left: bool| Member {
             role: role.into(),
@@ -837,42 +1016,181 @@ mod tests {
     }
 
     #[test]
-    fn only_requests_that_wait_or_just_ended_are_listed_and_on_their_project() {
-        let joining = |id: &str, state: &str, project: Option<&str>| Joining {
+    fn only_requests_that_wait_or_just_ended_are_listed() {
+        let joining = |id: &str, state: &str| Joining {
             id: id.into(),
             state: state.into(),
-            project_id: project.map(str::to_string),
             ..Default::default()
         };
         let all = [
-            joining("j1", "joined", None),
-            joining("j2", "failed", None),
-            joining("j3", "refused", Some("pay")),
-            joining("j4", "waiting", Some("pay")),
-            joining("j5", "waiting", Some("cart")),
-            joining("j6", "later", Some(" ")),
+            joining("j1", "joined"),
+            joining("j2", "failed"),
+            joining("j3", "refused"),
+            joining("j4", "waiting"),
+            joining("j5", "later"),
         ];
         let mut ended = BTreeMap::new();
         assert!(note_ended(&mut ended, &all, 1_000));
         assert!(!note_ended(&mut ended, &all, 1_100), "the first time counts");
         assert_eq!(ended.keys().collect::<Vec<_>>(), ["j2", "j3"]);
         assert_eq!(ended["j2"], 1_000);
-        let ids = |project: &str, now: i64| -> Vec<&str> {
-            asked_to_join(&all, project, &ended, now)
+        let ids = |now: i64| -> Vec<&str> {
+            asked_to_join(&all, &ended, now)
                 .iter()
                 .map(|joining| joining.id.as_str())
                 .collect()
         };
-        // The one that let this computer in is not listed; one of another project is not either.
-        assert_eq!(ids("pay", 1_010), ["j2", "j3", "j4", "j6"]);
-        assert_eq!(ids("cart", 1_010), ["j2", "j5", "j6"]);
+        // The one that let this computer in is not listed: its workspace is.
+        assert_eq!(ids(1_010), ["j2", "j3", "j4", "j5"]);
         // What ended some minutes ago goes; what waits stays.
-        assert_eq!(ids("pay", 1_000 + ENDED_SHOWN), ["j4", "j6"]);
+        assert_eq!(ids(1_000 + ENDED_SHOWN), ["j4", "j5"]);
         // An ended one this app has not noted yet is shown.
-        assert_eq!(asked_to_join(&all[1..2], "pay", &BTreeMap::new(), 9_999).len(), 1);
+        assert_eq!(asked_to_join(&all[1..2], &BTreeMap::new(), 9_999).len(), 1);
+        // A mistyped code, and then the right one: the workspace is listed, and stands there once.
+        let of = |id: &str, workspace: &str, state: &str| Joining {
+            workspace_name: workspace.into(),
+            host: "192.168.1.20:8788".into(),
+            ..joining(id, state)
+        };
+        let twice = [
+            of("j1", "shop", "failed"),
+            of("j2", "cart", "failed"),
+            of("j3", "shop", "joined"),
+        ];
+        let listed = |all: &[Joining]| -> Vec<String> {
+            let listed = asked_to_join(all, &BTreeMap::new(), 1_010);
+            listed.iter().map(|joining| joining.id.clone()).collect()
+        };
+        assert_eq!(listed(&twice), ["j2"]);
+        // One that failed after that is news.
+        assert_eq!(listed(&[twice[2].clone(), twice[0].clone()]), ["j1"]);
         // The engine forgot them: so does the app.
         assert!(note_ended(&mut ended, &all[3..], 2_000));
         assert!(ended.is_empty());
+    }
+
+    #[test]
+    fn a_request_to_join_says_where_it_stands() {
+        let joining = |state: &str, why: Option<&str>| Joining {
+            id: "j".into(),
+            workspace_name: "cart-demo".into(),
+            host: "192.168.1.20:8788".into(),
+            state: state.into(),
+            why: why.map(str::to_string),
+            ..Default::default()
+        };
+        // An engine that does not say whether the host answered: the admin is waited for.
+        assert_eq!(
+            joining_line(&joining("waiting", None)),
+            (DotState::Working, "cart-demo: the admin has not let you in yet".into())
+        );
+        let reached = |reached: bool| Joining {
+            reached: Some(reached),
+            ..joining("waiting", None)
+        };
+        assert_eq!(
+            joining_line(&reached(false)),
+            (DotState::Working, "cart-demo: looking for 192.168.1.20".into())
+        );
+        assert_eq!(joining_line(&reached(true)), joining_line(&joining("waiting", None)));
+        assert_eq!(
+            joining_line(&joining("refused", None)),
+            (DotState::Down, "cart-demo: refused".into())
+        );
+        assert_eq!(
+            joining_line(&joining("refused", Some("Ask Bat first."))).1,
+            "cart-demo: refused. Ask Bat first."
+        );
+        assert_eq!(
+            joining_line(&joining("failed", Some("The code is not the one of this invite."))),
+            (
+                DotState::Down,
+                "cart-demo: The code is not the one of this invite.".into()
+            )
+        );
+        assert_eq!(joining_line(&joining("failed", None)).1, "cart-demo: it did not work");
+        assert_eq!(joining_line(&joining("joined", None)).0, DotState::Up);
+        assert_eq!(joining_line(&joining("later", None)).1, "cart-demo: later");
+        // Before the host was asked the name of the workspace may not be known.
+        let unnamed = |reached: Option<bool>| Joining {
+            workspace_name: String::new(),
+            reached,
+            ..joining("waiting", None)
+        };
+        assert_eq!(joining_line(&unnamed(Some(false))).1, "Looking for 192.168.1.20");
+        assert_eq!(
+            joining_line(&unnamed(None)).1,
+            "192.168.1.20: the admin has not let you in yet"
+        );
+        assert_eq!(joining_name(&joining("waiting", None)), "cart-demo");
+    }
+
+    #[test]
+    fn a_host_is_named_by_its_address_alone() {
+        for (host, address) in [
+            ("192.168.1.20:8788", "192.168.1.20"),
+            (" 192.168.1.20 ", "192.168.1.20"),
+            ("[fe80::1]:8788", "fe80::1"),
+            ("fe80::1", "fe80::1"),
+            ("cart.local:", "cart.local:"),
+            ("", ""),
+        ] {
+            assert_eq!(host_of(host), address, "{host}");
+        }
+    }
+
+    #[test]
+    fn what_waits_is_counted_over_all_workspaces_and_a_read_post_waits_no_more() {
+        let status = TeamStatus {
+            joins: 1,
+            needs: 2,
+            named: [("w_1".to_string(), 41), ("w_2".to_string(), 7), ("w_3".to_string(), 3)].into(),
+            ..Default::default()
+        };
+        // w_1: named in a new post. w_2: that post was read. w_3: its chat was never opened here.
+        let seen: BTreeMap<String, i64> = [("w_1".to_string(), 40), ("w_2".to_string(), 7)].into();
+        assert_eq!(waits(Some(&status), &seen), 4);
+        assert_eq!(waits(Some(&TeamStatus::default()), &seen), 0);
+        assert_eq!(waits(None, &seen), 0, "no answer yet");
+        let joins = [JoinRequest {
+            name: "Tomo".into(),
+            workspace_name: "shop".into(),
+            ..Default::default()
+        }];
+        assert_eq!(waits_words(4, &joins, 1).as_deref(), Some("4 things wait for you"));
+        assert_eq!(waits_words(1, &[], 0).as_deref(), Some("1 thing waits for you"));
+        // Nothing else waits: who it is says more than a number.
+        assert_eq!(waits_words(1, &joins, 1).as_deref(), Some("Tomo wants to join shop"));
+        assert_eq!(waits_words(0, &[], 0), None);
+        assert_eq!(
+            [0, 1, 3].map(agents_at_work),
+            [None, Some("1 agent works".into()), Some("3 agents work".into())]
+        );
+    }
+
+    #[test]
+    fn who_wants_to_join_is_named_and_counted_before_the_names_are_known() {
+        let join = |name: &str, workspace: &str| JoinRequest {
+            name: name.into(),
+            workspace_name: workspace.into(),
+            ..Default::default()
+        };
+        let says = |joins: &[JoinRequest], count: i64| wants_to_join(joins, count);
+        assert_eq!(says(&[], 0), None);
+        assert_eq!(says(&[], -1), None);
+        assert_eq!(says(&[], 1).as_deref(), Some("A computer wants to join a workspace"));
+        assert_eq!(says(&[], 3).as_deref(), Some("3 computers want to join"));
+        assert_eq!(
+            says(&[join("Tomo", "cart-demo")], 1).as_deref(),
+            Some("Tomo wants to join cart-demo")
+        );
+        assert_eq!(
+            says(&[join(" ", " ")], 1).as_deref(),
+            Some("Someone wants to join a workspace")
+        );
+        // The names say who waits now; a number that is a moment older does not matter then.
+        let two = [join("Tomo", "cart-demo"), join("Bat", "pay-demo")];
+        assert_eq!(says(&two, 1).as_deref(), Some("Tomo and 1 more want to join"));
     }
 
     #[test]
@@ -882,6 +1200,7 @@ mod tests {
             agent: "codex".into(),
             task: 2,
             of: 5,
+            ..Default::default()
         };
         assert_eq!(running(&run), "Codex · issue 12 · task 2 of 5");
         let whole = Running {

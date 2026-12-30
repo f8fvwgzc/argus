@@ -11,6 +11,9 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
+mod common;
+
 /// Codex's server as the tests of the chats use it.
 const CODEX: &str = include_str!("../../argus-chat/tests/common/codex.sh");
 
@@ -331,9 +334,7 @@ fn a_program_in_a_sandbox_cannot_act_for_the_user() {
     let curl = |sandbox: &[&str], path: &str, more: &[&str]| {
         let url = format!("{}{path}", api.base);
         let start = ["/usr/bin/curl", "-s", "-m", "30", "-w", "\n%{http_code}"];
-        let all = [sandbox, &start, more, &[&url]].concat();
-        let out = Command::new(all[0]).args(&all[1..]).output().unwrap();
-        String::from_utf8(out.stdout).unwrap()
+        common::by_the_user(&[sandbox, &start, more, &[&url]].concat())
     };
     let inside = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)"];
     if curl(&inside, "chat", &[]).trim().is_empty() {
@@ -355,6 +356,15 @@ fn a_program_in_a_sandbox_cannot_act_for_the_user() {
         );
         let answered = curl(&[], path, &post);
         assert!(!answered.ends_with("\n403"), "{path}: {answered}");
+        // An agent that has no sandbox: the daemon runs in this process, and this starts it.
+        let url = format!("{}{path}", api.base);
+        let agent = Command::new("/usr/bin/curl")
+            .args(["-s", "-m", "30"])
+            .args(post)
+            .arg(&url)
+            .output();
+        let refused = String::from_utf8(agent.unwrap().stdout).unwrap();
+        assert!(refused.contains("a program that Argus started"), "{path}: {refused}");
     }
     // What Argus's page asks for comes from a browser, and that runs in one too.
     assert!(curl(&inside, "chat", &[]).ends_with("\n200"));

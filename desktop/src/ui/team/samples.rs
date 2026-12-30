@@ -10,8 +10,9 @@
 //!
 //! The default folder is the computer of Saraa, a participant of the workspace of `shop-mono`.
 //! Each other state is a small folder (`desktop/fixtures/team-*`) with what is different: the
-//! admin's computer with someone who asks to join, a viewer's, the link off, a request that
-//! waits, a link that cannot listen, a workspace that was just made, an older engine.
+//! admin's computer with someone who asks to join, a viewer's, the link off, requests of this
+//! computer that look for their host or wait, a link that cannot listen, a workspace that was
+//! just made, a computer that is in two workspaces, an older engine.
 //!
 //! **Times.** The files were written down at the moment their `now` names. They are moved by
 //! whole days, so that the newest post is of today or yesterday and every post keeps its hour.
@@ -30,14 +31,16 @@
 //! ends in the number of that issue (`iss07shop` works in `shop-mono-7`); any other issue has
 //! none.
 //!
-//! **Joining.** `POST team/join` waits for three more questions of `GET team` and is then let
-//! in as a viewer of a workspace of two. Two codes stand for what else can happen: `000000` is
+//! **Joining.** `POST team/join` looks for its host during the next question of `GET team`,
+//! waits for two more and is then let in as a viewer of a workspace of two. Two codes stand for what else can happen: `000000` is
 //! the wrong code (it fails at once), `111111` is refused by the admin after the wait.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
+use super::branches::samples as branches;
+use super::samples_work as work;
 use crate::api::ApiError;
 use crate::api::team::{self, rfc3339, unix_of};
 
@@ -77,14 +80,22 @@ pub struct Changes {
     roles: BTreeMap<(String, String), String>,
     /// Members that were removed: workspace and member.
     removed: BTreeSet<(String, String)>,
-    /// The invite of a workspace: when it ends, or `None` once it was closed.
-    invites: BTreeMap<String, Option<String>>,
+    /// The invite of a workspace, or nothing once it was closed.
+    invites: BTreeMap<String, Value>,
     /// Branches that were shared here, by workspace.
     shared: BTreeMap<String, Vec<Value>>,
     /// Whether the agents read a workspace, where that was set.
     agents_read: BTreeMap<String, bool>,
+    /// Whether the open changes are shown to its members, where that was set.
+    show_open: BTreeMap<String, bool>,
+    /// The names that were given to workspaces.
+    names: BTreeMap<String, String>,
     /// What this computer asked to join.
     asked: Vec<Asked>,
+    /// The branches of the workspaces, as they were changed here.
+    branches: branches::Held,
+    /// Their repositories and the own agent, as they were changed here.
+    work: work::Held,
     /// Counts what was made here, for ids.
     count: u32,
 }
@@ -93,7 +104,6 @@ pub struct Changes {
 #[derive(Debug)]
 struct Asked {
     id: String,
-    project: String,
     /// How often `GET team` was asked for since.
     seen: u32,
     /// The admin lets it in; else the admin refuses.
@@ -121,7 +131,11 @@ impl Changes {
             invites: BTreeMap::new(),
             shared: BTreeMap::new(),
             agents_read: BTreeMap::new(),
+            show_open: BTreeMap::new(),
+            names: BTreeMap::new(),
             asked: Vec::new(),
+            branches: branches::Held::new(),
+            work: work::Held::new(),
             count: 0,
         }
     }
@@ -136,14 +150,14 @@ impl Changes {
 /// Reads a file of the samples by its name.
 pub type Read<'a> = &'a dyn Fn(&str) -> Result<Value, ApiError>;
 
-fn refused(status: u16, message: &str) -> ApiError {
+pub(super) fn refused(status: u16, message: &str) -> ApiError {
     ApiError::Status {
         status,
         message: message.to_string(),
     }
 }
 
-fn file_name(kind: &str, id: &str) -> String {
+pub(super) fn file_name(kind: &str, id: &str) -> String {
     let id: String = id
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
@@ -153,7 +167,7 @@ fn file_name(kind: &str, id: &str) -> String {
 
 /// A file of the team with its times moved to these days. `refused` in it stands for an answer
 /// that is an error.
-fn read_moved(read: Read, name: &str, now: i64) -> Result<Value, ApiError> {
+pub(super) fn read_moved(read: Read, name: &str, now: i64) -> Result<Value, ApiError> {
     let mut answer = read(name)?;
     if let Some(error) = answer.get("refused") {
         return Err(refused(
@@ -177,7 +191,14 @@ fn move_times(value: &mut Value, later: i64) {
             for (key, value) in fields {
                 let is_time = matches!(
                     key.as_str(),
-                    "at" | "asked_at" | "last_seen" | "shared_at" | "expires_at"
+                    "at" | "asked_at"
+                        | "last_seen"
+                        | "shared_at"
+                        | "expires_at"
+                        | "made_at"
+                        | "started_at"
+                        | "since"
+                        | "until"
                 );
                 match value.as_str().and_then(unix_of).filter(|_| is_time) {
                     Some(at) => *value = Value::from(rfc3339(at + later)),
@@ -191,6 +212,8 @@ fn move_times(value: &mut Value, later: i64) {
 
 /// How often `GET team` is asked for until a request to join is answered.
 const ANSWERED_AFTER: u32 = 3;
+/// And until the host has answered at all.
+const REACHED_AFTER: u32 = 1;
 /// The computer the samples ask to join, and its workspace.
 const HOST: &str = "192.168.1.20:8788";
 const HOST_WORKSPACE: &str = "cart-demo";
@@ -199,6 +222,9 @@ const HOST_ADMIN: &str = "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c4
 /// The code that is not the one of the invite, and the one whose request the admin refuses.
 const WRONG_CODE: &str = "000000";
 const REFUSED_CODE: &str = "111111";
+/// The link of a sample invite.
+const INVITE_LINK: &str = "argus-team:O5PWGYLSOQ5GGYLSOQWWIZLNN4XDCOJSFYYTMOBOGEXDEMB2HA3TQOB2GNTDEYJZMMYWINLFG5RDQMBU\
+                           GJQTMYZRMQ4WKMBTMI2TOZRRGQ4DOYZSMUYGCOJUMQ3GEMZRHA2WMMRZMU3WGNBQME4GINLCGYYWMMY";
 /// The longest name of a workspace and of a computer, in characters.
 const NAME_MAX: usize = 60;
 
@@ -247,6 +273,17 @@ fn link(read: Read, changes: &Changes, now: i64) -> Result<Value, ApiError> {
         row["members"] = Value::from(members.iter().filter(|m| m["left"] != true).count());
         row["online"] = Value::from(online);
         row["last_seq"] = workspace["last_seq"].clone();
+        let list = |key: &str| workspace[key].as_array().cloned().unwrap_or_default();
+        let repos = list("repos").into_iter().map(|repo| {
+            json!({ "id": repo["id"], "name": repo["name"], "kind": repo["kind"], "project_id": repo["project_id"] })
+        });
+        row["repos"] = repos.collect();
+        row["branches"] = list("branches")
+            .iter()
+            .filter(|branch| branch["state"] == "open")
+            .count()
+            .into();
+        row["agent"] = workspace["agent"].clone();
         if removed {
             row["removed"] = Value::from(true);
         }
@@ -262,7 +299,10 @@ fn link(read: Read, changes: &Changes, now: i64) -> Result<Value, ApiError> {
                 (true, true) => team::state::JOINED,
                 (true, false) => team::state::REFUSED,
             };
-            json!({ "id": asked.id, "workspace_name": HOST_WORKSPACE, "host": HOST, "state": state, "why": null })
+            json!({
+                "id": asked.id, "workspace_name": HOST_WORKSPACE, "project_id": "", "host": HOST,
+                "state": state, "reached": asked.seen > REACHED_AFTER, "why": null,
+            })
         }));
     }
     Ok(link)
@@ -307,17 +347,20 @@ fn workspace(read: Read, changes: &Changes, id: &str, now: i64) -> Result<Value,
         }
     }
     if let Some(invite) = changes.invites.get(id) {
-        workspace["invite"] = match invite {
-            Some(ends) => json!({ "open": true, "expires_at": ends }),
-            None => Value::Null,
-        };
+        workspace["invite"] = invite.clone();
     } else if workspace["invite"]["open"] == true {
         // An invite that a sample has open stays open at every hour of the day: it ends seven
         // minutes from now on this computer's clock.
         workspace["invite"]["expires_at"] = Value::from(rfc3339(crate::ui::widgets::unix_now() + 420));
     }
+    if let Some(name) = changes.names.get(id) {
+        workspace["name"] = Value::from(name.as_str());
+    }
     if let Some(read) = changes.agents_read.get(id) {
         workspace["agents_read"] = Value::from(*read);
+    }
+    if let Some(show) = changes.show_open.get(id) {
+        workspace["show_open"] = Value::from(*show);
     }
     if let Some(shared) = workspace["shared"].as_array_mut() {
         shared.extend(changes.shared.get(id).into_iter().flatten().cloned());
@@ -345,6 +388,8 @@ fn workspace(read: Read, changes: &Changes, id: &str, now: i64) -> Result<Value,
             }
         }
     }
+    changes.branches.lay_over(id, &mut workspace);
+    changes.work.lay_over(id, &mut workspace);
     let more = changes.posts.get(id).map_or(0, Vec::len) as i64;
     workspace["last_seq"] = Value::from(workspace["last_seq"].as_i64().unwrap_or(0) + more);
     Ok(workspace)
@@ -391,7 +436,7 @@ pub fn answer(read: Read, changes: &mut Changes, segments: &[&str], query: &str,
                         "state": team::presence::ONLINE, "last_seen": rfc3339(now), "worktrees": [], "running": [],
                     });
                     let made = json!({
-                        "id": id, "name": HOST_WORKSPACE, "project_id": asked.project, "role": team::VIEWER,
+                        "id": id, "name": HOST_WORKSPACE, "project_id": "", "role": team::VIEWER,
                         "admin": HOST_ADMIN, "me": me["fingerprint"], "agents_read": true, "invite": null,
                         "members": [admin, member_of(&me, team::VIEWER, now)],
                         "shared": [], "overlaps": [], "drafts": [], "last_seq": 0,
@@ -408,8 +453,14 @@ pub fn answer(read: Read, changes: &mut Changes, segments: &[&str], query: &str,
             for asked in changes.fetched.values_mut() {
                 *asked = asked.saturating_add(1);
             }
+            changes.branches.asked_again(id);
             Ok(answer)
         }
+        ["team", "workspaces", id, "agent", "turns", rest @ ..] => {
+            workspace(read, changes, id, now)?;
+            work::turns(read, id, rest.first().copied(), now)
+        }
+        ["team", "workspaces", id, "diff"] => branches::diff(read, &mut changes.branches, id, query),
         ["team", "workspaces", id, "channel"] => {
             let mut posts = channel(read, changes, id, now)?;
             let last = posts.iter().filter_map(|post| post["seq"].as_i64()).max().unwrap_or(0);
@@ -439,6 +490,30 @@ pub fn answer(read: Read, changes: &mut Changes, segments: &[&str], query: &str,
         }
         _ => Err(refused(400, "no such endpoint")),
     }
+}
+
+/// The projects a workspace is made with.
+fn projects_of(body: &Value) -> Vec<String> {
+    let named = body["project_ids"].as_array().into_iter().flatten();
+    let all = named.chain(body.get("project_id")).filter_map(Value::as_str);
+    all.map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// The name of a project of this computer.
+fn project_name(read: Read, project: &str) -> Option<String> {
+    let all = read("projects.json").ok()?;
+    let mut all = all["projects"].as_array()?.iter();
+    let found = all.find(|known| known["id"] == project)?;
+    found["name"].as_str().map(str::to_string)
+}
+
+/// Whether a row of `GET team` or a workspace has a repository a project stands for.
+fn has_project(row: &Value, project: &str) -> bool {
+    let mut repos = row["repos"].as_array().into_iter().flatten();
+    row["project_id"] == project || repos.any(|repo| repo["project_id"] == project)
 }
 
 /// The member of a workspace that this computer is.
@@ -501,6 +576,17 @@ pub fn change(read: Read, changes: &mut Changes, segments: &[&str], body: &Value
         })
     };
     match segments {
+        ["team", "workspaces", id, "repos" | "agent" | "agents", ..] => {
+            let shown = workspace(read, changes, id, now)?;
+            let names = |project: &str| project_name(read, project);
+            work::change(&mut changes.work, &shown, &segments[3..], body, &names, now)?;
+            workspace(read, changes, id, now)
+        }
+        ["team", "agents", "stop"] => ok(),
+        ["team", "workspaces", id, "branches", rest @ ..] => {
+            let workspace = workspace(read, changes, id, now)?;
+            branches::change(&mut changes.branches, &workspace, rest, body, now)
+        }
         ["team"] => {
             let now_link = link(read, changes, now)?;
             let mut set: BTreeMap<String, Value> = BTreeMap::new();
@@ -550,14 +636,18 @@ pub fn change(read: Read, changes: &mut Changes, segments: &[&str], body: &Value
             link(read, changes, now)
         }
         ["team", "workspaces"] => {
-            let (project, name) = (text_of("project_id"), text_of("name"));
+            let name = text_of("name");
             let now_link = link(read, changes, now)?;
-            let mut rows = now_link["workspaces"].as_array().into_iter().flatten();
-            if project.is_empty() {
-                return Err(refused(400, "`project_id` is empty"));
-            }
-            if rows.any(|row| row["project_id"] == project.as_str()) {
-                return Err(refused(400, "this project has a workspace already"));
+            let projects = projects_of(body);
+            let Some(project) = projects.first().cloned() else {
+                return Err(refused(400, "`project_ids` is empty"));
+            };
+            let rows = now_link["workspaces"].as_array().cloned().unwrap_or_default();
+            if rows
+                .iter()
+                .any(|row| projects.iter().any(|project| has_project(row, project)))
+            {
+                return Err(refused(400, "`project_ids`: this project has a workspace already"));
             }
             if name.is_empty() {
                 return Err(refused(400, "`name` is empty"));
@@ -566,7 +656,19 @@ pub fn change(read: Read, changes: &mut Changes, segments: &[&str], body: &Value
                 return Err(error);
             }
             let id = format!("w_new{}", changes.next());
+            let me = now_link["fingerprint"].clone();
+            let repos = projects.iter().enumerate().map(|(at, project)| {
+                let name = project_name(read, project).unwrap_or_else(|| "repository".into());
+                json!({
+                    "id": format!("r_{at}"), "name": name, "kind": "", "first": at == 0, "project_id": project,
+                    "path": format!("/Users/dev/src/{name}"), "candidates": [], "here": [me], "can_remove": at > 0,
+                })
+            });
             let made = json!({
+                "repos": repos.collect::<Value>(), "branches": [], "agents_paused": null,
+                "agent": { "chosen": false, "level": "off", "program": "codex", "label": "Codex", "use": null,
+                           "draft": true, "per_hour": 10, "per_day": 40, "state": "off", "hour": 0, "today": 0,
+                           "turn": null, "waiting": [] },
                 "id": id, "name": name, "project_id": project, "role": team::ADMIN,
                 "admin": now_link["fingerprint"], "me": now_link["fingerprint"], "agents_read": true,
                 "invite": null, "members": [member_of(&now_link, team::ADMIN, now)],
@@ -583,11 +685,24 @@ pub fn change(read: Read, changes: &mut Changes, segments: &[&str], body: &Value
                 };
                 changes.agents_read.insert(id.to_string(), read);
             }
+            if let Some(show) = body.get("show_open") {
+                if now_workspace["role"] == team::VIEWER {
+                    return Err(refused(403, "A viewer cannot do this."));
+                }
+                let Some(show) = show.as_bool() else {
+                    return Err(refused(400, "`show_open` is true or false."));
+                };
+                changes.show_open.insert(id.to_string(), show);
+            }
             if body.get("name").is_some() {
-                return Err(match now_workspace["role"] == team::ADMIN {
-                    true => refused(400, "sample data cannot be changed"),
-                    false => refused(403, "only the admin names the workspace"),
-                });
+                if now_workspace["role"] != team::ADMIN {
+                    return Err(refused(403, "Only the admin of the workspace can do this."));
+                }
+                let name = text_of("name");
+                if name.is_empty() {
+                    return Err(refused(400, "Give the workspace a name."));
+                }
+                changes.names.insert(id.to_string(), name);
             }
             workspace(read, changes, id, now)
         }
@@ -595,23 +710,33 @@ pub fn change(read: Read, changes: &mut Changes, segments: &[&str], body: &Value
             if workspace(read, changes, id, now)?["role"] != team::ADMIN {
                 return Err(refused(403, "only the admin invites"));
             }
-            let ends = rfc3339(crate::ui::widgets::unix_now() + 600);
-            changes.invites.insert(id.to_string(), Some(ends.clone()));
+            let held = workspace(read, changes, id, now)?["invite"].clone();
+            let mut invite = match (body["show"] == true, held["open"] == true) {
+                (true, true) => held,
+                (true, false) => return Err(refused(400, "No invite is open.")),
+                _ => {
+                    let uses = body["uses"].as_i64().unwrap_or(1);
+                    let minutes = body["minutes"].as_i64().unwrap_or(10);
+                    let ends = rfc3339(crate::ui::widgets::unix_now() + minutes * 60);
+                    json!({
+                        "open": true, "expires_at": ends, "uses": uses, "uses_left": uses, "used": 0,
+                        "admit": body["admit"],
+                    })
+                }
+            };
+            changes.invites.insert(id.to_string(), invite.clone());
             // Made up: no computer answers to it.
-            Ok(json!({
-                "link": "argus-team:O5PWGYLSOQ5GGYLSOQWWIZLNN4XDCOJSFYYTMOBOGEXDEMB2HA3TQOB2GNTDEYJZMMYWINLFG5RDQMBUGJQTMYZRMQ4WKMBTMI2TOZRRGQ4DOYZSMUYGCOJUMQ3GEMZRHA2WMMRZMU3WGNBQME4GINLCGYYWMMY",
-                "code": "K7M2QX",
-                "expires_at": ends,
-            }))
+            invite["link"] = INVITE_LINK.into();
+            invite["code"] = "K7M2QX".into();
+            Ok(invite)
         }
         ["team", "workspaces", id, "invite", "close"] => {
             workspace(read, changes, id, now)?;
-            changes.invites.insert(id.to_string(), None);
+            changes.invites.insert(id.to_string(), Value::Null);
             ok()
         }
         ["team", "join"] => {
-            let (invite, code, name, project) =
-                (text_of("link"), text_of("code"), text_of("name"), text_of("project_id"));
+            let (invite, code, name) = (text_of("link"), text_of("code"), text_of("name"));
             let now_link = link(read, changes, now)?;
             if now_link["on"] != true {
                 return Err(refused(400, "the team link is off"));
@@ -628,10 +753,6 @@ pub fn change(read: Read, changes: &mut Changes, segments: &[&str], body: &Value
             if let Some(error) = too_long("name", &name) {
                 return Err(error);
             }
-            let mut rows = now_link["workspaces"].as_array().into_iter().flatten();
-            if project.is_empty() || rows.any(|row| row["project_id"] == project.as_str()) {
-                return Err(refused(400, "`project_id`: this project has a workspace already"));
-            }
             let id = format!("g_new{}", changes.next());
             if code == WRONG_CODE {
                 let why = "The code is not the one of this invite. 4 tries are left.";
@@ -639,7 +760,6 @@ pub fn change(read: Read, changes: &mut Changes, segments: &[&str], body: &Value
             }
             changes.asked.push(Asked {
                 id: id.clone(),
-                project,
                 seen: 0,
                 admitted: code != REFUSED_CODE,
                 workspace: None,
@@ -854,7 +974,7 @@ mod tests {
         change(&reader(state), changes, &segments, body, NOW)
     }
 
-    const STATES: [&str; 9] = [
+    const STATES: [&str; 16] = [
         "projects",
         "team-admin",
         "team-members",
@@ -864,6 +984,13 @@ mod tests {
         "team-error",
         "team-new",
         "team-joining",
+        "team-two",
+        "workspace-full",
+        "workspace-small",
+        "workspace-alone",
+        "workspace-joined",
+        "workspace-viewer",
+        "workspace-conflict",
     ];
 
     #[test]
@@ -1009,8 +1136,26 @@ mod tests {
         let down: TeamLink = get("team-error", changes, team::TEAM);
         assert!(down.on && !down.listening && down.error.is_some());
         let joining: TeamLink = get("team-joining", changes, team::TEAM);
-        let states: Vec<&str> = joining.joining.iter().map(|j| j.state.as_str()).collect();
-        assert_eq!(states, ["waiting", "refused", "failed"]);
+        let states: Vec<(&str, Option<bool>)> = joining.joining.iter().map(|j| (j.state.as_str(), j.reached)).collect();
+        assert_eq!(
+            states,
+            [
+                ("waiting", Some(true)),
+                ("waiting", Some(false)),
+                ("refused", Some(true)),
+                ("failed", Some(false))
+            ]
+        );
+        assert!(joining.joining.iter().all(|j| j.project_id.is_some()));
+        // Two workspaces, and somebody asks to be let into the one listed after the other.
+        let two: TeamLink = get("team-two", changes, team::TEAM);
+        let names: Vec<(&str, &str)> = two
+            .workspaces
+            .iter()
+            .map(|row| (row.name.as_str(), row.role.as_str()))
+            .collect();
+        assert_eq!(names, [("cart-demo", team::PARTICIPANT), ("pay-demo", team::ADMIN)]);
+        assert_eq!(two.joins[0].workspace, two.workspaces[1].id);
         let older = answer(&reader("team-older-engine"), changes, &["team"], "", NOW).unwrap_err();
         assert!(older.is_missing_endpoint());
         let viewer: Workspace = get("team-viewer", changes, &workspace_path(WS));
@@ -1254,7 +1399,7 @@ mod tests {
     #[test]
     fn a_workspace_is_made_for_a_project_that_has_none() {
         let changes = &mut Changes::new();
-        let body = |project: &str, name: &str| new_workspace_body(project, name);
+        let body = |project: &str, name: &str| new_workspace_body(name, "Saraa", &[project.to_string()]);
         assert_eq!(
             error_of(post(
                 "projects",
@@ -1262,13 +1407,13 @@ mod tests {
                 team::WORKSPACES,
                 &body("0718293a4b5c6d7e", "again")
             )),
-            "this project has a workspace already"
+            "`project_ids`: this project has a workspace already"
         );
         assert_eq!(
             error_of(post("projects", changes, team::WORKSPACES, &body(OTHER_PROJECT, " "))),
             "`name` is empty"
         );
-        assert!(error_of(post("projects", changes, team::WORKSPACES, &json!({}))).starts_with("`project_id`"));
+        assert!(error_of(post("projects", changes, team::WORKSPACES, &json!({}))).starts_with("`project_ids`"));
         let made: WorkspaceAnswer = from_value(
             &post(
                 "projects",
@@ -1323,7 +1468,7 @@ mod tests {
     }
 
     fn ask_to_join(state: &'static str, changes: &mut Changes, code: &str) -> Result<Value, ApiError> {
-        let body = join_body("argus-team:O5PWGYLSOQ5GGYLSOQ", code, "Saraa", OTHER_PROJECT);
+        let body = join_body("argus-team:O5PWGYLSOQ5GGYLSOQ", code, "Saraa");
         post(state, changes, team::JOIN, &body)
     }
 
@@ -1336,19 +1481,23 @@ mod tests {
         let mut link: TeamLink = get("projects", changes, team::TEAM);
         let now = waiting(&link).expect("the request is listed");
         assert_eq!((now.state.as_str(), now.host.as_str()), (team::state::WAITING, HOST));
-        assert!(link.workspace_of(OTHER_PROJECT).is_none());
+        // The host is looked for before anybody there can see the request.
+        assert_eq!(now.reached, Some(false));
+        let id = format!("w_{}", asked.join.id);
+        assert!(link.workspaces.iter().all(|row| row.id != id));
         for _ in 0..ANSWERED_AFTER {
             link = get("projects", changes, team::TEAM);
+            assert_eq!(waiting(&link).and_then(|joining| joining.reached), Some(true));
         }
         assert_eq!(waiting(&link).expect("it stays listed").state, team::state::JOINED);
-        let row = link
-            .workspace_of(OTHER_PROJECT)
-            .expect("the workspace is there")
-            .clone();
+        let row = link.workspaces.iter().find(|row| row.id == id);
+        let row = row.expect("the workspace is there").clone();
         assert_eq!(
             (row.role.as_str(), row.name.as_str(), row.members),
             (team::VIEWER, HOST_WORKSPACE, 2)
         );
+        // Nothing of it is connected yet: that is a click of its own.
+        assert_eq!((row.project_id.as_str(), row.connected()), ("", 0));
         let workspace: Workspace = get("projects", changes, &workspace_path(&row.id));
         assert!(!workspace.is_admin() && !workspace.takes_part());
         assert_eq!(workspace.admin, HOST_ADMIN);
@@ -1357,11 +1506,6 @@ mod tests {
                 .members
                 .iter()
                 .any(|member| member.me && member.name == "Saraa")
-        );
-        // The same project cannot join twice.
-        assert_eq!(
-            error_of(ask_to_join("projects", changes, "K7M2QX")),
-            "`project_id`: this project has a workspace already"
         );
     }
 
@@ -1379,12 +1523,10 @@ mod tests {
         }
         let ended = link.joining.iter().find(|j| j.id == refused.join.id).unwrap();
         assert_eq!(ended.state, team::state::REFUSED);
-        assert!(link.workspace_of(OTHER_PROJECT).is_none());
-        let body = |link: &str, code: &str, name: &str| join_body(link, code, name, OTHER_PROJECT);
         for (body, key) in [
-            (body("https://example.test/x", "K7M2QX", "Saraa"), "`link`"),
-            (body("argus-team:O5PWGYLSOQ5GGYLSOQ", "K7M", "Saraa"), "`code`"),
-            (body("argus-team:O5PWGYLSOQ5GGYLSOQ", "K7M2QX", " "), "`name`"),
+            (join_body("https://example.test/x", "K7M2QX", "Saraa"), "`link`"),
+            (join_body("argus-team:O5PWGYLSOQ5GGYLSOQ", "K7M", "Saraa"), "`code`"),
+            (join_body("argus-team:O5PWGYLSOQ5GGYLSOQ", "K7M2QX", " "), "`name`"),
         ] {
             let why = error_of(post("projects", changes, team::JOIN, &body));
             assert!(why.starts_with(key), "{why}");
@@ -1507,7 +1649,23 @@ mod tests {
     }
 
     #[test]
-    fn whether_the_agents_read_is_set_and_a_name_is_not() {
+    fn open_changes_are_shown_from_the_switch_on_and_no_longer_after_it() {
+        use crate::api::team::show_open_body;
+        let changes = &mut Changes::new();
+        let before: Workspace = get("projects", changes, &workspace_path(WS));
+        assert!(!before.show_open, "off until somebody switches it on");
+        for show in [true, false] {
+            let answer = post("projects", changes, &workspace_path(WS), &show_open_body(show)).unwrap();
+            assert_eq!(from_value::<Workspace>(&answer).show_open, show);
+            let again: Workspace = get("projects", changes, &workspace_path(WS));
+            assert_eq!(again.show_open, show);
+        }
+        let wrong = json!({ "show_open": "yes" });
+        assert!(post("projects", changes, &workspace_path(WS), &wrong).is_err());
+    }
+
+    #[test]
+    fn whether_the_agents_read_is_set_by_anybody_and_the_name_by_the_admin() {
         let changes = &mut Changes::new();
         let read: Workspace =
             from_value(&post("projects", changes, &workspace_path(WS), &agents_read_body(false)).unwrap());
@@ -1524,5 +1682,12 @@ mod tests {
             .is_err()
         );
         assert!(post("projects", changes, &workspace_path(WS), &rename_body("other")).is_err());
+        let named: Workspace =
+            from_value(&post("team-admin", changes, &workspace_path(WS), &rename_body("cart-team")).unwrap());
+        assert_eq!(named.name, "cart-team");
+        // The list of the workspaces says the new name too.
+        let link: TeamLink = get("team-admin", changes, team::TEAM);
+        assert_eq!(link.workspaces[0].name, "cart-team");
+        assert!(post("team-admin", changes, &workspace_path(WS), &rename_body(" ")).is_err());
     }
 }

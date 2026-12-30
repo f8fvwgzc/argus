@@ -580,7 +580,7 @@ pub fn is_current(store: &dyn GraphStore, root: &Path) -> Result<bool> {
             return Ok(false);
         };
         let touched = std::fs::metadata(&f.abs_path).map_or(true, |m| placed(&m) / 1000 >= started);
-        if touched && argus_index::hash_file(&f.abs_path).map_or(String::new(), |(_, now)| now) != *then {
+        if touched && f.read().map_or(String::new(), |(_, now)| now) != *then {
             return Ok(false);
         }
     }

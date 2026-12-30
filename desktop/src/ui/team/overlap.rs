@@ -8,11 +8,11 @@
 //! While an open issue is on the screen and its project has a workspace, [`IssueOverlap`] asks
 //! `GET team/workspaces/<id>/overlap?issue=<issue id>` every ten seconds. The engine
 //! answers files once the issue has a worktree (the tracked files changed there); before that it answers none. When
-//! the answer names files the page shows [`line`], which opens the Team part of the project.
+//! the answer names files the page shows [`line`], which opens the branches of the workspace.
 //! It is a line and never a dialog: nothing here stops a run or waits for an answer.
 //!
 //! A refusal, an engine without the team, and a workspace that is gone all show nothing: the
-//! line is a hint, and the Team page is where a failure of the link is said.
+//! line is a hint, and Workspaces is where a failure of the link is said.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -26,7 +26,7 @@ use gpui_component::h_flex;
 use super::calls;
 use super::data::TeamData;
 use crate::api::team::Overlap;
-use crate::state::{AppState, ProjectPart};
+use crate::state::{AppState, WorkspacePart};
 use crate::theme::{self, Palette};
 use crate::ui::icons;
 use crate::ui::widgets::wide_tip;
@@ -42,6 +42,8 @@ pub struct Notice {
     pub text: String,
     /// The files, one a line, and where the others are read.
     pub tip: String,
+    /// The workspace they are in: the line leads to it.
+    pub workspace: String,
 }
 
 fn files(n: usize) -> &'static str {
@@ -51,8 +53,9 @@ fn files(n: usize) -> &'static str {
     }
 }
 
-/// The line for the files of an issue that teammates change too; `None`: there are none.
-pub fn notice(overlaps: &[Overlap]) -> Option<Notice> {
+/// The line for the files of an issue that teammates of `workspace` change too; `None`: there
+/// are none.
+pub fn notice(workspace: &str, overlaps: &[Overlap]) -> Option<Notice> {
     let overlaps: Vec<&Overlap> = overlaps.iter().filter(|o| !o.members.is_empty()).collect();
     let n = overlaps.len();
     if n == 0 {
@@ -91,10 +94,11 @@ pub fn notice(overlaps: &[Overlap]) -> Option<Notice> {
     if n > PATHS {
         tip.push(format!("and {} more", n - PATHS));
     }
-    tip.push("The Team part of the project shows who changes what.".into());
+    tip.push("Workspaces > Branches shows who changes what.".into());
     Some(Notice {
         text,
         tip: tip.join("\n"),
+        workspace: workspace.to_string(),
     })
 }
 
@@ -166,7 +170,7 @@ impl IssueOverlap {
                     let (id, of) = (workspace.clone(), issue.clone());
                     let task = cx.update(|cx| state.read(cx).call(cx, move |client| calls::overlap(client, &id, &of)));
                     let found = match task.await {
-                        Ok(answer) => notice(&answer.overlaps),
+                        Ok(answer) => notice(&workspace, &answer.overlaps),
                         Err(_) => None,
                     };
                     let alive = this.update(cx, |this, cx| {
@@ -186,9 +190,9 @@ impl IssueOverlap {
     }
 }
 
-/// The line under the header of an issue's page. A click opens the Team part of the project.
+/// The line under the header of an issue's page. A click opens the branches of the workspace.
 pub fn line(notice: &Notice, state: &Entity<AppState>, p: &Palette) -> AnyElement {
-    let state = state.clone();
+    let (state, workspace) = (state.clone(), notice.workspace.clone());
     let hover = p.hover;
     h_flex()
         .id("issue-overlap")
@@ -218,7 +222,12 @@ pub fn line(notice: &Notice, state: &Entity<AppState>, p: &Palette) -> AnyElemen
                 .text_color(p.icon),
         )
         .tooltip(wide_tip(notice.tip.clone()))
-        .on_click(move |_, _, cx| state.update(cx, |state, cx| state.select_part(ProjectPart::Team, cx)))
+        .on_click(move |_, _, cx| {
+            let workspace = workspace.clone();
+            state.update(cx, |state, cx| {
+                state.open_workspace(workspace, WorkspacePart::Branches, cx)
+            });
+        })
         .into_any_element()
 }
 
@@ -226,6 +235,10 @@ pub fn line(notice: &Notice, state: &Entity<AppState>, p: &Palette) -> AnyElemen
 mod tests {
     use super::*;
     use crate::api::team::OverlapMember;
+
+    fn notice(overlaps: &[Overlap]) -> Option<Notice> {
+        super::notice("w_1", overlaps)
+    }
 
     fn overlap(path: &str, members: &[(&str, &str, &str)]) -> Overlap {
         Overlap {
@@ -239,6 +252,7 @@ mod tests {
                     branch: (*branch).into(),
                 })
                 .collect(),
+            ..Default::default()
         }
     }
 
@@ -252,11 +266,12 @@ mod tests {
         assert_eq!(found.text, "Bat changes 2 of these files on feat/x");
         assert_eq!(
             found.tip,
-            "apps/api/src/charge.ts\napps/api/src/order.ts\nThe Team part of the project shows who changes what."
+            "apps/api/src/charge.ts\napps/api/src/order.ts\nWorkspaces > Branches shows who changes what."
         );
+        assert_eq!(found.workspace, "w_1", "the line leads to the workspace it is about");
         let one = notice(&[overlap("a.ts", &[("b", "Bat", "feat/x")])]).unwrap();
         assert_eq!(one.text, "Bat changes 1 of these files on feat/x");
-        // On two branches the line names none: the Team part does.
+        // On two branches the line names none: the page of the branches does.
         let two = notice(&[
             overlap("a.ts", &[("b", "Bat", "feat/x")]),
             overlap("b.ts", &[("b", "Bat", "feat/y")]),

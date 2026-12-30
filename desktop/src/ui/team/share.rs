@@ -52,11 +52,13 @@ pub struct Choice {
 }
 
 /// The local branches of a project, as the dialog lists them: those that are not shared yet
-/// first, each group in the engine's order.
-pub fn choices(branches: &[Branch], worktrees: &[Worktree], shared: &[String]) -> Vec<Choice> {
+/// first, each group in the engine's order. `copies`: the branches of [`copies`], which are
+/// not offered.
+pub fn choices(branches: &[Branch], worktrees: &[Worktree], shared: &[String], copies: &[String]) -> Vec<Choice> {
     let mut choices: Vec<Choice> = branches
         .iter()
         .filter(|branch| !branch.remote && !branch.name.trim().is_empty())
+        .filter(|branch| !copies.contains(&branch.name) || shared.contains(&branch.name))
         .map(|branch| {
             let path = branch.checked_out_in.as_deref().filter(|path| !path.is_empty());
             let worktree = path.map(|path| {
@@ -73,6 +75,14 @@ pub fn choices(branches: &[Branch], worktrees: &[Worktree], shared: &[String]) -
         .collect();
     choices.sort_by_key(|choice| choice.shared);
     choices
+}
+
+/// The local branches of the own copies of the workspace's branches: what is committed there
+/// goes to every member by itself.
+pub fn copies(workspace: &crate::api::team::Workspace) -> Vec<String> {
+    let repos = workspace.branches.iter().flat_map(|branch| &branch.repos);
+    let copies = repos.flat_map(|repo| [&repo.copy, &repo.agent_copy]).flatten();
+    copies.map(|copy| copy.branch.clone()).collect()
 }
 
 /// The branch the dialog begins with: the one that is not the default branch and not shared
@@ -144,7 +154,7 @@ struct ShareForm {
 
 /// Opens the dialog that offers a branch to the team of a workspace.
 pub fn open(data: &Entity<TeamData>, workspace: &str, window: &mut Window, cx: &mut App) {
-    let Some(held) = data.read(cx).workspace.clone().filter(|w| w.id == workspace) else {
+    let Some(held) = data.read(cx).workspace(workspace).cloned() else {
         return;
     };
     let title = format!("Share a branch with {}", held.name);
@@ -179,6 +189,8 @@ impl ShareForm {
     /// Asks for the branches of the project.
     fn load(&mut self, mine: Vec<String>, cx: &mut Context<Self>) {
         let state = self.data.read(cx).app_state().clone();
+        let held = self.data.read(cx).workspace(&self.workspace);
+        let copies = held.map(|workspace| copies(workspace)).unwrap_or_default();
         let id = self.project.clone();
         let task = state.read(cx).call(cx, move |client| {
             get::<ProjectDetail>(client, &project_path(&id, false))
@@ -188,7 +200,7 @@ impl ShareForm {
             this.update(cx, |this, cx| {
                 match answer {
                     Ok(detail) => {
-                        let choices = choices(&detail.branches, &detail.worktrees, &mine);
+                        let choices = choices(&detail.branches, &detail.worktrees, &mine, &copies);
                         this.default_branch = detail.project.default_branch.clone().unwrap_or_default();
                         let first = first_choice(&choices, &this.default_branch);
                         this.choices = Some(Ok(choices));
@@ -431,7 +443,7 @@ mod tests {
             branch(" ", "", None, false),
         ];
         let worktrees = [worktree("/src/shop", 0), worktree("/wt/shop-7", 4)];
-        let listed = choices(&branches, &worktrees, &["argus/7-charge".to_string()]);
+        let listed = choices(&branches, &worktrees, &["argus/7-charge".to_string()], &[]);
         let names: Vec<&str> = listed.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["main", "fix/rounding", "argus/7-charge"]);
         assert_eq!(listed[0].worktree, Some(("/src/shop".to_string(), 0)));
@@ -443,6 +455,16 @@ mod tests {
         assert_eq!(first_choice(&listed[..1], "main"), Some(0));
         assert_eq!(first_choice(&listed[2..], "main"), None);
         assert_eq!(first_choice(&[], "main"), None);
+        // The copies of a branch of the workspace are left out, and nothing else that begins so.
+        let shop: crate::api::team::Workspace = serde_json::from_value(serde_json::json!({ "branches": [
+            { "name": "fix-login", "repos": [{ "copy": { "branch": "argus/fix-login" }, "agent_copy": null }] },
+            { "name": "rounding", "repos": [{ "agent_copy": { "branch": "fix/rounding" } }] },
+        ] }))
+        .expect("a workspace");
+        assert_eq!(copies(&shop), ["argus/fix-login", "fix/rounding"]);
+        let listed = choices(&branches, &worktrees, &[], &copies(&shop));
+        let names: Vec<&str> = listed.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["main", "argus/7-charge"]);
     }
 
     #[test]

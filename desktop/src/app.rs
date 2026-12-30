@@ -47,6 +47,7 @@ actions!(
         ShowProjects,
         ShowRepository,
         ShowDashboard,
+        ShowWorkspaces,
         NewChat,
         ToggleSearch,
         ToggleSidebar,
@@ -316,6 +317,7 @@ pub fn run() {
             KeyBinding::new("cmd-1", ShowProjects, None),
             KeyBinding::new("cmd-2", ShowRepository, None),
             KeyBinding::new("cmd-3", ShowDashboard, None),
+            KeyBinding::new("cmd-4", ShowWorkspaces, None),
             KeyBinding::new("cmd-n", NewChat, None),
             KeyBinding::new("cmd-k", ToggleSearch, None),
             KeyBinding::new("up", SearchUp, Some(search::KEY_CONTEXT)),
@@ -343,6 +345,7 @@ pub fn run() {
         cx.on_action(|_: &ShowProjects, cx| show(Rail::Projects, cx));
         cx.on_action(|_: &ShowRepository, cx| show(Rail::Repository, cx));
         cx.on_action(|_: &ShowDashboard, cx| show(Rail::Dashboard, cx));
+        cx.on_action(|_: &ShowWorkspaces, cx| show(Rail::Workspaces, cx));
         cx.on_action(|_: &ToggleSidebar, cx| app_state(cx).update(cx, |s, cx| s.toggle_sidebar(cx)));
         cx.on_action(|_: &ToggleList, cx| app_state(cx).update(cx, |s, cx| s.toggle_list(cx)));
         cx.on_action(|_: &GoBack, cx| app_state(cx).update(cx, |s, cx| s.go_back(cx)));
@@ -384,6 +387,7 @@ pub fn run() {
                     MenuItem::action("Projects", ShowProjects),
                     MenuItem::action("Repository", ShowRepository),
                     MenuItem::action("Dashboard", ShowDashboard),
+                    MenuItem::action("Workspaces", ShowWorkspaces),
                     MenuItem::action("Settings", OpenSettings),
                     MenuItem::separator(),
                     MenuItem::action("Search…", ToggleSearch),

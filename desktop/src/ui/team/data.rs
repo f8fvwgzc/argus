@@ -1,24 +1,29 @@
-//! What the engine says about the team link, kept for the Team page and the sidebar.
+//! What the engine says about the team link, kept for the pages of a workspace, the sidebar and
+//! the rail.
 //!
 //! [`TeamData`] asks in one loop, and only while something of it is on the screen:
 //!
 //! | While | Asked | Every |
 //! |---|---|---|
-//! | the Team page shows | `GET team`, the workspace of the chosen project, its channel after the last post held | second |
+//! | a part of a workspace shows | `GET team` and that one workspace; with its chat also the channel after the last post held | second |
+//! | the page without a workspace shows | `GET team` | second |
 //! | Settings > Team link shows | `GET team` | 2 seconds |
-//! | the sidebar lists the parts of a project, and the status says the link is on | `GET team` (members online, the number of the last post) | 5 seconds |
+//! | an issue shows and the link is on | `GET team` | 10 seconds |
 //! | anything else | nothing | |
 //!
-//! Beside the rows the engine is asked only while the status the app holds already says that
-//! the team link is on ([`beside_rows`]): the first `GET team` makes the engine write its device
-//! key, and the engine of somebody who never opens the Team page or Settings > Team link is not
-//! to get one from this app.
+//! Elsewhere the numbers of `GET status` have to do (the dot of the rail, the menu-bar panel): the
+//! first `GET team` makes the engine write its device key, and the engine of somebody who never
+//! opens Workspaces or Settings > Team link is not to get one from this app. An engine whose link
+//! is on has it.
 //!
-//! An answer with the same bytes as the one before changes nothing and draws nothing; the
-//! channel is only added to. A change the user makes ([`TeamData::act`]) asks again at once.
+//! What came is held per workspace, by its id ([`Held`]), for as long as the window lives: a
+//! workspace that is shown again is there at once, and its channel is read on from the last
+//! post held, not from the start. Only the one that is shown is asked for. An answer with the
+//! same bytes as the one before changes nothing and draws nothing; the channel is only added to.
+//! A change the user makes ([`TeamData::act`]) asks again at once.
 //!
 //! What is read is remembered per workspace in the preferences
-//! ([`Prefs::team_seen`](crate::state::Prefs::team_seen)): the page says when the reader is at
+//! ([`Prefs::team_seen`](crate::state::Prefs::team_seen)): the chat says when the reader is at
 //! the foot of the channel ([`TeamData::set_reader`]), and only then a post counts as read.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,9 +35,11 @@ use serde_json::Value;
 
 use super::calls;
 use super::words;
-use crate::api::team::{CHANNEL_LIMIT, Channel, Opened, Post, TeamLink, Workspace, WorkspaceRow};
+use crate::api::team::{
+    CHANNEL_LIMIT, Channel, JoinRequest, LinkPatch, Opened, Post, TeamLink, TeamStatus, Workspace, WorkspaceRow,
+};
 use crate::api::{ApiError, Client};
-use crate::state::{AppState, Rail};
+use crate::state::{AppState, WorkspacePart};
 use crate::ui::projects::data::{Fetch, fetch};
 use crate::ui::widgets::Tone;
 
@@ -40,22 +47,25 @@ use crate::ui::widgets::Tone;
 /// read on in the next one.
 const PAGES_A_ROUND: usize = 5;
 
-/// How often the engine is asked: on the Team page, on the page of the link in Settings, beside
-/// the rows of a project, else not.
-fn every(team: bool, settings: bool, rows: bool) -> Option<Duration> {
-    match (team, settings, rows) {
-        (true, ..) => Some(Duration::from_secs(1)),
-        (false, true, _) => Some(Duration::from_secs(2)),
-        (false, false, true) => Some(Duration::from_secs(5)),
+/// How often the engine is asked where what it says is on the screen itself.
+const SOON: Duration = Duration::from_secs(2);
+
+/// How often the engine is asked: in Workspaces, on the page of the link in Settings, on the page
+/// of an issue (which says when a teammate changes the same files), else not. `issue`: with a
+/// link that is on ([`link_is_on`]).
+fn every(workspaces: bool, settings: bool, issue: bool) -> Option<Duration> {
+    match (workspaces, settings, issue) {
+        (true, _, _) => Some(Duration::from_secs(1)),
+        (false, true, _) => Some(SOON),
+        (false, false, true) => Some(Duration::from_secs(10)),
         (false, false, false) => None,
     }
 }
 
-/// Whether `GET team` is asked beside the rows of a project: the window shows them, and the
-/// status of the engine, which the app holds anyway, says that the team link is on. With the
-/// link off, and with an engine that says nothing about a team, the rows ask nothing.
-fn beside_rows(visible: bool, projects: bool, link_on: Option<bool>) -> bool {
-    visible && projects && link_on == Some(true)
+/// The status says that the link is on: then the engine has its device key, and asking for the
+/// team makes nothing new. Whether there is a workspace the status does not say.
+fn link_is_on(status: Option<&TeamStatus>) -> bool {
+    status.is_some_and(|team| team.on)
 }
 
 /// The number of the last thing that counts as read while the reader is at the foot of the
@@ -65,30 +75,73 @@ fn read_up_to(posts: &[Post], workspace: &Workspace) -> i64 {
     posts.last().map_or(0, |post| post.seq).max(workspace.last_seq)
 }
 
+/// The workspace that is shown: the one the place names, or, when it names none or one that is
+/// not listed any more, the one listed before the others.
+fn listed<'a>(link: &'a TeamLink, wanted: Option<&str>) -> Option<&'a WorkspaceRow> {
+    let named = wanted.and_then(|id| link.workspaces.iter().find(|row| row.id == id));
+    named.or(link.workspaces.first())
+}
+
+/// What the window shows of the workspaces.
+#[derive(Debug, Clone, PartialEq)]
+struct Shown {
+    /// The workspace the place names.
+    wanted: Option<String>,
+    /// Its channel is on the screen.
+    chat: bool,
+}
+
 /// What a round asks for.
 struct Ask {
     link_hash: u64,
     link: Option<Arc<TeamLink>>,
-    /// The chosen project, while the Team page shows: its workspace and channel are asked for.
-    project: Option<SharedString>,
-    /// The workspace that is held, the hash of its answer and the number of its last post.
-    held: Option<(String, u64, i64)>,
+    /// The part of a workspace that shows; `None`: no workspace is asked for.
+    shown: Option<Shown>,
+    /// Of each workspace that is held: the hash of its answer, and its last post.
+    held: BTreeMap<String, (u64, Last)>,
 }
 
 /// What a round brought.
 struct Round {
-    project: Option<SharedString>,
     link: Result<Fetch<TeamLink>, ApiError>,
-    /// The workspace of the project (`None`: the project has none, or it was not asked for).
+    /// The workspace that is shown (`None`: there is none, or none was asked for).
     workspace: Option<Found>,
 }
 
 struct Found {
     id: String,
     workspace: Result<Fetch<Workspace>, ApiError>,
-    /// The posts after the last one held, and whether they start the channel anew.
-    posts: Result<Vec<Post>, ApiError>,
+    /// The number the channel was read on after.
+    after: i64,
+    /// What was read; `None`: the channel is not on the screen and was not asked for.
+    posts: Option<Result<Read, ApiError>>,
+}
+
+/// What a round read of a channel.
+#[derive(Default)]
+struct Read {
+    /// The posts from the last one that is held on, itself included.
+    posts: Vec<Post>,
+    /// The posts that are held are of another time ([`Last::goes_on`]).
     anew: bool,
+}
+
+/// The last post of a channel that is held: the channel is read on from it.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Last {
+    /// Its number; 0: none is held.
+    seq: i64,
+    id: String,
+}
+
+impl Last {
+    /// Whether `posts`, read from this post on, begin with it. The numbers of a channel are this
+    /// computer's own and begin again when it leaves the workspace and joins it again, which can
+    /// happen while nothing of it is on the screen: what is held is then of another time.
+    fn goes_on(&self, posts: &[Post]) -> bool {
+        let same = |post: &Post| (post.seq, &post.id) == (self.seq, &self.id);
+        self.seq == 0 || posts.first().is_some_and(same)
+    }
 }
 
 fn round(client: &Client, ask: Ask) -> Round {
@@ -98,35 +151,35 @@ fn round(client: &Client, ask: Ask) -> Round {
         Ok(Fetch::Unchanged) => ask.link.clone(),
         Err(_) => None,
     };
-    let row = ask
-        .project
-        .as_ref()
-        .and_then(|project| now.as_ref()?.workspace_of(project).cloned());
-    let workspace = row.map(|row| {
-        let (hash, after, anew) = match &ask.held {
-            Some((id, hash, after)) if *id == row.id => (*hash, *after, false),
-            _ => (0, 0, true),
-        };
-        let workspace = fetch::<Workspace>(client, &crate::api::team::workspace_path(&row.id), hash);
+    let wanted = ask.shown.as_ref().and_then(|shown| {
+        let row = listed(now.as_ref()?, shown.wanted.as_deref())?;
+        Some((row.id.clone(), shown.chat))
+    });
+    let workspace = wanted.map(|(id, chat)| {
+        let (hash, last) = ask.held.get(&id).cloned().unwrap_or_default();
         Found {
-            posts: posts_after(client, &row.id, after),
-            id: row.id,
-            workspace,
-            anew,
+            workspace: fetch::<Workspace>(client, &crate::api::team::workspace_path(&id), hash),
+            after: last.seq,
+            posts: chat.then(|| posts_from(client, &id, &last)),
+            id,
         }
     });
-    Round {
-        project: ask.project,
-        link,
-        workspace,
-    }
+    Round { link, workspace }
 }
 
-/// The posts of a channel after `after`, as far as a round reads.
-fn posts_after(client: &Client, id: &str, mut after: i64) -> Result<Vec<Post>, ApiError> {
+/// The posts of a channel from `last` on, as far as a round reads. The last post that is held
+/// comes once more: it says whether the channel is still the one that was read.
+fn posts_from(client: &Client, id: &str, last: &Last) -> Result<Read, ApiError> {
     let mut posts: Vec<Post> = Vec::new();
-    for _ in 0..PAGES_A_ROUND {
+    let mut after = (last.seq - 1).max(0);
+    for round in 0..PAGES_A_ROUND {
         let page: Channel = calls::channel(client, id, after)?;
+        if round == 0 && !last.goes_on(&page.posts) {
+            return Ok(Read {
+                anew: true,
+                ..Read::default()
+            });
+        }
         let count = page.posts.len();
         // Only what comes after the last one: an answer never puts a post in twice.
         posts.extend(page.posts.into_iter().filter(|post| post.seq > after));
@@ -135,7 +188,7 @@ fn posts_after(client: &Client, id: &str, mut after: i64) -> Result<Vec<Post>, A
             break;
         }
     }
-    Ok(posts)
+    Ok(Read { posts, anew: false })
 }
 
 /// Adds what came to the posts that are held, in the order of their numbers. A post that is
@@ -150,10 +203,94 @@ fn add_posts(held: &mut Vec<Post>, came: Vec<Post>) -> bool {
     held.len() != before
 }
 
+/// What is busy ([`TeamData::is_busy`]) while the link is being turned on.
+pub const TURN_ON: &str = "turn on";
+
+/// What is busy ([`TeamData::is_busy`]) while the run of the own agent is being ended, and while
+/// all agents of a workspace are being paused or let go on.
+pub const STOP: &str = "stop my agent";
+pub const PAUSE: &str = "pause all agents";
+
+/// What is busy ([`TeamData::is_busy`]) while a workspace is being left.
+pub fn leave_key(workspace: &str) -> String {
+    format!("leave {workspace}")
+}
+
 /// Says whether the reader of the channel is at its foot.
 type Reader = Box<dyn Fn(&App) -> bool>;
 
-/// The team link, the workspace of the chosen project and its channel.
+/// A workspace as far as it was read since the window opened.
+#[derive(Default)]
+pub struct Held {
+    /// The workspace; `None` before its first answer.
+    pub workspace: Option<Arc<Workspace>>,
+    hash: u64,
+    /// Why it or its channel could not be asked for.
+    pub error: Option<SharedString>,
+    /// The posts of its channel, oldest first.
+    pub posts: Vec<Post>,
+    /// Counts up when `posts` changes.
+    pub version: u64,
+    /// The channel was asked for at least once.
+    pub loaded: bool,
+}
+
+impl Held {
+    /// The number of the last post that is held.
+    fn last(&self) -> i64 {
+        self.posts.last().map_or(0, |post| post.seq)
+    }
+
+    /// The last post that is held, to read the channel on from it.
+    fn last_post(&self) -> Last {
+        let named = |post: &Post| Last {
+            seq: post.seq,
+            id: post.id.clone(),
+        };
+        self.posts.last().map(named).unwrap_or_default()
+    }
+
+    /// Takes what a round brought. True when something of it is new.
+    fn take(&mut self, found: Found) -> bool {
+        let mut changed = false;
+        let mut failed: Option<SharedString> = None;
+        match found.workspace {
+            Ok(Fetch::Changed(workspace, hash)) => {
+                (self.workspace, self.hash) = (Some(workspace), hash);
+                changed = true;
+            }
+            Ok(Fetch::Unchanged) => {}
+            Err(error) => failed = Some(error.to_string().into()),
+        }
+        match found.posts {
+            // Nothing that is held holds any more: the round after this one reads from the start.
+            Some(Ok(read)) if read.anew => {
+                self.posts.clear();
+                self.version += 1;
+                self.loaded = false;
+                changed = true;
+            }
+            // Posts that would leave a gap are not taken: the round after this one asks from
+            // the last post that is held now.
+            Some(Ok(read)) if found.after <= self.last() => {
+                if add_posts(&mut self.posts, read.posts) || !self.loaded {
+                    self.version += 1;
+                    self.loaded = true;
+                    changed = true;
+                }
+            }
+            Some(Err(error)) => failed = failed.or(Some(error.to_string().into())),
+            _ => {}
+        }
+        if self.error != failed {
+            self.error = failed;
+            changed = true;
+        }
+        changed
+    }
+}
+
+/// The team link, and each workspace that was shown with its channel.
 pub struct TeamData {
     state: Entity<AppState>,
     /// `GET team`.
@@ -163,17 +300,8 @@ pub struct TeamData {
     pub error: Option<SharedString>,
     /// The engine does not know the team link: it is older than this app.
     pub older: bool,
-    /// The workspace of the chosen project.
-    pub workspace: Option<Arc<Workspace>>,
-    workspace_hash: u64,
-    /// Why the workspace or its channel could not be asked for.
-    pub workspace_error: Option<SharedString>,
-    /// The posts of its channel, oldest first.
-    pub posts: Vec<Post>,
-    /// Counts up when `posts` changes.
-    pub posts_version: u64,
-    /// The channel was asked for at least once.
-    pub channel_loaded: bool,
+    /// The workspaces that were shown, by their ids.
+    held: BTreeMap<String, Held>,
     /// When each request of this computer to join was first seen ended (refused or failed):
     /// the page lists such a one for a few minutes ([`words::asked_to_join`]).
     pub ended: BTreeMap<String, i64>,
@@ -182,9 +310,15 @@ pub struct TeamData {
     /// The shared branches this app fetched again while their worktree stood: the worktree is
     /// behind what was fetched until the engine's `open` moves it ([`words::update_offered`]).
     behind: BTreeSet<String>,
-    /// What is being changed: the ids of drafts, shared branches and requests, and `leave`.
+    /// What is being changed: the ids of drafts, shared branches and requests, [`TURN_ON`], and
+    /// what [`leave_key`] names.
     busy: BTreeSet<String>,
     reader: Option<Reader>,
+    /// A text for the message box of a workspace: another page put it there, and the chat takes it
+    /// when it shows ([`TeamData::write`]).
+    to_write: Option<(String, String)>,
+    /// What showed when the engine was asked last.
+    asked: Option<Shown>,
     every: Option<Duration>,
     poll: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -199,17 +333,14 @@ impl TeamData {
             link_hash: 0,
             error: None,
             older: false,
-            workspace: None,
-            workspace_hash: 0,
-            workspace_error: None,
-            posts: Vec::new(),
-            posts_version: 0,
-            channel_loaded: false,
+            held: BTreeMap::new(),
             ended: BTreeMap::new(),
             listed: 0,
             behind: BTreeSet::new(),
             busy: BTreeSet::new(),
             reader: None,
+            to_write: None,
+            asked: None,
             every: None,
             poll: None,
             _subscriptions: subscriptions,
@@ -222,9 +353,29 @@ impl TeamData {
         &self.state
     }
 
-    /// The page tells how to see whether the reader is at the foot of the channel.
+    /// The chat tells how to see whether the reader is at the foot of the channel.
     pub fn set_reader(&mut self, reader: impl Fn(&App) -> bool + 'static) {
         self.reader = Some(Box::new(reader));
+    }
+
+    /// What is held of a workspace.
+    pub fn held(&self, id: &str) -> Option<&Held> {
+        self.held.get(id)
+    }
+
+    /// A workspace, once it was shown.
+    pub fn workspace(&self, id: &str) -> Option<&Arc<Workspace>> {
+        self.held.get(id)?.workspace.as_ref()
+    }
+
+    /// The workspaces this computer is in, in the order of the engine.
+    pub fn rows(&self) -> &[WorkspaceRow] {
+        self.link.as_ref().map_or(&[], |link| &link.workspaces)
+    }
+
+    /// The row of a workspace.
+    pub fn row(&self, id: &str) -> Option<&WorkspaceRow> {
+        self.rows().iter().find(|row| row.id == id)
     }
 
     /// The row of the workspace a project has.
@@ -232,75 +383,148 @@ impl TeamData {
         self.link.as_ref()?.workspace_of(project)
     }
 
-    /// The workspace that is held, when it is the one of `project`.
-    pub fn workspace_of(&self, project: &str) -> Option<&Arc<Workspace>> {
-        self.workspace.as_ref().filter(|w| w.project_id == project)
+    /// The row of the workspace that is shown. `None` on the page without one, and while the
+    /// place names one that is not listed (yet: it was just made, or not any more: it was left).
+    pub fn shown_row(&self, cx: &App) -> Option<&WorkspaceRow> {
+        let place = &self.state.read(cx).place;
+        place.workspace_shown()?;
+        self.row(place.workspace.as_deref()?)
+    }
+
+    /// The workspace that is shown, once it answered.
+    pub fn shown_workspace(&self, cx: &App) -> Option<Arc<Workspace>> {
+        self.workspace(&self.shown_row(cx)?.id).cloned()
+    }
+
+    /// The link of this computer carries something: the others can see it.
+    pub fn listening(&self) -> bool {
+        self.link.as_ref().is_some_and(|link| link.listening)
+    }
+
+    /// Who asks to be let into a workspace of this computer, while the engine is asked for it:
+    /// an answer from before may name somebody who was let in since.
+    pub fn joins(&self) -> &[JoinRequest] {
+        match (&self.link, self.every) {
+            (Some(link), Some(every)) if every <= SOON => &link.joins,
+            _ => &[],
+        }
+    }
+
+    /// Who asks to be let into one workspace.
+    pub fn joins_of(&self, workspace: &str) -> impl Iterator<Item = &JoinRequest> {
+        let joins = self.link.as_ref().map_or(&[][..], |link| &link.joins);
+        joins.iter().filter(move |join| join.workspace == workspace)
     }
 
     /// The number of the last post there is in a workspace, as far as it is known.
     pub fn last_seq(&self, row: &WorkspaceRow) -> i64 {
-        let held = self.workspace.as_ref().filter(|w| w.id == row.id);
-        let posted = self.posts.last().map_or(0, |post| post.seq);
-        row.last_seq.max(held.map_or(0, |w| w.last_seq.max(posted)))
+        let held = self.held.get(&row.id);
+        let counted = held.and_then(|held| held.workspace.as_ref()).map_or(0, |w| w.last_seq);
+        row.last_seq.max(counted).max(held.map_or(0, Held::last))
     }
 
-    /// How many members of a project's workspace are online. While the workspace itself is
-    /// held (the Team page shows it) this is the count of the panel, so the row of the sidebar
-    /// and the panel say one number; else the count of `GET team`.
-    pub fn online(&self, project: &str) -> Option<i64> {
-        let row = self.row_of(project)?;
-        let listening = self.link.as_ref().is_some_and(|link| link.listening);
-        let held = self.workspace.as_ref().filter(|w| w.id == row.id);
-        Some(held.map_or(row.online, |workspace| workspace.online(listening) as i64))
+    /// How many members of a workspace are online. Of the one that is shown this is the count
+    /// of its people, so the sidebar and the page say one number; else the count of `GET team`,
+    /// since a workspace that is not shown is not asked for.
+    pub fn online(&self, row: &WorkspaceRow, cx: &App) -> i64 {
+        let shown = self.shown_row(cx).is_some_and(|shown| shown.id == row.id);
+        let held = shown.then(|| self.workspace(&row.id)).flatten();
+        held.map_or(row.online, |workspace| workspace.online(self.listening()) as i64)
     }
 
-    /// How many posts of a project's workspace are not read.
-    pub fn unread(&self, project: &str, cx: &App) -> usize {
-        let Some(row) = self.row_of(project) else { return 0 };
+    /// How many posts of a workspace are not read.
+    pub fn unread(&self, row: &WorkspaceRow, cx: &App) -> usize {
         let seen = self.state.read(cx).prefs.team_seen.get(&row.id).copied();
         words::unread(self.last_seq(row), seen)
+    }
+
+    /// How many posts that name this person are not read. They are counted in the posts that are
+    /// held; of a channel that was not read here only that there is one is known.
+    pub fn names_me(&self, row: &WorkspaceRow, cx: &App) -> usize {
+        let Some(seen) = self.state.read(cx).prefs.team_seen.get(&row.id).copied() else {
+            return 0;
+        };
+        let held = self.held.get(&row.id).filter(|held| held.loaded);
+        let me = held
+            .and_then(|held| held.workspace.as_ref())
+            .map(|workspace| workspace.me.clone());
+        match (held, me) {
+            (Some(held), Some(me)) => words::naming(&held.posts, &me, seen),
+            _ => usize::from(row.named_seq > seen),
+        }
     }
 
     pub fn is_busy(&self, key: &str) -> bool {
         self.busy.contains(key)
     }
 
-    /// Asks while something of the team is on the screen, and stops when nothing is.
+    /// What the window shows of the workspaces; `None` while no part of one is on the screen.
+    fn shown(&self, cx: &App) -> Option<Shown> {
+        let state = self.state.read(cx);
+        let part = state.place.workspace_shown().filter(|_| state.shows_workspaces())?;
+        Some(Shown {
+            wanted: state.place.workspace.clone(),
+            chat: part == WorkspacePart::Chat,
+        })
+    }
+
+    /// Asks while something of the team is on the screen, and stops when nothing is. Another
+    /// workspace, or another part of it, is asked for at once.
     fn follow(&mut self, cx: &mut Context<Self>) {
-        let (wanted, project) = {
-            let state = self.state.read(cx);
-            let link_on = match crate::ui::projects::fixtures::enabled() {
-                // The samples have a link and no status, and they make no key.
-                true => Some(true),
-                false => state
-                    .status
-                    .as_ref()
-                    .and_then(|status| status.team.as_ref())
-                    .map(|team| team.on),
-            };
-            let projects = state.place.section.rail() == Rail::Projects;
-            let rows = beside_rows(state.main_window_visible, projects, link_on);
-            let wanted = every(state.shows_team(), state.shows_team_link(), rows);
-            (wanted, state.chosen_project().cloned())
-        };
-        // Another project: what is held is not its workspace.
-        let held = self.workspace.as_ref().map(|w| w.project_id.as_str());
-        if held.is_some() && held != project.as_deref() {
-            self.forget_workspace();
-            cx.notify();
-        }
-        if wanted == self.every {
+        let state = self.state.read(cx);
+        let team = state.status.as_ref().and_then(|status| status.team.as_ref());
+        let issue = state.shows_issue().is_some() && link_is_on(team);
+        let wanted = every(state.shows_workspaces(), state.shows_team_link(), issue);
+        let shown = self.shown(cx);
+        if wanted == self.every && shown == self.asked {
             return;
         }
-        self.every = wanted;
+        (self.every, self.asked) = (wanted, shown);
+        // The list is here already (it was read beside the rows of a project): nothing to wait for.
+        if self.asked.as_ref().is_some_and(|shown| shown.wanted.is_none()) {
+            self.settle(cx);
+        }
         self.start(cx);
     }
 
-    fn forget_workspace(&mut self) {
-        (self.workspace, self.workspace_hash, self.workspace_error) = (None, 0, None);
-        self.posts.clear();
-        self.posts_version += 1;
-        self.channel_loaded = false;
+    /// Writes the workspace that is shown into the place when the place names none, or one that
+    /// is gone. The page, the sidebar and the message box then all mean this one, whatever the
+    /// engine lists before it later. Without a workspace nothing is written: the page says so.
+    fn settle(&mut self, cx: &mut Context<Self>) {
+        let Some(shown) = self.shown(cx) else { return };
+        let Some(row) = self
+            .link
+            .as_ref()
+            .and_then(|link| listed(link, shown.wanted.as_deref()))
+        else {
+            return;
+        };
+        if shown.wanted.as_deref() == Some(row.id.as_str()) {
+            return;
+        }
+        let id = row.id.clone();
+        // It was asked for with this round, so the change of the place asks for nothing.
+        self.asked = Some(Shown {
+            wanted: Some(id.clone()),
+            ..shown
+        });
+        self.state.update(cx, |state, cx| state.settle_workspace(&id, cx));
+    }
+
+    /// The window opened on the page without a workspace, for a project whose team was shown last
+    /// by 0.8.0, and nobody knew the workspaces yet. The list that came now names one for that
+    /// project: it shows.
+    fn lead(&mut self, cx: &mut Context<Self>) {
+        let id = {
+            let state = self.state.read(cx);
+            if !(state.shows_workspaces() && state.place.workspace_start) {
+                return;
+            }
+            let row = state.chosen_project().and_then(|project| self.row_of(project));
+            let Some(row) = row else { return };
+            row.id.clone()
+        };
+        self.state.update(cx, |state, cx| state.settle_workspace(&id, cx));
     }
 
     /// Asks now, and from now on as often as [`every`] says.
@@ -316,10 +540,12 @@ impl TeamData {
         self.refresh(cx);
     }
 
-    /// The workspace as the engine just answered a change of it, when it is the one held.
+    /// The workspace as the engine just answered a change of it: shown at once, and asked for
+    /// again.
     pub fn took_workspace(&mut self, workspace: Workspace, cx: &mut Context<Self>) {
-        if self.workspace.as_ref().is_some_and(|held| held.id == workspace.id) {
-            (self.workspace, self.workspace_hash) = (Some(Arc::new(workspace)), 0);
+        if !workspace.id.is_empty() {
+            let held = self.held.entry(workspace.id.clone()).or_default();
+            (held.workspace, held.hash) = (Some(Arc::new(workspace)), 0);
             cx.notify();
         }
         self.refresh(cx);
@@ -345,23 +571,24 @@ impl TeamData {
     }
 
     fn ask(&self, cx: &App) -> Ask {
-        let state = self.state.read(cx);
-        let held = self.workspace.as_ref().map(|workspace| {
-            let after = self.posts.last().map_or(0, |post| post.seq);
-            (workspace.id.clone(), self.workspace_hash, after)
-        });
+        let held = |(id, held): (&String, &Held)| (id.clone(), (held.hash, held.last_post()));
         Ask {
             link_hash: self.link_hash,
             link: self.link.clone(),
-            project: state.shows_team().then(|| state.chosen_project().cloned()).flatten(),
-            held,
+            shown: self.shown(cx),
+            held: self.held.iter().map(held).collect(),
         }
     }
 
     fn apply(&mut self, round: Round, cx: &mut Context<Self>) {
         let mut changed = false;
+        let first = self.link.is_none();
         match round.link {
             Ok(Fetch::Changed(link, hash)) => {
+                // What was left, or taken from this computer and left then, is forgotten: when it
+                // is joined again its channel may start anew.
+                self.held
+                    .retain(|id, _| link.workspaces.iter().any(|row| row.id == *id));
                 (self.link, self.link_hash) = (Some(link), hash);
                 (self.error, self.older) = (None, false);
                 changed = true;
@@ -376,66 +603,24 @@ impl TeamData {
                 }
             }
         }
-        // The place moved on while the engine answered: this is not the workspace to show.
-        let still = {
-            let state = self.state.read(cx);
-            state.shows_team() && state.chosen_project() == round.project.as_ref()
-        };
-        match round.workspace {
-            Some(found) if still => changed |= self.apply_workspace(found),
-            None if still && round.project.is_some() && self.link.is_some() && self.workspace.is_some() => {
-                // The project has no workspace any more: it was left, or the admin removed us.
-                self.forget_workspace();
-                changed = true;
-            }
-            _ => {}
+        // It is kept under its id also when the place moved on while the engine answered.
+        if let Some(found) = round.workspace {
+            changed |= self.held.entry(found.id.clone()).or_default().take(found);
         }
-        if still {
-            self.read_at_the_foot(cx);
+        if first {
+            self.lead(cx);
         }
-        changed |= self.note_joining(round.project.as_deref());
+        self.settle(cx);
+        self.read_at_the_foot(cx);
+        changed |= self.note_joining();
         if changed {
             cx.notify();
         }
     }
 
-    fn apply_workspace(&mut self, found: Found) -> bool {
-        let mut changed = false;
-        if found.anew && self.workspace.as_ref().is_some_and(|w| w.id != found.id) {
-            self.forget_workspace();
-            changed = true;
-        }
-        let mut failed: Option<SharedString> = None;
-        match found.workspace {
-            Ok(Fetch::Changed(workspace, hash)) => {
-                (self.workspace, self.workspace_hash) = (Some(workspace), hash);
-                changed = true;
-            }
-            Ok(Fetch::Unchanged) => {}
-            Err(error) => failed = Some(error.to_string().into()),
-        }
-        match found.posts {
-            // Posts are only taken for the workspace that is held.
-            Ok(posts) if self.workspace.as_ref().is_some_and(|w| w.id == found.id) => {
-                if add_posts(&mut self.posts, posts) || !self.channel_loaded {
-                    self.posts_version += 1;
-                    self.channel_loaded = true;
-                    changed = true;
-                }
-            }
-            Ok(_) => {}
-            Err(error) => failed = failed.or(Some(error.to_string().into())),
-        }
-        if self.workspace_error != failed {
-            self.workspace_error = failed;
-            changed = true;
-        }
-        changed
-    }
-
-    /// Notes which requests to join ended, and says whether the page of `project` lists
-    /// another number of them than before: one that ended some minutes ago goes from the page.
-    fn note_joining(&mut self, project: Option<&str>) -> bool {
+    /// Notes which requests to join ended, and says whether another number of them is listed
+    /// than before: one that ended some minutes ago goes from the list.
+    fn note_joining(&mut self) -> bool {
         let now = crate::ui::widgets::unix_now();
         let joining = self
             .link
@@ -443,22 +628,26 @@ impl TeamData {
             .map(|link| link.joining.as_slice())
             .unwrap_or_default();
         let mut changed = words::note_ended(&mut self.ended, joining, now);
-        let listed = project.map_or(0, |project| {
-            words::asked_to_join(joining, project, &self.ended, now).len()
-        });
+        let listed = words::asked_to_join(joining, &self.ended, now).len();
         changed |= listed != self.listed;
         self.listed = listed;
         changed
     }
 
-    /// Remembers what is there as read while the reader is at the foot of the channel.
+    /// Remembers what is there as read while the chat shows and its reader is at the foot of the
+    /// channel.
     fn read_at_the_foot(&mut self, cx: &mut Context<Self>) {
-        let Some(workspace) = &self.workspace else { return };
-        if !self.channel_loaded || !self.reader.as_ref().is_some_and(|at_foot| at_foot(cx)) {
+        let Some(id) = self.shown(cx).and_then(|shown| shown.wanted.filter(|_| shown.chat)) else {
+            return;
+        };
+        let Some(held) = self.held.get(&id).filter(|held| held.loaded) else {
+            return;
+        };
+        let Some(workspace) = &held.workspace else { return };
+        if !self.reader.as_ref().is_some_and(|at_foot| at_foot(cx)) {
             return;
         }
-        let last = read_up_to(&self.posts, workspace);
-        let id = workspace.id.clone();
+        let last = read_up_to(&held.posts, workspace);
         if self.state.read(cx).prefs.team_seen.get(&id) == Some(&last) {
             return;
         }
@@ -472,13 +661,15 @@ impl TeamData {
         });
     }
 
-    /// A post this computer just sent, put where it belongs without waiting for the next round.
-    pub fn sent(&mut self, post: Post, cx: &mut Context<Self>) {
-        let after = self.posts.last().map_or(0, |post| post.seq);
-        // Only the very next one: with a gap the round that follows brings them in order.
-        if post.seq == after + 1 && self.channel_loaded && add_posts(&mut self.posts, vec![post]) {
-            self.posts_version += 1;
-            cx.notify();
+    /// A post this computer just sent to a workspace, put where it belongs without waiting for
+    /// the next round.
+    pub fn sent(&mut self, workspace: &str, post: Post, cx: &mut Context<Self>) {
+        if let Some(held) = self.held.get_mut(workspace) {
+            // Only the very next one: with a gap the round that follows brings them in order.
+            if post.seq == held.last() + 1 && held.loaded && add_posts(&mut held.posts, vec![post]) {
+                held.version += 1;
+                cx.notify();
+            }
         }
         self.refresh(cx);
     }
@@ -516,6 +707,56 @@ impl TeamData {
             .ok();
         })
         .detach();
+    }
+
+    /// [`act`](Self::act) for a call that answers the workspace as it is then: it shows at once.
+    pub fn change(
+        &mut self,
+        key: impl Into<String>,
+        call: impl FnOnce(&Client) -> Result<Workspace, ApiError> + Send + 'static,
+        told: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = key.into();
+        if !self.busy.insert(key.clone()) {
+            return;
+        }
+        cx.notify();
+        let task = self.state.read(cx).call(cx, call);
+        cx.spawn(async move |weak, cx| {
+            let answer = task.await;
+            weak.update(cx, |this, cx| {
+                this.busy.remove(&key);
+                let said = match answer {
+                    Ok(workspace) => {
+                        this.took_workspace(workspace, cx);
+                        told.map(|text| (SharedString::from(text), Tone::Ok))
+                    }
+                    Err(error) => {
+                        this.refresh(cx);
+                        Some((error.to_string().into(), Tone::Bad))
+                    }
+                };
+                if let Some((text, tone)) = said {
+                    this.state.update(cx, |state, cx| state.say(text, tone, cx));
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Ends the run of the own agent in a workspace. What it changed stays in its folder.
+    pub fn stop_agent(&mut self, workspace: &str, cx: &mut Context<Self>) {
+        let id = workspace.to_string();
+        self.change(STOP, move |client| calls::stop_agent(client, &id), None, cx);
+    }
+
+    /// No agent of the workspace starts a run by itself, on any computer; or they do again.
+    pub fn pause_agents(&mut self, workspace: &str, paused: bool, cx: &mut Context<Self>) {
+        let id = workspace.to_string();
+        self.change(PAUSE, move |client| calls::pause_agents(client, &id, paused), None, cx);
     }
 
     /// Posts a draft of the agent as it is, or drops it.
@@ -567,7 +808,7 @@ impl TeamData {
     /// Fetches a shared branch: the workspace says how far it is. A worktree that stands from
     /// an earlier fetch is noted: it stays behind until it is moved forward.
     pub fn fetch(&mut self, workspace: &str, shared: &str, cx: &mut Context<Self>) {
-        let held = self.workspace.as_ref().filter(|held| held.id == workspace);
+        let held = self.workspace(workspace);
         let found = held.and_then(|held| held.shared.iter().find(|s| s.id == shared));
         if found.is_some_and(words::fetch_leaves_behind) {
             self.behind.insert(shared.to_string());
@@ -611,6 +852,16 @@ impl TeamData {
         );
     }
 
+    /// Turns the team link on, at the address it had.
+    pub fn turn_on(&mut self, cx: &mut Context<Self>) {
+        self.act(
+            TURN_ON,
+            |client| calls::set_link(client, &LinkPatch::switch(true)).map(|link| Value::from(link.on)),
+            |_| None,
+            cx,
+        );
+    }
+
     /// Refuses a request to join.
     pub fn refuse(&mut self, join: &str, cx: &mut Context<Self>) {
         let id = join.to_string();
@@ -620,6 +871,21 @@ impl TeamData {
             |_| None,
             cx,
         );
+    }
+
+    /// Opens the chat of a workspace with `text` at the front of its message box: the name of an
+    /// agent or a branch, for the person to go on from. Nothing is sent.
+    pub fn write(&mut self, workspace: &str, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.to_write = Some((workspace.to_string(), text.into()));
+        self.state.update(cx, |state, cx| {
+            state.open_workspace(workspace, WorkspacePart::Chat, cx);
+        });
+        cx.notify();
+    }
+
+    /// The text another page wrote for the message box of a workspace: once.
+    pub fn take_text(&mut self, workspace: &str) -> Option<String> {
+        self.to_write.take_if(|(of, _)| of == workspace).map(|(_, text)| text)
     }
 
     /// Lets the agents of this computer read the channel of a workspace, or not.
@@ -638,11 +904,27 @@ impl TeamData {
         );
     }
 
+    /// Shows the members of a workspace what is changed in the connected folders of this computer,
+    /// or not any more.
+    pub fn set_show_open(&mut self, workspace: &str, show: bool, cx: &mut Context<Self>) {
+        let id = workspace.to_string();
+        let told = match show {
+            true => "Members see your open changes now.",
+            false => "Members no longer see your open changes.",
+        };
+        self.change(
+            "show-open",
+            move |client| calls::set_show_open(client, &id, show),
+            Some(told),
+            cx,
+        );
+    }
+
     /// Leaves a workspace.
     pub fn leave(&mut self, workspace: &str, cx: &mut Context<Self>) {
         let id = workspace.to_string();
         self.act(
-            "leave",
+            leave_key(workspace),
             move |client| calls::leave(client, &id).map(|done| Value::from(done.ok)),
             |_| Some("You left the workspace.".into()),
             cx,
@@ -655,42 +937,152 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_engine_is_asked_only_while_the_team_is_on_the_screen() {
-        assert_eq!(every(true, false, true), Some(Duration::from_secs(1)));
+    fn the_engine_is_asked_only_while_something_of_a_workspace_is_on_the_screen() {
         assert_eq!(every(true, false, false), Some(Duration::from_secs(1)));
-        assert_eq!(every(false, true, false), Some(Duration::from_secs(2)));
+        assert_eq!(every(true, true, true), Some(Duration::from_secs(1)));
         assert_eq!(every(false, true, true), Some(Duration::from_secs(2)));
-        assert_eq!(every(false, false, true), Some(Duration::from_secs(5)));
+        // Nothing beside a project: the first `GET team` makes the engine write its device key.
         assert_eq!(every(false, false, false), None);
     }
 
     #[test]
-    fn the_rows_ask_only_while_the_status_says_the_link_is_on() {
-        assert!(beside_rows(true, true, Some(true)));
-        // The link is off, or the engine says nothing of a team: no `GET team` beside the rows,
-        // so the engine makes no device key because this app's window is open.
-        assert!(!beside_rows(true, true, Some(false)));
-        assert!(!beside_rows(true, true, None));
-        assert!(!beside_rows(false, true, Some(true)));
-        assert!(!beside_rows(true, false, Some(true)));
-        // The Team page and the page of the link ask whatever the status says.
-        assert_eq!(
-            every(true, false, beside_rows(true, true, Some(false))),
-            Some(Duration::from_secs(1))
-        );
-        assert_eq!(
-            every(false, true, beside_rows(true, false, None)),
-            Some(Duration::from_secs(2))
-        );
-        assert_eq!(every(false, false, beside_rows(true, true, Some(false))), None);
+    fn the_page_of_an_issue_learns_of_the_workspace_without_a_visit_to_workspaces() {
+        assert_eq!(every(false, false, true), Some(Duration::from_secs(10)));
+        let team = |on: bool| TeamStatus {
+            on,
+            ..Default::default()
+        };
+        assert!(link_is_on(Some(&team(true))));
+        // Without the link nobody changes anything there, and the engine is left alone.
+        assert!(!link_is_on(Some(&team(false))));
+        assert!(!link_is_on(None), "an engine before 0.8.0");
+    }
+
+    #[test]
+    fn the_place_names_the_workspace_and_a_gone_one_gives_way_to_the_first() {
+        let row = |id: &str| WorkspaceRow {
+            id: id.into(),
+            ..Default::default()
+        };
+        let link = |ids: &[&str]| TeamLink {
+            workspaces: ids.iter().map(|id| row(id)).collect(),
+            ..Default::default()
+        };
+        let shown = |link: &TeamLink, wanted: Option<&str>| listed(link, wanted).map(|row| row.id.clone());
+        let two = link(&["w_1", "w_2"]);
+        assert_eq!(shown(&two, Some("w_2")).as_deref(), Some("w_2"));
+        // None was chosen yet, and one that was left.
+        assert_eq!(shown(&two, None).as_deref(), Some("w_1"));
+        assert_eq!(shown(&two, Some("w_9")).as_deref(), Some("w_1"));
+        // Another order of the list does not move the one that is named.
+        assert_eq!(shown(&link(&["w_2", "w_1"]), Some("w_1")).as_deref(), Some("w_1"));
+        assert_eq!(shown(&link(&[]), Some("w_1")), None);
+    }
+
+    /// What a round brings of a workspace: its number of posts, and those after `after`.
+    fn found(last_seq: i64, after: i64, posts: Option<std::ops::RangeInclusive<i64>>) -> Found {
+        let workspace = Workspace {
+            id: "w_1".into(),
+            last_seq,
+            ..Default::default()
+        };
+        Found {
+            id: "w_1".into(),
+            workspace: Ok(Fetch::Changed(Arc::new(workspace), 7)),
+            after,
+            posts: posts.map(|seqs| {
+                Ok(Read {
+                    posts: seqs.map(post).collect(),
+                    anew: false,
+                })
+            }),
+        }
+    }
+
+    fn post(seq: i64) -> Post {
+        Post {
+            seq,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_workspace_that_is_shown_again_is_read_on_and_not_from_the_start() {
+        let mut held = Held::default();
+        assert!(held.take(found(3, 0, Some(1..=3))) && held.loaded);
+        assert_eq!((held.last(), held.version), (3, 1));
+        // Another part of it shows: the channel is not asked for, and what is held stays.
+        let mut other = found(5, 3, None);
+        other.workspace = Ok(Fetch::Unchanged);
+        assert!(!held.take(other));
+        assert_eq!((held.last(), held.version, held.loaded), (3, 1, true));
+        // Back in the chat: only what came since then.
+        assert!(held.take(found(5, 3, Some(4..=5))));
+        assert_eq!((held.last(), held.version), (5, 2));
+        assert_eq!(held.posts.len(), 5);
+    }
+
+    #[test]
+    fn posts_that_would_leave_a_gap_are_not_taken() {
+        // The workspace was left and joined again while the engine answered: nothing is held.
+        let mut held = Held::default();
+        held.take(found(9, 7, Some(8..=9)));
+        assert!(held.posts.is_empty() && !held.loaded);
+        // The round after it asks from the start.
+        held.take(found(9, 0, Some(1..=9)));
+        assert_eq!((held.posts.len(), held.loaded), (9, true));
+        // A post this computer sent came in between: what the round brought is added after it.
+        held.take(found(10, 8, Some(9..=10)));
+        assert_eq!(held.last(), 10);
+    }
+
+    #[test]
+    fn a_channel_that_starts_anew_is_read_from_the_start() {
+        let named = |seq: i64, id: &str| Post {
+            id: id.to_string(),
+            ..post(seq)
+        };
+        let last = Last {
+            seq: 9,
+            id: "p_9".into(),
+        };
+        // The post that is held stands where it stood, with and without posts after it.
+        assert!(last.goes_on(&[named(9, "p_9")]));
+        assert!(last.goes_on(&[named(9, "p_9"), named(10, "p_10")]));
+        // The channel has counted less far, or another post has that number now.
+        assert!(!last.goes_on(&[]));
+        assert!(!last.goes_on(&[named(9, "p_12"), named(10, "p_13")]));
+        // Nothing is held yet: whatever comes is right.
+        assert!(Last::default().goes_on(&[]) && Last::default().goes_on(&[named(1, "p_1")]));
+        let mut held = Held::default();
+        held.take(found(9, 0, Some(1..=9)));
+        let mut other = found(2, 9, None);
+        other.posts = Some(Ok(Read {
+            anew: true,
+            ..Read::default()
+        }));
+        assert!(held.take(other) && held.posts.is_empty() && !held.loaded);
+        assert!(held.take(found(2, 0, Some(1..=2))));
+        assert_eq!((held.last(), held.loaded), (2, true));
+    }
+
+    #[test]
+    fn a_workspace_says_why_it_did_not_load_and_keeps_what_it_has() {
+        let mut held = Held::default();
+        held.take(found(2, 0, Some(1..=2)));
+        let mut lost = found(2, 2, None);
+        lost.workspace = Err(ApiError::Unreachable("no engine".into()));
+        assert!(held.take(lost));
+        assert!(held.error.is_some() && held.workspace.is_some() && held.posts.len() == 2);
+        // The engine answers again, and nothing was said meanwhile.
+        let mut quiet = found(2, 2, None);
+        quiet.posts = Some(Ok(Read::default()));
+        assert!(held.take(quiet));
+        assert_eq!(held.error, None);
     }
 
     #[test]
     fn an_overlap_the_engine_counted_is_read_with_the_posts() {
-        let post = |seq| Post {
-            seq,
-            ..Default::default()
-        };
         let workspace = |last_seq| Workspace {
             last_seq,
             ..Default::default()
@@ -706,10 +1098,6 @@ mod tests {
 
     #[test]
     fn the_channel_is_only_added_to() {
-        let post = |seq| Post {
-            seq,
-            ..Default::default()
-        };
         let seqs = |held: &[Post]| held.iter().map(|p| p.seq).collect::<Vec<_>>();
         let mut held = Vec::new();
         assert!(add_posts(&mut held, vec![post(1), post(2), post(3)]));

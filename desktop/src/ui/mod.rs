@@ -68,14 +68,14 @@
 //! | `prompts.rs` | `PromptsView` |
 //! | `settings.rs` | `SettingsView` (a place of the main window; its pages are rows of the sidebar) |
 //! | `setup.rs` | `SetupView` (over the main window, see `shell.rs`) |
-//! | `work.rs` | `WorkView` (the Projects icon: picks one of the six views below by the place) |
+//! | `work.rs` | `WorkView` (the Projects icon: picks one of the five views below by the place) |
 //! | `board/` | `BoardView` (Projects > Board, and an open issue) |
 //! | `chats/` | `ChatListView` (list column), `ChatsView` (Projects > Conversations > Chats) |
 //! | `projects/sessions.rs` | `SessionListView` (list column) |
 //! | `projects/page.rs` | `SessionPage` (Projects > Conversations > Sessions: one session) |
 //! | `live.rs` | `LiveListView` (list column), `LiveView` (Projects > Conversations > Live) |
 //! | `reviewer/` | `ReviewListView` (list column), `ReviewerView` (Projects > Reviews) |
-//! | `team/` | `TeamView` (Projects > Team: the workspace of the project) |
+//! | `team/` | `TeamView` (the Workspaces icon: the frame of its four pages, each a view in a file of its own) |
 //! | `providers/` | `ProvidersPage` (a page of Settings), `Picker` |
 //! | `projects/project.rs` | `ProjectView` (the Repository icon: a short header over one of the five below) |
 //! | `projects/worktrees.rs` | `WorktreesView` |
@@ -87,13 +87,15 @@
 //!
 //! # Where the user is
 //!
-//! The rail has three places and Settings (`state::Rail`): **Projects** (work in ONE chosen
+//! The rail has four places and Settings (`state::Rail`): **Projects** (work in ONE chosen
 //! project, or in all: its board, its conversations, its reviews), **Repository** (the
-//! repository of the same project) and **Dashboard** (the eight pages about the proxy). A view
-//! never compares sections to learn whether it is on the screen: it asks `AppState`
-//! (`shows_board()`, `shows_reviews()`, `shows_chat()`, `shows_sessions()`, `shows_live()`,
-//! `shows_dashboard()`, `shows_repository()`, `shows_repo_tab(tab)`), or the place
-//! (`place.is_board()`, `place.is_chats()`, …) where the window need not be visible.
+//! repository of the same project), **Dashboard** (the eight pages about the proxy) and
+//! **Workspaces** (what ONE chosen workspace shares: its chat, its branches, its repositories,
+//! its people). A view never compares sections to learn whether it is on the screen: it asks
+//! `AppState` (`shows_board()`, `shows_reviews()`, `shows_chat()`, `shows_sessions()`,
+//! `shows_live()`, `shows_dashboard()`, `shows_repository()`, `shows_repo_tab(tab)`,
+//! `shows_workspaces()`, `shows_workspace_part(part)`), or the place (`place.is_board()`,
+//! `place.is_chats()`, …) where the window need not be visible.
 //!
 //! Around them: `shell.rs` (the window), `rail.rs` (`IconRail`, the icons at its left edge),
 //! `sidebar.rs` (the rows of the chosen icon), `search.rs` (⌘K) and `ask.rs` (its tab "Ask the

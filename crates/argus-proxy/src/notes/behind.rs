@@ -21,6 +21,7 @@ use super::{
 use crate::command::{patched_in, path_words, script_patches, script_strings, statements};
 use crate::responses::Ran;
 use crate::session::{same_path, without_context_tags, Graph, Options};
+use argus_core::inside::read_inside;
 use argus_core::names::Marker;
 use argus_core::schema::{compared, last_part, Database, Place, Schema, SchemaSource, Table};
 use argus_core::{content_hash, Direction, EdgeType, NodeRec};
@@ -1141,7 +1142,7 @@ fn compare(find: FindSame, store: &dyn GraphStore, root: &Path, files: Vec<Strin
 /// The telling lines of a function as its file has them; `None` when the
 /// file cannot be read, or the lines do not name the function.
 fn lines_of(root: &Path, function: &NodeRec) -> Option<BTreeSet<String>> {
-    let text = std::fs::read_to_string(root.join(&function.file_path)).ok()?;
+    let text = String::from_utf8(read_inside(root, &function.file_path).ok()?).ok()?;
     let before = usize::try_from(function.start_line - 1).unwrap_or(0);
     let length = usize::try_from(function.end_line - function.start_line + 1).unwrap_or(0);
     let lines: BTreeSet<String> = text

@@ -8,9 +8,9 @@ use crate::model::{Mode, Told};
 use crate::run::{Slot, Stopper};
 use crate::{Host, Shared};
 use anyhow::{Context as _, Result};
-use argus_core::family::{has_exited, Ending, Patience};
+use argus_core::family::{has_exited, Ending, Patience, ASKED};
 use argus_core::process::{signal_group, Signal};
-use argus_core::terminal;
+use argus_core::terminal::{self, Variables};
 use argus_projects::checkout::tail;
 use argus_providers::{sign_in_command, Heard, ProviderId, Tokens};
 use serde_json::Value;
@@ -41,14 +41,18 @@ pub(crate) enum Message {
     Stop(Patience),
     /// It closed its output.
     Output(Report),
+    /// What it said meanwhile, where the follower wants to know (`visit`).
+    Said(Event),
 }
 
 /// How a process ended that was waited for.
-struct Ended {
-    /// Somebody asked for its end.
-    stopped: bool,
-    report: Report,
-    code: Option<i32>,
+pub(crate) struct Ended {
+    /// Somebody asked for its end, or its time was over.
+    pub stopped: bool,
+    /// Its time was over.
+    pub late: bool,
+    pub report: Report,
+    pub code: Option<i32>,
     /// The end of what it wrote beside its output; nothing of one that was stopped.
     stderr: String,
 }
@@ -57,14 +61,25 @@ struct Ended {
 #[derive(Debug, Default)]
 pub(crate) struct Report {
     /// The thread it is in, so one to go on with was found.
-    thread: Option<String>,
+    pub thread: Option<String>,
     done: bool,
     failed: Option<String>,
     /// The last error on the way. The CLI retries some, so it counts only when
     /// the run fails.
     error: Option<String>,
-    answer: Option<String>,
-    tokens: Option<Tokens>,
+    pub answer: Option<String>,
+    pub tokens: Option<Tokens>,
+}
+
+/// Why a run failed that nobody stopped.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Failure {
+    /// Another Codex has its thread open.
+    Elsewhere,
+    /// The thread it was to go on in is gone.
+    Lost,
+    /// In words, with what to do about it.
+    Other(String),
 }
 
 /// Start a CLI and follow it in threads of its own. `told` is what its thread
@@ -173,6 +188,7 @@ fn read(job: &Job, start: &Start, stdout: impl BufRead, told: Told) -> Report {
                 }
                 Event::Warned(warning) => job.with_steps(|steps, host| steps.warn(host, &warning)),
                 Event::Todo(done) => job.mark_tasks(&done),
+                Event::Servers(_) => {}
             }
         }
         // A CLI says a message in one piece.
@@ -198,11 +214,16 @@ fn since(before: Tokens, now: Tokens) -> Tokens {
 /// began. Codex's own count, `own`, leaves out the summaries of its compactions and its agents,
 /// has in it what a terminal used in the thread since the last run, and is missing when the run
 /// did not end well: it is only for a Codex whose requests go elsewhere.
-fn used(job: &Job, thread: Option<&str>, before: Tokens, own: Option<Tokens>) -> Option<Tokens> {
+pub(crate) fn used(
+    count: impl Fn(&str) -> Tokens,
+    thread: Option<&str>,
+    before: Tokens,
+    own: Option<Tokens>,
+) -> Option<Tokens> {
     let least = own.unwrap_or_default();
     let until = Instant::now() + COUNT_GRACE;
     while let Some(thread) = thread {
-        let counted = since(before, job.counted(thread));
+        let counted = since(before, count(thread));
         if counted.total() == 0 {
             break;
         }
@@ -216,12 +237,23 @@ fn used(job: &Job, thread: Option<&str>, before: Tokens, own: Option<Tokens>) ->
     own
 }
 
-/// Wait for the process, stop it when asked, and say how it ended. What it left in its
-/// own group ends with it.
-fn wait(mut child: Child, messages: &Receiver<Message>, stderr: &Receiver<String>) -> Ended {
+/// Wait for the process, stop it when asked or at `until`, and say how it ended. What it left
+/// in its own group ends with it. `hear` gets what it says meanwhile, if that is passed on.
+fn wait(
+    mut child: Child,
+    messages: &Receiver<Message>,
+    stderr: &Receiver<String>,
+    until: Option<Instant>,
+    hear: &mut dyn FnMut(Event),
+) -> Ended {
     let mut report: Option<Report> = None;
     let mut ending: Option<Ending> = None;
+    let mut late = false;
     loop {
+        if ending.is_none() && until.is_some_and(|until| Instant::now() >= until) {
+            late = true;
+            ending = Some(Ending::begin(&child, ASKED));
+        }
         // A CLI ends right after its output does.
         let pause = match (&report, &ending) {
             (_, Some(_)) => Duration::from_millis(50),
@@ -230,6 +262,11 @@ fn wait(mut child: Child, messages: &Receiver<Message>, stderr: &Receiver<String
         };
         match messages.recv_timeout(pause) {
             Ok(Message::Output(r)) => report = Some(r),
+            // More of it may wait already: whether it has ended is looked at after that.
+            Ok(Message::Said(event)) => {
+                hear(event);
+                continue;
+            }
             Ok(Message::Stop(patience)) => match &mut ending {
                 Some(ending) => ending.patience = patience,
                 None => ending = Some(Ending::begin(&child, patience)),
@@ -255,6 +292,7 @@ fn wait(mut child: Child, messages: &Receiver<Message>, stderr: &Receiver<String
         let left = drained.saturating_duration_since(Instant::now());
         match messages.recv_timeout(left) {
             Ok(Message::Output(r)) => report = Some(r),
+            Ok(Message::Said(event)) => hear(event),
             Ok(Message::Stop(_)) => {}
             Err(_) => break,
         }
@@ -267,6 +305,7 @@ fn wait(mut child: Child, messages: &Receiver<Message>, stderr: &Receiver<String
     };
     Ended {
         stopped,
+        late,
         report: report.unwrap_or_default(),
         code,
         stderr,
@@ -284,12 +323,8 @@ fn follow(
     began: Instant,
     counted: Tokens,
 ) {
-    let Ended {
-        stopped,
-        report,
-        code,
-        stderr,
-    } = wait(child, messages, stderr);
+    let ended = wait(child, messages, stderr, None, &mut |_| {});
+    let Ended { stopped, code, .. } = ended;
     eprintln!(
         "argus: issue {}: {} run of {} {} after {} s, exit code {}",
         job.task.issue,
@@ -301,13 +336,15 @@ fn follow(
     );
     let error = match stopped {
         true => None,
-        false => failure(job, start, code, &report, &start.redact(&stderr)),
+        false => failure(job, start, &ended),
     };
+    let report = ended.report;
+    let count = |thread: &str| job.counted(thread);
     job.finish(
         stopped,
         Outcome {
             error,
-            tokens: used(job, report.thread.as_deref(), counted, report.tokens),
+            tokens: used(count, report.thread.as_deref(), counted, report.tokens),
             answer: report.answer,
         },
     );
@@ -325,10 +362,20 @@ pub(crate) struct Quiet {
 
 /// Start a CLI for one question outside every conversation. The sender ends it.
 pub(crate) fn start_quiet(start: Start) -> Result<(Quiet, Sender<Message>)> {
-    let name = start.pick.provider.name();
     let codex = start.pick.provider == ProviderId::Codex;
     let terminal = codex.then(terminal::variables).flatten();
-    let child = start.command(terminal.as_ref()).spawn();
+    launch(start, terminal.as_ref(), false)
+}
+
+/// Start a CLI outside every issue with only these variables. What it says is passed on to
+/// who waits for it.
+pub(crate) fn start_apart(start: Start, variables: &Variables) -> Result<(Quiet, Sender<Message>)> {
+    launch(start, Some(variables), true)
+}
+
+fn launch(start: Start, terminal: Option<&Variables>, passes_on: bool) -> Result<(Quiet, Sender<Message>)> {
+    let name = start.pick.provider.name();
+    let child = start.command(terminal).spawn();
     let mut child = child.with_context(|| format!("{name} could not be started"))?;
     let (sender, messages) = channel();
     if let Some(mut stdin) = child.stdin.take() {
@@ -340,7 +387,11 @@ pub(crate) fn start_quiet(start: Start) -> Result<(Quiet, Sender<Message>)> {
     if let Some(stdout) = child.stdout.take() {
         let (sender, start) = (sender.clone(), start.clone());
         std::thread::spawn(move || {
-            let report = read_quietly(&start, BufReader::new(stdout));
+            let report = read_quietly(&start, BufReader::new(stdout), |event| {
+                if passes_on {
+                    let _ = sender.send(Message::Said(event));
+                }
+            });
             let _ = sender.send(Message::Output(report));
         });
     }
@@ -355,7 +406,7 @@ pub(crate) fn start_quiet(start: Start) -> Result<(Quiet, Sender<Message>)> {
 }
 
 /// Read what a CLI says to its end: its last message is the answer.
-fn read_quietly(start: &Start, stdout: impl BufRead) -> Report {
+fn read_quietly(start: &Start, stdout: impl BufRead, mut pass: impl FnMut(Event)) -> Report {
     let dialect = dialect(start.pick.provider);
     let mut report = Report::default();
     each_line(stdout, |line| {
@@ -364,41 +415,41 @@ fn read_quietly(start: &Start, stdout: impl BufRead) -> Report {
             return;
         };
         for event in (dialect.read)(&line, &start.dir) {
-            match event {
-                Event::Thread(id) => report.thread = Some(id),
-                Event::Heard(Heard::Text { text, .. }) => report.answer = Some(text),
+            match &event {
+                Event::Thread(id) => report.thread = Some(id.clone()),
+                Event::Heard(Heard::Text { text, .. }) => report.answer = Some(text.clone()),
+                Event::Used(tokens) if dialect.counts_thread => {
+                    // What the thread had used before this run is not known here.
+                    if start.thread.is_none() {
+                        report.tokens.get_or_insert_default().add(*tokens);
+                    }
+                }
+                Event::Used(tokens) => report.tokens = Some(*tokens),
                 Event::Done => report.done = true,
-                Event::Failed(error) => report.failed = Some(error),
-                Event::Error(error) => report.error = Some(error),
+                Event::Failed(error) => report.failed = Some(error.clone()),
+                Event::Error(error) => report.error = Some(error.clone()),
                 _ => {}
             }
+            pass(event);
         }
     });
     report
 }
 
 impl Quiet {
+    /// The number of its process.
+    pub(crate) fn process(&self) -> u32 {
+        self.child.id()
+    }
+
     /// Wait for its end. The answer, or why there is none, in words for the developer;
     /// `None` when it was stopped. `what` names it in the log, which gets no text of it.
     pub(crate) fn answer(self, what: &str) -> Option<Result<String, String>> {
-        let Quiet {
-            start,
-            child,
-            messages,
-            stderr,
-            began,
-        } = self;
-        let name = start.pick.provider.name();
-        let ended = wait(child, &messages, &stderr);
-        eprintln!(
-            "argus: {what} by {name} {} after {} s, exit code {}",
-            if ended.stopped { "stopped" } else { "ended" },
-            began.elapsed().as_secs(),
-            ended.code.map_or("none".to_string(), |c| c.to_string()),
-        );
+        let (start, ended) = self.wait(what, None, &mut |_| {});
         if ended.stopped {
             return None;
         }
+        let name = start.pick.provider.name();
         let stderr = start.redact(&ended.stderr);
         Some(
             match error_of(name, Mode::Discuss, ended.code, &ended.report, &stderr) {
@@ -407,28 +458,51 @@ impl Quiet {
             },
         )
     }
+
+    /// Wait for its end, until `until` at most: how it ended, and what it was started with.
+    pub(crate) fn wait(self, what: &str, until: Option<Instant>, hear: &mut dyn FnMut(Event)) -> (Arc<Start>, Ended) {
+        let name = self.start.pick.provider.name();
+        let ended = wait(self.child, &self.messages, &self.stderr, until, hear);
+        eprintln!(
+            "argus: {what} by {name} {} after {} s, exit code {}",
+            if ended.stopped { "stopped" } else { "ended" },
+            self.began.elapsed().as_secs(),
+            ended.code.map_or("none".to_string(), |c| c.to_string()),
+        );
+        (self.start, ended)
+    }
 }
 
-/// Why a run that nobody stopped failed, and what to do about it; `None` when
+/// Why a run of an issue that nobody stopped failed, and what to do about it; `None` when
 /// it went well.
-fn failure(job: &Job, start: &Start, code: Option<i32>, report: &Report, stderr: &str) -> Option<String> {
-    let dialect = dialect(start.pick.provider);
+fn failure(job: &Job, start: &Start, ended: &Ended) -> Option<String> {
     let name = start.pick.provider.name();
-    let error = error_of(name, job.task.mode, code, report, stderr)?;
-    let says = |words: &str| [&error, stderr].iter().any(|said| said.contains(words));
+    Some(match failure_of(start, job.task.mode, ended)? {
+        Failure::Elsewhere => {
+            format!("This issue's conversation is open in another {name}. Close it there and try again in a minute.")
+        }
+        Failure::Lost => {
+            // The user deleted the thread: the next run starts a new one.
+            job.change_thread("the lost thread", |thread| *thread = Default::default());
+            format!("the {name} thread of this issue is gone, run again to start a new one")
+        }
+        Failure::Other(error) => error,
+    })
+}
+
+/// Why a run failed that nobody stopped; `None` when it went well.
+pub(crate) fn failure_of(start: &Start, mode: Mode, ended: &Ended) -> Option<Failure> {
+    let stderr = start.redact(&ended.stderr);
+    let report = &ended.report;
+    let error = error_of(start.pick.provider.name(), mode, ended.code, report, &stderr)?;
+    let says = |words: &str| [&error, &stderr].iter().any(|said| said.contains(words));
     if says(OPEN_ELSEWHERE) {
-        return Some(format!(
-            "This issue's conversation is open in another {name}. Close it there and try again in a minute."
-        ));
+        return Some(Failure::Elsewhere);
     }
-    if report.thread.is_none() && start.thread.is_some() && says(dialect.lost) {
-        // The user deleted the thread: the next run starts a new one.
-        job.change_thread("the lost thread", |thread| *thread = Default::default());
-        return Some(format!(
-            "the {name} thread of this issue is gone, run again to start a new one"
-        ));
+    if report.thread.is_none() && start.thread.is_some() && says(dialect(start.pick.provider).lost) {
+        return Some(Failure::Lost);
     }
-    Some(in_words(start, error))
+    Some(Failure::Other(in_words(start, error)))
 }
 
 /// The error of a CLI that did not end well, or what to do where it only lacks a sign-in.

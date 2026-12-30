@@ -12,6 +12,7 @@
 //! | `run`, `job`, `steps` | the table of runs; one run, its rows and its result |
 //! | `follow`, `cli`, `codex`, `claude`, `permissions`, `events` | a run of a CLI: its process and what it prints |
 //! | `ask` | a run over an API |
+//! | `visit` | a turn of an agent for a team's workspace, beside which nobody sits: what it can reach, and what came of it |
 //! | `after` | what the work of an issue has come to: changes, conflicts, pull request, review, recording |
 //! | `team` | what a team's workspace gives a turn, and what it is told of the runs |
 //!
@@ -38,6 +39,7 @@ mod steps;
 mod talk;
 mod tasks;
 mod team;
+mod visit;
 
 use after::Afters;
 pub use after::{Recording, Reviewed, Work};
@@ -56,7 +58,11 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use talk::Talks;
+pub use talk::{Item, Kind};
 pub use team::{TeamAgent, TeamAsk, TeamBlock, TeamEvent, TeamRun, TeamTask, FOR_THE_TEAM, TEAM_MAX, TEAM_NOTE_MAX};
+
+pub use visit::closed::closed_paths;
+pub use visit::{Unfit, Visit, VisitEnd, Visited};
 
 /// What the board needs of the daemon.
 pub trait Host: Send + Sync + 'static {
@@ -73,6 +79,10 @@ pub trait Host: Send + Sync + 'static {
     }
     /// The folder with Codex's settings.
     fn codex_home(&self) -> PathBuf;
+    /// The user's home folder, which is closed to a turn for a workspace.
+    fn home(&self) -> Option<PathBuf> {
+        std::env::home_dir()
+    }
     /// Which model does the work, and how to reach it.
     fn providers(&self) -> &Providers;
     /// Start the index of the project in `root`, unless there is one or the user

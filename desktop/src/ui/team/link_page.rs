@@ -35,7 +35,7 @@ use gpui_component::switch::Switch;
 use gpui_component::{Disableable as _, Sizable as _, h_flex, v_flex};
 
 use super::calls;
-use super::data::TeamData;
+use super::data::{TeamData, leave_key};
 use super::dialogs::{self, Ask};
 use super::words;
 use crate::api::team::{Address, LinkPatch, TeamLink, WorkspaceRow};
@@ -53,12 +53,18 @@ pub const SWITCH_HINT: &str = "While it is on, teammates on this network reach A
 pub const NO_ADDRESS: &str = "Choose an address first. The link listens on one address, never on all of them.";
 /// Why the switch cannot be turned on: there is no address to choose.
 pub const NO_ADDRESSES: &str = "This computer has no address on a local network or a VPN. Connect it to one first.";
+/// What the name of this computer is for. Who made a workspace with 0.8.0 typed no name there:
+/// this one stands for the person.
+pub const NAME_HELP: &str =
+    "Teammates see it when this computer asks to join, and as your name in a workspace where you typed none.";
 /// What leaves this computer while the link is on, and what never does.
 pub const LEAVES: [&str; 3] = [
     "Your name here, your branch names, worktree folder names and the names of your changed files go to the members \
      of your workspaces.",
-    "So do the channel messages you send and the branches you share.",
-    "Your keys, provider settings, chats and prompts are never sent.",
+    "So do your messages, the answers of your agent, the branches you share, the commits of the workspace's branches, \
+     and what you change in your copies of them.",
+    "Your keys, provider settings, chats and prompts are never sent. Other changes you have not committed are sent only \
+     while \"Show my open changes to members\" is on in a workspace. An answer of your agent can quote what it read.",
 ];
 /// What a new identity means.
 pub const RESET_HINT: &str =
@@ -142,7 +148,7 @@ pub fn port_of(typed: &str) -> Result<u16, &'static str> {
 pub fn workspace_line(row: &WorkspaceRow, project: Option<&str>) -> String {
     let project = project.unwrap_or("a project that is not listed");
     if row.removed {
-        return format!("{project} · The admin removed this computer. Leave it to make or join another.");
+        return format!("{project} · The admin removed this computer. Your folders stay here.");
     }
     let members = match row.members {
         1 => "1 member".to_string(),
@@ -495,12 +501,7 @@ impl LinkPage {
                 ),
                 self.row(
                     What::Name,
-                    setting_row(
-                        "Name of this computer",
-                        Some("Teammates see it when this computer asks to join.".into()),
-                        name,
-                        p,
-                    ),
+                    setting_row("Name of this computer", Some(NAME_HELP.into()), name, p),
                     p,
                 ),
                 fingerprint,
@@ -515,16 +516,15 @@ impl LinkPage {
         if link.workspaces.is_empty() {
             let none = div()
                 .text_color(p.dim)
-                .child("No workspace yet. Open Projects > Team in a project to make one, or to join one.")
+                .child("No workspace yet. Open Workspaces to make one, or to join one.")
                 .into_any_element();
             return group(Some("Workspaces"), vec![none], p);
         }
         let state = self.state.read(cx);
-        let held = self.data.read(cx).workspace.clone();
         let rows = link.workspaces.iter().map(|row| {
             let project = state.project(&row.project_id).map(|project| project.name.as_str());
             // That the admin left is said by the workspace itself; `GET team` may not say it.
-            let closed = held.as_ref().is_some_and(|held| held.id == row.id && held.closed);
+            let closed = self.data.read(cx).workspace(&row.id).is_some_and(|held| held.closed);
             let row = &WorkspaceRow {
                 closed: row.closed || closed,
                 ..row.clone()
@@ -538,7 +538,7 @@ impl LinkPage {
                 .label("Leave")
                 .small()
                 .rounded(theme::RADIUS_BUTTON)
-                .loading(self.data.read(cx).is_busy("leave"))
+                .loading(self.data.read(cx).is_busy(&leave_key(&row.id)))
                 .on_click(move |_, window, cx| dialogs::open(ask.clone(), &data, window, cx));
             h_flex()
                 .w_full()
@@ -794,14 +794,14 @@ mod tests {
             workspace_line(&alone, None),
             "a project that is not listed · Admin · 1 member, 1 online"
         );
-        // What became of it stands in the row, as on the Team page.
+        // What became of it stands in the row, as over the page of the workspace.
         let removed = WorkspaceRow {
             removed: true,
             ..row.clone()
         };
         assert_eq!(
             workspace_line(&removed, Some("shop-mono")),
-            "shop-mono · The admin removed this computer. Leave it to make or join another."
+            "shop-mono · The admin removed this computer. Your folders stay here."
         );
         let closed = WorkspaceRow { closed: true, ..row };
         assert_eq!(
@@ -818,8 +818,12 @@ mod tests {
             "branch names",
             "worktree folder names",
             "changed files",
-            "channel messages",
+            "your messages",
+            "answers of your agent",
             "branches you share",
+            "commits of the workspace's branches",
+            "what you change in your copies",
+            "can quote what it read",
         ] {
             assert!(all.contains(word), "{word}");
         }
@@ -827,6 +831,8 @@ mod tests {
             assert!(LEAVES[2].contains(never), "{never}");
         }
         assert!(LEAVES[2].contains("never"));
+        // The switch that sends more is named as the menu names it.
+        assert!(LEAVES[2].contains(crate::ui::team::page::SHOW_OPEN));
         assert!(RESET_HINT.contains("leaves every workspace"));
     }
 

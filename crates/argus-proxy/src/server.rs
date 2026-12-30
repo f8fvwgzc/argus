@@ -55,7 +55,12 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response};
 
+mod graph_calls;
+mod listen;
+mod mate;
 mod team;
+
+use graph_calls::{folder_asked, is_open, is_without_memory, named_folders, named_paths};
 
 const UI: &str = include_str!("ui.html");
 /// How long the first request in a new repository waits for its index.
@@ -1038,6 +1043,8 @@ struct Asker<'a> {
     /// See [`Daemon::mcp_asker`].
     by: Option<&'a str>,
     found: Found,
+    /// See [`argus_mcp::Server::set_for_others`].
+    for_others: bool,
 }
 
 /// The messages of one post to the graph tools: a batch has several.
@@ -1514,8 +1521,12 @@ pub struct Daemon {
     providers: argus_providers::Providers,
     /// The team workspaces and their link to other computers, made at the first need.
     team: team::TeamSide,
+    /// The user's agent in those workspaces. Its worker starts with the team.
+    mate: mate::MateSide,
     /// Where the daemon listens, once it does.
     bound: OnceLock<std::net::SocketAddr>,
+    /// The socket of [`bind`], from there to [`run`].
+    socket: Mutex<Option<std::net::TcpListener>>,
 }
 
 /// A poisoned lock means another request panicked; its data is still the best there is.
@@ -2469,7 +2480,9 @@ impl Daemon {
             codex_setup: Mutex::new(None),
             providers,
             team: team::TeamSide::default(),
+            mate: mate::MateSide::default(),
             bound: OnceLock::new(),
+            socket: Mutex::default(),
             traces: Mutex::new(Traces::default()),
             recorded: AtomicU64::new(0),
             clock_offset: AtomicI64::new(0),
@@ -2488,6 +2501,9 @@ impl Daemon {
         if left_out {
             daemon.save();
         }
+        // The temporary folders of turns for workspaces, when the daemon before this one was
+        // killed in the middle of one.
+        argus_board::Board::clear_visits(&daemon.cfg.data_dir);
         // A team link the user had switched on listens again. Nothing else of the team
         // is made here.
         daemon.start_team();
@@ -3009,7 +3025,7 @@ impl Daemon {
             _ => {
                 // A run of the issue board gets its brief in either arm, so
                 // it says nothing about what Argus's context does.
-                let compared = background.is_none() && !seen.board_run;
+                let compared = background.is_none() && !seen.own_run;
                 // A sub-agent works for its parent, whose arm was drawn with
                 // the settings of then: drawn again with those of now, the
                 // two could be in different arms, and their family in none.
@@ -3348,7 +3364,7 @@ impl Daemon {
         // The router reads the whole first message (up to ROUTED_CHARS).
         let first_text = seen.first_user_text.clone();
         let has_history = seen.has_history;
-        let board_run = seen.board_run;
+        let (own_run, workspace_turn) = (seen.own_run, seen.workspace_turn);
         let model = seen.model.clone();
         options.codex_limit = self
             .codex_limit
@@ -3438,6 +3454,11 @@ impl Daemon {
             options.typed_by_person = !spawned;
             options.map_time = self.cfg.map_time;
             options.note_time = self.cfg.note_time;
+            // A turn for a team's workspace: others wrote a part of its prompt and read what it
+            // answers. Nothing that this computer knows is put beside it.
+            if workspace_turn {
+                options.add_nothing();
+            }
             if let Some(repo) = repo.as_ref().filter(|_| options.profile_notes != Trial::Off) {
                 options.profiles = self.shelf(&repo.root, self.cfg.profile_time);
             }
@@ -3546,7 +3567,7 @@ impl Daemon {
                                         // The level of a board run is the
                                         // user's choice, and so is one that
                                         // comes with the message.
-                                        if !c.holdout && !board_run && router_apply.allows(route.level) {
+                                        if !c.holdout && !own_run && router_apply.allows(route.level) {
                                             let opens = !has_history && label.is_none();
                                             if c.requests == 1 && opens && updated_effort(&value).is_none() {
                                                 c.record.level = route.level.as_str().to_string();
@@ -4450,7 +4471,8 @@ impl Daemon {
     }
 
     /// The folder a graph tool call answers for: the one named in the URL (or
-    /// the registered folder that holds it), else the registered folder that
+    /// the registered folder that holds it; with several, the one a path of the
+    /// call lies in, else the first), else the registered folder that
     /// holds a file the call names by its absolute path (for that call), else
     /// the registered folder (ready or still being indexed: the call waits for
     /// it) that holds `cwd`, where the conversation that asks works
@@ -4469,7 +4491,8 @@ impl Daemon {
         message: &Value,
     ) -> (Option<Arc<Repo>>, Found) {
         let known = |root: PathBuf| lock(&self.repos).get(&root).cloned();
-        if let Some(root) = query_value(query, "repo").map(PathBuf::from) {
+        let calls = messages(message);
+        if let Some(root) = folder_asked(query, calls) {
             // The worktree of an issue is new when Claude Code asks about it:
             // indexed now, as for a conversation that works there. Until that
             // is done the call waits for it.
@@ -4480,31 +4503,7 @@ impl Daemon {
             });
             return (repo, Found::Sure);
         }
-        let calls = messages(message);
-        let mut paths: Vec<PathBuf> = Vec::new();
-        for m in calls {
-            if m.get("method").and_then(Value::as_str) != Some("tools/call") {
-                continue;
-            }
-            let args = argus_mcp::arguments(m.get("params").unwrap_or(&Value::Null));
-            let values: Vec<&Value> = match &args {
-                Value::Object(o) => o.values().collect(),
-                other => vec![other],
-            };
-            for v in values {
-                let texts: Vec<&str> = match v {
-                    Value::String(s) => vec![s.as_str()],
-                    Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
-                    _ => Vec::new(),
-                };
-                paths.extend(
-                    texts
-                        .into_iter()
-                        .map(|t| PathBuf::from(t.trim()))
-                        .filter(|p| p.is_absolute()),
-                );
-            }
-        }
+        let paths = named_paths(calls);
         // Conversations of one Codex program can share a session.
         let asker = calls.iter().find_map(argus_mcp::asking_thread).or(session);
         // A path decides for the call that names it. One call that reads a
@@ -4696,6 +4695,7 @@ impl Daemon {
                     if let RepoState::Ready(server) = &mut *state {
                         *waited = started.elapsed();
                         server.set_cwd(asked.cwd.map(Path::to_path_buf));
+                        server.set_for_others(asked.for_others);
                         let answer = server.call_in(asked.by, name, args)?;
                         return Ok(format!(
                             "note: {} is still being indexed; this answer comes from the graph of {} (another checkout, maybe another branch).\n{answer}",
@@ -4718,6 +4718,7 @@ impl Daemon {
         match &mut *state {
             RepoState::Ready(server) => {
                 server.set_cwd(asked.cwd.map(Path::to_path_buf));
+                server.set_for_others(asked.for_others);
                 let answer = server.call_in(asked.by, name, args);
                 if name == "retain_memory" {
                     self.share_facts_soon(repo);
@@ -4813,7 +4814,7 @@ impl Daemon {
             session = issued.clone();
         }
         let own = self.mcp_cwd(&message);
-        let named = query_value(query, "repo").map(PathBuf::from).or_else(|| own.clone());
+        let named = folder_asked(query, messages(&message)).or_else(|| own.clone());
         let says_who = messages(&message).iter().any(|m| argus_mcp::asking_thread(m).is_some());
         let newest = || lock(&self.last_cwd).clone().filter(|_| !says_who);
         let cwd = own.clone().or_else(newest);
@@ -4826,13 +4827,16 @@ impl Daemon {
         };
         // A client that never says who asks is told nothing of it.
         let found = if says_who || own.is_some() { found } else { Found::Sure };
-        if let Some(root) = query_value(query, "repo").filter(|_| initializing && repo.is_none()) {
+        let expected = named_folders(query);
+        if initializing && repo.is_none() && !expected.is_empty() {
             let daemon = self.clone();
-            std::thread::spawn(move || daemon.expect_calls(Path::new(&root)));
+            std::thread::spawn(move || expected.iter().for_each(|root| daemon.expect_calls(root)));
         }
         let folder = repo
             .as_ref()
             .map_or("(no folder)".to_string(), |r| r.root.display().to_string());
+        let without_memory = is_without_memory(query);
+        let is_open = repo.is_some() && is_open(query, messages(&message));
         // The calls of this message, for the log when the answer cannot be
         // delivered.
         let mut made: Vec<(String, Duration)> = Vec::new();
@@ -4847,8 +4851,15 @@ impl Daemon {
                     cwd: cwd.as_deref(),
                     by: asker.as_deref(),
                     found,
+                    for_others: without_memory,
                 };
-                self.mcp_call(repo.as_ref(), asked, name, args, &mut waited)
+                let answer = self.mcp_call(repo.as_ref(), asked, name, args, &mut waited)?;
+                Ok(match is_open {
+                    true => format!(
+                        "note: this answer is about {folder}. To ask about another folder, name a file in it by its absolute path, or search it with grep.\n{answer}"
+                    ),
+                    false => answer,
+                })
             }))
             .unwrap_or_else(|panic| Err(anyhow!("internal error in {name}: {}", panic_text(panic.as_ref()))));
             let took = started.elapsed();
@@ -4884,7 +4895,18 @@ impl Daemon {
             }));
             answer
         };
-        let mut reply = |m: &Value| argus_mcp::reply(m, &mut |name, args| call(self.mcp_asker(m), name, args));
+        let mut reply = |m: &Value| {
+            let answer = argus_mcp::reply(m, &mut |name, args| {
+                if without_memory && argus_mcp::MEMORY_TOOLS.contains(&name) {
+                    return Ok(argus_mcp::MEMORY_CLOSED.to_string());
+                }
+                call(self.mcp_asker(m), name, args)
+            });
+            match without_memory {
+                true => answer.map(argus_mcp::without_memory),
+                false => answer,
+            }
+        };
         let answer = match &message {
             Value::Array(batch) => {
                 let replies: Vec<Value> = batch.iter().filter_map(&mut reply).collect();
@@ -6009,12 +6031,12 @@ fn port_only(s: &str) -> bool {
 /// Bind the listening socket. Returns the server and the address it got.
 pub fn bind(daemon: &Arc<Daemon>) -> Result<(tiny_http::Server, std::net::SocketAddr)> {
     let addr = format!("{}:{}", daemon.cfg.host, daemon.cfg.port);
-    let server = tiny_http::Server::http(&addr).map_err(|e| anyhow!("cannot listen on {addr}: {e}"))?;
-    let bound = server
-        .server_addr()
-        .to_ip()
-        .ok_or_else(|| anyhow!("not an IP listener"))?;
+    let cannot = |e: anyhow::Error| anyhow!("cannot listen on {addr}: {e}");
+    let socket = std::net::TcpListener::bind(&addr).map_err(|e| cannot(e.into()))?;
+    let server = listen::server_on(&socket).map_err(cannot)?;
+    let bound = socket.local_addr()?;
     let _ = daemon.bound.set(bound);
+    *lock(&daemon.socket) = Some(socket);
     Ok((server, bound))
 }
 
@@ -6072,7 +6094,10 @@ impl Daemon {
     /// `POST projects/<id>/git`: the user clicked to commit, push or create a
     /// pull request. Nothing else in Argus asks for this.
     fn git_step(&self, call: &argus_projects::Call) -> Result<Value> {
-        let busy = |dir: &Path| self.board.works_in(dir).then(|| "a run of the Board".to_string());
+        let busy = |dir: &Path| {
+            let mate = self.mate.works_in(dir).map(|_| "your agent".to_string());
+            mate.or_else(|| self.board.works_in(dir).then(|| "a run of the Board".to_string()))
+        };
         self.with_projects(|projects, ctx| projects.act(ctx, call, &busy))
     }
 
@@ -6309,8 +6334,11 @@ impl Daemon {
 
     /// End the Codex runs of the issue board and the chats and let no other
     /// start, for a process about to exit. At once without any, else within 5 s.
-    /// The team link is closed after them, so the others see this computer as away.
+    /// Before them the agent of the workspaces stops to begin turns, as the board ends the
+    /// ones that go on. The team link is closed after them, so the others see this computer
+    /// as away.
     pub fn end_runs(&self) {
+        self.mate.close();
         std::thread::scope(|s| {
             s.spawn(|| self.chats.close());
             self.board.close();
@@ -6691,6 +6719,7 @@ impl argus_agent::Host for Daemon {
             cwd: Some(root),
             by: None,
             found: Found::Sure,
+            for_others: false,
         };
         let mut waited = Duration::ZERO;
         self.mcp_call(repo.as_ref(), asked, tool, args, &mut waited)
@@ -6710,7 +6739,7 @@ impl argus_agent::Host for Daemon {
     }
 }
 
-/// Serve until the process ends: one thread per request.
+/// Serve until the process ends: one thread per request. `server` is the one of [`bind`].
 pub fn run(daemon: Arc<Daemon>, server: tiny_http::Server) {
     // The daily clean-up of unused graphs, when it is turned on: checked every
     // hour, run once a day (and an hour after the daemon starts).
@@ -6731,10 +6760,11 @@ pub fn run(daemon: Arc<Daemon>, server: tiny_http::Server) {
     // Only the user's shell may know where Codex is, and it can take seconds to say so: it is
     // asked before somebody looks.
     std::thread::spawn(argus_core::programs::find_codex);
-    for request in server.incoming_requests() {
+    let socket = lock(&daemon.socket).take().expect("bind() made the server");
+    listen::serve(server, &socket, move |request| {
         let daemon = daemon.clone();
         std::thread::spawn(move || daemon.handle(request));
-    }
+    });
 }
 
 /// The folders the page's picker shows for `path`. With no path it starts at
@@ -7944,6 +7974,7 @@ mod tests {
             cwd: Some(&worktree),
             by: None,
             found: Found::Guessed,
+            for_others: false,
         };
         let args = json!({ "query": "warm_cache" });
         let mut waited = Duration::ZERO;

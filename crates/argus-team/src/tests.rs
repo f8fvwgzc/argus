@@ -3,8 +3,8 @@
 
 use crate::host::{Agent, Ask, Host, Local, Run, RunEvent, Running, Worktree};
 use crate::proto::{Fetch, FetchAnswer, Msg, WireShared};
-use crate::records::{PostRec, Refs, Rows};
-use crate::team::{Pace, Team, TeamOptions, POSTS_KEPT};
+use crate::records::{MemberRec, PostRec, Refs, Rows, SharedRec};
+use crate::team::{Inner, Pace, Space, Team, TeamOptions, POSTS_KEPT};
 use crate::{Event, Fingerprint, Identity, Link, Member, Options};
 use argus_projects::{Call, ProjectInfo};
 use argus_store::{GraphStore, Store};
@@ -18,6 +18,14 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod agents;
+mod changed;
+mod contract;
+mod earlier;
+mod lanes;
+mod old;
+mod repos;
+
 const PROJECT: &str = "p_cart";
 
 struct Daemon {
@@ -26,6 +34,10 @@ struct Daemon {
     projects: Mutex<Vec<ProjectInfo>>,
     local: Mutex<HashMap<String, Local>>,
     issue_branch: Mutex<Option<String>>,
+    /// How long it takes to look at a project.
+    slow: Mutex<Duration>,
+    /// The name git has for the user.
+    person: Mutex<Option<String>>,
 }
 
 impl Host for Daemon {
@@ -46,12 +58,27 @@ impl Host for Daemon {
     }
 
     fn presence(&self, project: &ProjectInfo) -> Local {
+        let slow = *self.slow.lock().unwrap();
+        std::thread::sleep(slow);
         self.local.lock().unwrap().get(&project.id).cloned().unwrap_or_default()
     }
 
     fn issue_branch(&self, _project_id: &str, _issue_id: &str) -> Option<String> {
         self.issue_branch.lock().unwrap().clone()
     }
+
+    fn mask(&self, _path: &str, text: &str) -> String {
+        text.to_string()
+    }
+
+    fn person(&self) -> Option<String> {
+        self.person.lock().unwrap().clone()
+    }
+}
+
+/// `"team"` of `GET status` when nothing waits for the user.
+fn status(on: bool, online: u32, joins: u32) -> Value {
+    json!({ "on": on, "online": online, "joins": joins, "needs": 0, "working": 0, "named": {} })
 }
 
 struct Computer {
@@ -77,6 +104,8 @@ fn fast() -> TeamOptions {
             away: Duration::from_millis(1_500),
             restart: Duration::from_millis(300),
             transfer: Duration::from_secs(600),
+            retry: Duration::from_millis(500),
+            ..Pace::default()
         },
     }
 }
@@ -126,6 +155,8 @@ impl Computer {
             projects: Mutex::new(Vec::new()),
             local: Mutex::new(HashMap::new()),
             issue_branch: Mutex::new(None),
+            slow: Mutex::default(),
+            person: Mutex::default(),
         });
         let team = Team::with_options(&data, options).unwrap();
         Computer {
@@ -149,8 +180,18 @@ impl Computer {
             Some(8788) | None => u64::from(free_port()),
             Some(port) => port,
         };
-        let body = json!({ "on": on, "address": "127.0.0.1", "port": port, "device_name": self.name });
-        let team = self.post("team", body).unwrap();
+        let set = |port: u64| {
+            let body = json!({ "on": on, "address": "127.0.0.1", "port": port, "device_name": self.name });
+            self.post("team", body).unwrap()
+        };
+        let mut team = set(port);
+        // Another program can take a port that was free a moment ago.
+        for _ in 0..5 {
+            if team["listening"] == on {
+                break;
+            }
+            team = set(u64::from(free_port()));
+        }
         assert_eq!(team["listening"], on, "{team}");
     }
 
@@ -227,6 +268,7 @@ impl Computer {
                 dirty: !files.is_empty(),
                 changed_files: files.iter().map(|f| f.to_string()).collect(),
                 changed_count: files.len(),
+                ..Worktree::default()
             }],
             running,
         };
@@ -316,6 +358,29 @@ impl Computer {
         });
         root
     }
+}
+
+/// The same computer after Argus was started again, with how many workspaces it has.
+fn starts_again(computer: Computer) -> (Computer, usize) {
+    computer.team.close();
+    let Computer {
+        dir,
+        daemon,
+        host,
+        team,
+        name,
+    } = computer;
+    drop(team);
+    let team = Team::with_options(&daemon.data, fast()).unwrap();
+    let again = Computer {
+        dir,
+        daemon,
+        host,
+        team,
+        name,
+    };
+    let count = again.get("team")["workspaces"].as_array().unwrap().len();
+    (again, count)
 }
 
 fn wait(what: &str, mut holds: impl FnMut() -> bool) {
@@ -438,7 +503,7 @@ fn a_workspace_is_made_joined_and_roles_are_what_the_admin_gave() {
     }
     assert_eq!(tomo.workspace(&id)["role"], "viewer");
     assert_eq!(saraa.workspace(&id)["role"], "participant");
-    assert_eq!(bat.team.status(), json!({ "on": true, "online": 2 }));
+    assert_eq!(bat.team.status(), status(true, 2, 0));
     assert_eq!(bat.get("team")["workspaces"][0]["members"], 3);
     assert_eq!(bat.get("team")["workspaces"][0]["online"], 3);
 
@@ -735,12 +800,13 @@ fn presence_is_told_on_change_and_a_silent_member_is_away() {
         seen["worktrees"][0],
         json!({
             "name": "cart-demo", "branch": "feat-y", "head": "a".repeat(40), "dirty": true,
-            "changed_files": ["src/a.rs", "src/b.rs"], "changed_count": 4
+            "changed_files": ["src/a.rs", "src/b.rs"], "changed_count": 4,
+            "repo": bat.workspace(&id)["repos"][0]["id"], "open": false
         })
     );
     assert_eq!(
         seen["running"],
-        json!([{ "issue": 12, "agent": "codex", "task": 2, "of": 5 }])
+        json!([{ "issue": 12, "agent": "codex", "task": 2, "of": 5, "repo": bat.workspace(&id)["repos"][0]["id"] }])
     );
     assert_eq!(seen["state"], "online");
     assert!(seen["last_seen"].as_str().unwrap().ends_with('Z'));
@@ -795,7 +861,7 @@ fn a_file_changed_on_both_sides_is_an_overlap() {
         bat.workspace(&id)["overlaps"].as_array().is_some_and(|o| !o.is_empty())
     });
     let expected = json!([{
-        "path": "src/a.rs", "worktree": "cart-demo",
+        "path": "src/a.rs", "worktree": "cart-demo", "repo": bat.workspace(&id)["repos"][0]["id"],
         "members": [{ "id": saraa.me().hex(), "name": "Saraa", "branch": "feat-y" }]
     }]);
     assert_eq!(bat.workspace(&id)["overlaps"], expected);
@@ -1064,7 +1130,7 @@ fn ask_for(asker: &Computer, owner: &Computer, workspace: &str, sid: &str) -> Fe
         t: "fetch".into(),
         w: workspace.into(),
         sid: sid.into(),
-        have: Vec::new(),
+        ..Fetch::default()
     };
     let mut stream = asker.team.link().open_stream(&owner.me(), &header).unwrap();
     let answer = stream.reader.read_frame().unwrap().unwrap();
@@ -1237,7 +1303,7 @@ fn a_shared_branch_is_fetched_into_a_ref_of_its_own_and_nothing_else_leaves() {
 }
 
 #[test]
-fn one_transfer_at_a_time() {
+fn one_branch_comes_at_a_time_and_three_leave() {
     let (bat, saraa, id, _, saraa_root) = pair();
     branch(&saraa_root, "feat-x", "price.rs");
     saraa
@@ -1247,17 +1313,25 @@ fn one_transfer_at_a_time() {
     let sid = bat.workspace(&id)["shared"][0]["id"].as_str().unwrap().to_string();
     let raw = saraa.team.inner.state().spaces[&id].shared[0].sid.clone();
     let fetch = format!("team/workspaces/{id}/shared/{sid}/fetch");
-    // Something is on its way on each computer.
-    use std::sync::atomic::Ordering::SeqCst;
-    saraa.team.inner.busy.store(true, SeqCst);
+    // Two branches leave Saraa's computer and one comes: there is a place for one more.
+    let (hers, his) = (&saraa.team.inner, &bat.team.inner);
+    hers.busy.store(true, SeqCst);
+    hers.serving.store(2, SeqCst);
+    assert!(ask_for(&bat, &saraa, &id, &raw).ok);
+    wait("the place is free again", || hers.serving.load(SeqCst) == 2);
+    hers.serving.store(3, SeqCst);
     assert_eq!(ask_for(&bat, &saraa, &id, &raw).why.as_deref(), Some("busy"));
-    saraa.team.inner.busy.store(false, SeqCst);
-    bat.team.inner.busy.store(true, SeqCst);
+    assert_eq!(hers.serving.load(SeqCst), 3, "a refusal takes no place");
+    hers.busy.store(false, SeqCst);
+    hers.serving.store(0, SeqCst);
+    // What leaves Bat's computer does not keep him from fetching. Another fetch does.
+    his.serving.store(3, SeqCst);
+    his.busy.store(true, SeqCst);
     assert!(bat.refused(&fetch, json!({})).contains("Another branch is on its way"));
-    bat.team.inner.busy.store(false, SeqCst);
+    his.busy.store(false, SeqCst);
     bat.post(&fetch, json!({})).unwrap();
     wait("the fetch", || bat.workspace(&id)["shared"][0]["fetched"].is_object());
-    assert!(!bat.team.inner.busy.load(SeqCst) && !saraa.team.inner.busy.load(SeqCst));
+    assert!(!his.busy.load(SeqCst) && hers.serving.load(SeqCst) == 0);
 }
 
 #[test]
@@ -1463,7 +1537,7 @@ fn the_switch_binds_and_frees_the_port_and_choices_are_checked() {
         (&json!(false), &json!(false), &json!(8788))
     );
     assert_eq!(team["address"], Value::Null);
-    assert_eq!(bat.team.status(), json!({ "on": false, "online": 0 }));
+    assert_eq!(bat.team.status(), status(false, 0, 0));
     assert!(team["addresses"]
         .as_array()
         .unwrap()
@@ -1673,10 +1747,10 @@ fn every_route_of_the_local_api_answers_with_its_fields() {
     );
     // POST invite, POST invite/close
     let invite = bat.post(&format!("{ws}/invite"), json!({})).unwrap();
-    has(&invite, &["link", "code", "expires_at"]);
+    has(&invite, &["link", "code", "expires_at", "uses", "admit"]);
     assert!(invite["link"].as_str().unwrap().starts_with("argus-team:"));
     assert_eq!(invite["code"].as_str().unwrap().len(), 6);
-    has(&bat.get(&ws)["invite"], &["open", "expires_at"]);
+    has(&bat.get(&ws)["invite"], &["open", "expires_at", "uses_left", "admit"]);
     assert_eq!(
         bat.post(&format!("{ws}/invite/close"), json!({})).unwrap(),
         json!({ "ok": true })
@@ -1691,7 +1765,7 @@ fn every_route_of_the_local_api_answers_with_its_fields() {
     has(&join["join"], &["id", "state", "why"]);
     has(
         &saraa.get("team")["joining"][0],
-        &["id", "workspace_name", "host", "state", "why"],
+        &["id", "workspace_name", "host", "reached", "state", "why"],
     );
     assert_eq!(saraa.get("team")["joining"][0]["host"], format!("127.0.0.1:{port}"));
     wait("the request", || !bat.get("team")["joins"][0].is_null());
@@ -1819,7 +1893,7 @@ fn every_route_of_the_local_api_answers_with_its_fields() {
         json!({ "ok": true })
     );
     has(&bat.post("team/identity/reset", json!({})).unwrap(), &TEAM);
-    has(&bat.team.status(), &["on", "online"]);
+    has(&bat.team.status(), &["on", "online", "joins"]);
     // Every time is an RFC 3339 text.
     assert!(
         invite["expires_at"].as_str().unwrap().ends_with('Z') && request["asked_at"].as_str().unwrap().contains('T')
@@ -1831,7 +1905,7 @@ fn nothing_of_a_post_a_name_or_a_code_is_in_what_the_types_print() {
     let (bat, saraa, id, _, _) = pair();
     saraa.say(&id, "A secret word: marmalade.");
     wait("the post", || bat.texts(&id).len() == 2);
-    let invite = bat.team.inner.invite(&id).unwrap();
+    let invite = bat.team.inner.invite(&id, &json!({})).unwrap();
     let shown = format!(
         "{invite:?} {:?} {:?}",
         bat.team.link().join_requests(),
@@ -1842,22 +1916,27 @@ fn nothing_of_a_post_a_name_or_a_code_is_in_what_the_types_print() {
         "{shown}"
     );
     // The crate writes to a log in one place, with texts that are fixed.
-    for file in [
-        "act.rs",
-        "api.rs",
-        "team.rs",
-        "transfer.rs",
-        "fence.rs",
-        "records.rs",
-        "repo.rs",
-        "proto.rs",
-    ] {
-        let path = format!("{}/src/{file}", env!("CARGO_MANIFEST_DIR"));
-        let source = std::fs::read_to_string(path).unwrap();
-        let prints = source.matches("println!").count() + source.matches("dbg!").count();
-        let allowed = usize::from(file == "team.rs");
-        assert_eq!(prints, allowed, "{file} prints");
+    let mut folders = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    let mut read = 0;
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            let file = path.file_name().unwrap().to_string_lossy().into_owned();
+            if file == "tests" || file == "tests.rs" || file.starts_with("tests_") {
+                continue;
+            }
+            if path.is_dir() {
+                folders.push(path);
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            let prints = source.matches("println!").count() + source.matches("dbg!").count();
+            let allowed = usize::from(file == "team.rs");
+            assert_eq!(prints, allowed, "{} prints", path.display());
+            read += 1;
+        }
     }
+    assert!(read > 20, "{read} files were read");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1882,6 +1961,35 @@ fn the_name_of_a_file_git_does_not_track_stays_on_this_computer() {
     let trees = crate::repo::worktrees_of(&project);
     assert!(trees[0].changed_files.is_empty());
     assert_eq!((trees[0].changed_count, trees[0].dirty), (1, true));
+}
+
+#[test]
+fn a_worktree_that_leads_to_another_folder_of_the_user_is_not_told() {
+    let bat = Computer::new("Mac of Bat");
+    let root = bat.project();
+    let (copy, diary) = (bat.dir.path().join("copy"), bat.dir.path().join("diary"));
+    git(&root, &["worktree", "add", "-q", "-b", "fix", copy.to_str().unwrap()]);
+    git(
+        bat.dir.path(),
+        &["init", "-q", "-b", "private-things", diary.to_str().unwrap()],
+    );
+    std::fs::write(diary.join("monday.txt"), "one\n").unwrap();
+    git(&diary, &["add", "."]);
+    git(&diary, &["commit", "-q", "-m", "First"]);
+    let project = || {
+        let mut project = bat.daemon.projects()[0].clone();
+        project.worktrees = vec![root.clone(), copy.clone()];
+        project
+    };
+    let branches = || {
+        crate::repo::worktrees_of(&project())
+            .into_iter()
+            .map(|tree| tree.branch)
+    };
+    assert_eq!(branches().collect::<Vec<_>>(), ["main", "fix"]);
+    // Whoever works in the copy, an agent too, can write this file.
+    std::fs::write(copy.join(".git"), format!("gitdir: {}\n", diary.join(".git").display())).unwrap();
+    assert_eq!(branches().collect::<Vec<_>>(), ["main"]);
 }
 
 /// Posts of `author` written straight into the database, with the sequence numbers `seqs`
@@ -2035,6 +2143,7 @@ fn a_burst_of_late_posts_leaves_the_others_posts_in_a_full_channel() {
     let hello = Msg::Hello {
         w: id.clone(),
         heads: BTreeMap::from([(author.clone(), to)]),
+        v: 1,
     };
     link.send(&bat.me(), &hello).unwrap();
     for n in from..=to {
@@ -2136,6 +2245,7 @@ fn only_a_member_that_can_post_moves_this_computers_post_number_and_only_once() 
         let hello = Msg::Hello {
             w: id.clone(),
             heads: BTreeMap::from([(me.clone(), before + more)]),
+            v: 1,
         };
         from.team.link().send(&bat.me(), &hello).unwrap();
     };
@@ -2171,40 +2281,37 @@ fn only_a_member_that_can_post_moves_this_computers_post_number_and_only_once() 
 fn frames_over_the_limit_of_a_member_are_dropped() {
     let (bat, saraa, id, _, _) = pair();
     wait("the joined fact", || saraa.texts(&id).len() == 1);
-    // A program on the admin's link sends its list 400 times, each with another name.
-    let me = bat.me().hex();
-    let list = |n: u32| {
-        let all = bat.workspace(&id);
-        let members = all["members"].as_array().unwrap().iter();
-        let members = members.map(|m| json!({ "id": m["id"], "name": m["name"], "role": m["role"], "addresses": [] }));
-        let frame =
-            json!({ "t": "members", "w": id, "name": format!("name {n}"), "members": members.collect::<Vec<_>>() });
-        serde_json::from_value::<Msg>(frame).unwrap()
-    };
-    assert_eq!(saraa.workspace(&id)["admin"], me.as_str());
-    let frames: Vec<Msg> = (1..=400).map(list).collect();
+    // A program on the admin's link sends 600 rules. Each has the highest number that counts
+    // after the one before it. So the number that is reached says how many were taken in a row:
+    // after the first one that was dropped no other fits.
+    const STEP: u64 = 1_000_000;
+    let by = bat.me().hex();
     // They all wait at Saraa's computer before it looks at the first one.
+    let started = Instant::now();
     let busy = saraa.team.inner.state();
-    for frame in &frames {
-        bat.team.link().send(&saraa.me(), frame).unwrap();
+    for n in 1..=600 {
+        let rules = json!({ "t": "rules", "w": id, "paused": n % 2 == 1, "ver": n * STEP, "by": by, "at": 1 });
+        bat.team.link().send(&saraa.me(), &rules).unwrap();
     }
     std::thread::sleep(Duration::from_millis(1_000));
     drop(busy);
-    let name = || saraa.workspace(&id)["name"].as_str().unwrap().to_string();
-    wait("some of them arrived", || name().starts_with("name "));
+    let taken = || saraa.team.inner.state().spaces[&id].agents.rules.ver / STEP;
+    wait("some of them arrived", || taken() > 0);
     // Until nothing more comes.
-    let (mut last, mut since) = (name(), Instant::now());
+    let (mut last, mut since) = (taken(), Instant::now());
     while since.elapsed() < Duration::from_millis(1_500) {
         std::thread::sleep(Duration::from_millis(50));
-        let now = name();
+        let now = taken();
         if now != last {
             (last, since) = (now, Instant::now());
         }
     }
-    let taken: u32 = last.trim_start_matches("name ").parse().unwrap();
+    // On a busy computer it takes longer to store them, and places come free meanwhile. The
+    // computers told each other a few things before, which took places too.
+    let most = 220 + 20 * started.elapsed().as_secs();
     assert!(
-        (40..=150).contains(&taken),
-        "forty at once and twenty more in a second are taken, the rest is dropped: {last}"
+        (150..=most).contains(&last),
+        "two hundred at once and twenty more in a second are taken, the rest is dropped: {last}, not {most}"
     );
 }
 
@@ -2623,14 +2730,14 @@ fn an_asker_that_reads_a_little_now_and_then_does_not_hold_the_owner_for_ever() 
         t: "fetch".into(),
         w: id.clone(),
         sid: raw,
-        have: Vec::new(),
+        ..Fetch::default()
     };
     let mut stream = bat.team.link().open_stream(&saraa.me(), &header).unwrap();
     let answer: FetchAnswer = serde_json::from_value(stream.reader.read_frame().unwrap().unwrap()).unwrap();
     assert!(answer.ok && answer.bytes > 40 * 1024 * 1024, "{:?}", answer.why);
     let (mut got, mut part) = (0u64, vec![0u8; 16 * 1024]);
     let started = Instant::now();
-    while saraa.team.inner.busy.load(SeqCst) {
+    while saraa.team.inner.serving.load(SeqCst) > 0 {
         assert!(
             started.elapsed() < Duration::from_secs(20),
             "the owner still sends long after its time was over"
@@ -2708,4 +2815,741 @@ fn a_damaged_team_json_does_not_shut_the_settings_out() {
     let stored = crate::TeamConfig::load(&bat.daemon.data).unwrap();
     assert_eq!((stored.on, stored.port), (false, port));
     again.close();
+}
+
+// ---------------------------------------------------------------------------------------
+// Invites for a team, and the way back into a workspace
+// ---------------------------------------------------------------------------------------
+
+/// The admin's invite, with `terms` as the body of the call.
+fn invites(admin: &Computer, workspace: &str, terms: Value) -> Value {
+    let path = format!("team/workspaces/{workspace}/invite");
+    admin.post(&path, terms).unwrap()
+}
+
+/// `joiner` pastes the link of `invite` and types its code.
+fn pastes(joiner: &Computer, invite: &Value, name: &str, project: &str) -> Value {
+    let body = json!({ "link": invite["link"], "code": invite["code"], "name": name, "project_id": project });
+    joiner.post("team/join", body).unwrap()
+}
+
+/// The join `answer` tells of, as `GET team` lists it.
+fn join_now(joiner: &Computer, answer: &Value) -> Value {
+    let team = joiner.get("team");
+    let joining = team["joining"].as_array().unwrap();
+    let found = joining.iter().find(|join| join["id"] == answer["join"]["id"]);
+    found.cloned().unwrap_or(Value::Null)
+}
+
+fn both_are_there(a: &Computer, b: &Computer, workspace: &str) {
+    wait("both see each other", || {
+        let there = |c: &Computer| {
+            let all = c.get("team")["workspaces"].as_array().unwrap().clone();
+            all.iter().any(|w| w["id"] == workspace)
+        };
+        there(a) && there(b) && a.sees(workspace, b) == "online" && b.sees(workspace, a) == "online"
+    });
+}
+
+/// Members that no computer stands behind, so that so many places are taken.
+fn takes_places(admin: &Computer, workspace: &str, count: u8) {
+    let mut st = admin.team.inner.state();
+    let space = st.spaces.get_mut(workspace).unwrap();
+    for n in 0..count {
+        let id = Fingerprint::from_bytes([100 + n; 32]);
+        let member = MemberRec {
+            id: id.hex(),
+            name: format!("Member {n}"),
+            role: "viewer".to_string(),
+            ..MemberRec::default()
+        };
+        space.members.insert(id, member);
+    }
+}
+
+#[test]
+fn a_member_that_was_taken_off_or_left_comes_back_with_a_fresh_link() {
+    let (bat, saraa, id, _, root) = pair();
+    saraa.say(&id, "The total is rounded now.");
+    branch(&root, "argus/7-round", "round.rs");
+    let share = format!("team/workspaces/{id}/share");
+    saraa.post(&share, json!({ "branch": "argus/7-round" })).unwrap();
+    wait("the offer and the posts", || {
+        bat.workspace(&id)["shared"][0].is_object() && bat.texts(&id).len() == 3
+    });
+    let off = format!("team/workspaces/{id}/members/{}", saraa.me().hex());
+    bat.post(&off, json!({ "remove": true })).unwrap();
+    wait("Saraa's computer knows", || saraa.workspace(&id)["removed"] == true);
+    let last = saraa.workspace(&id)["last_seq"].as_i64().unwrap();
+
+    // The workspace is still on her computer, to read. A fresh link brings it back.
+    joins(&bat, &saraa, &id, "Saraa", "participant");
+    let back = saraa.workspace(&id);
+    assert_eq!(
+        (&back["removed"], &back["role"]),
+        (&json!(false), &json!("participant"))
+    );
+    assert_eq!(saraa.get("team")["workspaces"].as_array().unwrap().len(), 1);
+    assert!(back["last_seq"].as_i64().unwrap() >= last, "the numbers go on");
+    let texts = saraa.texts(&id);
+    assert!(texts.contains(&"The total is rounded now.".to_string()), "{texts:?}");
+    // Her posts go on behind the ones the others know, so they are taken.
+    saraa.say(&id, "Back again.");
+    wait("her next post", || {
+        bat.texts(&id).last().is_some_and(|t| t == "Back again.")
+    });
+    // What she offered then is not on offer again until she shares it.
+    assert_eq!(
+        (&saraa.workspace(&id)["shared"], &bat.workspace(&id)["shared"]),
+        (&json!([]), &json!([]))
+    );
+    let stored = Rows(saraa.daemon.store());
+    assert_eq!(stored.workspaces().unwrap().len(), 1);
+    assert!(!stored.workspaces().unwrap()[0].removed);
+    assert!(stored.shared(&id).unwrap().is_empty());
+
+    // The same after she left by herself.
+    saraa.post(&format!("team/workspaces/{id}/leave"), json!({})).unwrap();
+    wait("the admin's list", || bat.member(&bat.workspace(&id), &saraa).is_null());
+    joins(&bat, &saraa, &id, "Saraa", "participant");
+    wait("she has what the others wrote", || !saraa.texts(&id).is_empty());
+    saraa.say(&id, "And once more.");
+    wait("her post", || {
+        bat.texts(&id).last().is_some_and(|t| t == "And once more.")
+    });
+}
+
+#[test]
+fn a_goodbye_that_was_not_told_yet_does_not_end_the_next_membership() {
+    let (bat, saraa, id, _, _) = pair();
+    // The admin is away while Saraa leaves: he is to be told when he is back.
+    let text = invites(&bat, &id, json!({}))["link"].as_str().unwrap().to_string();
+    bat.switch(false);
+    let connected = || saraa.team.link().status().peers.iter().any(|peer| peer.connected);
+    wait("Saraa's computer lost him", || !connected());
+    saraa.post(&format!("team/workspaces/{id}/leave"), json!({})).unwrap();
+    // She asks for the workspace again before that: the goodbye is not to be told any more.
+    pastes(&saraa, &json!({ "link": text, "code": "ABC123" }), "Saraa", PROJECT);
+    assert!(!saraa.team.inner.state().drop_farewell(&id), "no goodbye waits");
+    bat.switch(true);
+    never("he is told goodbye", || {
+        bat.member(&bat.workspace(&id), &saraa).is_null()
+    });
+    // His list still has her when he lets her in again.
+    asks_and_is_admitted(&bat, &saraa, &id, "Saraa", "participant", PROJECT);
+    both_are_there(&bat, &saraa, &id);
+    never("the old goodbye takes her off the list", || {
+        bat.member(&bat.workspace(&id), &saraa).is_null() || saraa.workspace(&id)["removed"] == true
+    });
+}
+
+#[test]
+fn the_same_link_lets_a_computer_in_after_the_wrong_project() {
+    let (bat, root, id) = admin();
+    let saraa = Computer::on("Saraa");
+    saraa.clone_of(&root);
+    saraa.second_project("p_pay", "pay-demo", None);
+    let invite = invites(&bat, &id, json!({ "uses": 2, "admit": "participant" }));
+
+    let first = pastes(&saraa, &invite, "Saraa", "p_pay");
+    wait("the wrong project is refused", || {
+        join_now(&saraa, &first)["state"] == "failed"
+    });
+    let why = join_now(&saraa, &first)["why"].as_str().unwrap().to_string();
+    assert!(why.contains("not a copy of the workspace's repository"), "{why}");
+    wait("the admin's list is without her", || {
+        bat.workspace(&id)["members"].as_array().unwrap().len() == 1
+    });
+
+    // The old "joined" is not told again: she is let in anew. It uses up no other place.
+    let second = pastes(&saraa, &invite, "Saraa", PROJECT);
+    assert_eq!(second["join"]["state"], "waiting");
+    both_are_there(&bat, &saraa, &id);
+    assert_eq!(bat.workspace(&id)["invite"]["uses_left"], 1);
+}
+
+#[test]
+fn the_link_of_a_workspace_one_is_in_takes_over_the_hosts_new_address() {
+    // Nobody answers at an old address: that is known sooner here.
+    let mut options = fast();
+    options.link.dial_time = Duration::from_millis(700);
+    let (bat, root, id) = admin_with(options.clone());
+    let saraa = Computer::with("Saraa", options);
+    saraa.switch(true);
+    saraa.clone_of(&root);
+    joins(&bat, &saraa, &id, "Saraa", "participant");
+    // A computer that moves. The port stands for the address of another network.
+    let moves = |computer: &Computer| {
+        let body = json!({ "on": true, "address": "127.0.0.1", "port": free_port(), "device_name": computer.name });
+        assert_eq!(computer.post("team", body).unwrap()["listening"], true);
+        format!("127.0.0.1:{}", computer.port())
+    };
+    // Both move, and neither can tell the other.
+    bat.switch(false);
+    saraa.switch(false);
+    let at = moves(&bat);
+    moves(&saraa);
+    never("they find each other by themselves", || {
+        saraa.sees(&id, &bat) == "online"
+    });
+
+    // The link alone brings them together. No code is needed, and nobody is asked.
+    let invite = invites(&bat, &id, json!({}));
+    let body = json!({ "link": invite["link"], "code": "", "name": "", "project_id": "" });
+    let answer = saraa.post("team/join", body).unwrap();
+    assert_eq!(answer["join"], json!({ "id": "", "state": "joined", "why": null }));
+    assert_eq!(answer["workspace"], id.as_str());
+    assert_eq!(
+        answer["notice"],
+        format!("You are in this workspace already. Argus now looks for Mac of Bat at {at}.")
+    );
+    both_are_there(&bat, &saraa, &id);
+    assert_eq!(
+        bat.workspace(&id)["invite"]["uses_left"],
+        1,
+        "the invite is not used up"
+    );
+    assert_eq!(bat.get("team")["joins"], json!([]));
+    let joining = saraa.get("team")["joining"].as_array().unwrap().len();
+    assert_eq!(joining, 1, "only the join of then");
+    let again = pastes(&saraa, &invite, "Saraa", PROJECT);
+    assert_eq!(
+        again["notice"],
+        "You are in this workspace already, and Mac of Bat is connected."
+    );
+
+    // With the link off the address is kept for later. The one before stays behind it: a
+    // pasted link can be an old one too.
+    bat.switch(false);
+    saraa.switch(false);
+    let next = moves(&bat);
+    let answer = pastes(&saraa, &invites(&bat, &id, json!({})), "Saraa", PROJECT);
+    assert_eq!(
+        answer["notice"],
+        format!(
+            "You are in this workspace already. Argus looks for Mac of Bat at {next} as soon as the team link is on."
+        )
+    );
+    let stored = Rows(saraa.daemon.store()).members(&id).unwrap();
+    let host = stored.iter().find(|member| member.role == "admin").unwrap();
+    assert_eq!((&host.addresses, &host.seen), (&vec![next, at], &None));
+    moves(&saraa);
+    both_are_there(&bat, &saraa, &id);
+
+    // The host's own link, and a link of somebody who is not the admin of this workspace.
+    let body = |link: &str| json!({ "link": link, "code": "ABC123", "name": "Bat", "project_id": PROJECT });
+    let text = invite["link"].as_str().unwrap();
+    assert!(bat.refused("team/join", body(text)).contains("made on this computer"));
+    let mut other = crate::InviteLink::parse(text).unwrap();
+    other.fingerprint = Fingerprint::from_bytes([9; 32]);
+    let why = saraa.refused("team/join", body(&other.to_text()));
+    assert!(why.contains("in that workspace already"), "{why}");
+}
+
+#[test]
+fn the_status_counts_who_waits_for_the_click_and_a_join_says_whether_it_found_the_host() {
+    let (bat, root, id) = admin();
+    let saraa = Computer::on("Saraa");
+    saraa.clone_of(&root);
+    let invite = invites(&bat, &id, json!({}));
+
+    // A port at which nobody answers: the host is still looked for.
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut nowhere = crate::InviteLink::parse(invite["link"].as_str().unwrap()).unwrap();
+    nowhere.port = silent.local_addr().unwrap().port();
+    let lost = json!({ "link": nowhere.to_text(), "code": invite["code"] });
+    let lost = pastes(&saraa, &lost, "Saraa", PROJECT);
+    assert_eq!(join_now(&saraa, &lost)["reached"], false);
+
+    assert_eq!(bat.team.status()["joins"], 0);
+    let join = pastes(&saraa, &invite, "Saraa", PROJECT);
+    wait("the request is counted", || bat.team.status()["joins"] == 1);
+    wait("the host was reached", || {
+        let join = join_now(&saraa, &join);
+        join["reached"] == true && join["state"] == "waiting"
+    });
+    assert_eq!(join_now(&saraa, &lost)["reached"], false, "each join has its own");
+    assert_eq!(saraa.team.status()["joins"], 0, "it waits there and not here");
+    let request = bat.get("team")["joins"][0]["id"].as_str().unwrap().to_string();
+    bat.post(&format!("team/joins/{request}"), json!({ "admit": false }))
+        .unwrap();
+    assert_eq!(bat.team.status()["joins"], 0);
+}
+
+#[test]
+fn an_invite_for_a_team_lets_people_in_without_a_click() {
+    let (bat, root, id) = admin();
+    let invite = invites(&bat, &id, json!({ "uses": 2, "minutes": 60, "admit": "participant" }));
+    assert_eq!((&invite["uses"], &invite["admit"]), (&json!(2), &json!("participant")));
+    let stands = |left: u32| {
+        json!({
+            "open": true, "expires_at": invite["expires_at"], "uses": 2, "uses_left": left, "used": 2 - left,
+            "admit": "participant"
+        })
+    };
+    assert_eq!(bat.workspace(&id)["invite"], stands(2));
+
+    let mut came = Vec::new();
+    for name in ["Saraa", "Tomo"] {
+        let computer = Computer::on(name);
+        computer.clone_of(&root);
+        pastes(&computer, &invite, name, PROJECT);
+        both_are_there(&bat, &computer, &id);
+        assert_eq!(bat.member(&bat.workspace(&id), &computer)["role"], "participant");
+        assert_eq!(computer.workspace(&id)["role"], "participant");
+        came.push(computer);
+        let left = 2 - came.len() as u32;
+        let invite = bat.workspace(&id)["invite"].clone();
+        assert_eq!(
+            invite,
+            if left == 0 { Value::Null } else { stands(left) },
+            "after {name}"
+        );
+    }
+    // The channel says who came, as after the click.
+    assert_eq!(
+        bat.texts(&id),
+        ["Saraa joined as a participant.", "Tomo joined as a participant."]
+    );
+    // The link is used up. Nothing waited for the admin at any time.
+    let third = Computer::on("Mac mini");
+    third.clone_of(&root);
+    let late = pastes(&third, &invite, "Mac mini", PROJECT);
+    wait("the third is not let in", || {
+        join_now(&third, &late)["state"] == "failed"
+    });
+    let why = join_now(&third, &late)["why"].as_str().unwrap().to_string();
+    assert!(why.contains("did not accept this link"), "{why}");
+    assert_eq!(bat.workspace(&id)["members"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn taking_a_member_off_ends_the_open_invite() {
+    let (bat, saraa, id, _, _) = pair();
+    // She knows the link and the code of the team.
+    let invite = invites(&bat, &id, json!({ "uses": 5, "minutes": 60, "admit": "participant" }));
+    let off = format!("team/workspaces/{id}/members/{}", saraa.me().hex());
+    let after = bat.post(&off, json!({ "remove": true })).unwrap();
+    assert_eq!(after["invite"], Value::Null);
+    wait("Saraa's computer knows", || saraa.workspace(&id)["removed"] == true);
+    let back = pastes(&saraa, &invite, "Saraa", PROJECT);
+    wait("she does not come back with it", || {
+        join_now(&saraa, &back)["state"] == "failed"
+    });
+    assert!(bat.member(&bat.workspace(&id), &saraa).is_null());
+}
+
+#[test]
+fn a_full_workspace_answers_a_team_invite_at_once() {
+    let (bat, root, id) = admin();
+    let invite = invites(&bat, &id, json!({ "uses": 11, "admit": "viewer" }));
+    assert_eq!(invite["uses"], 11);
+    // Somebody else took the places meanwhile.
+    takes_places(&bat, &id, 11);
+    let saraa = Computer::on("Saraa");
+    saraa.clone_of(&root);
+    let join = pastes(&saraa, &invite, "Saraa", PROJECT);
+    wait("she hears that there is no place", || {
+        join_now(&saraa, &join)["state"] == "refused"
+    });
+    assert_eq!(bat.team.status()["joins"], 0);
+}
+
+#[test]
+fn what_an_invite_is_asked_for_is_checked() {
+    let (bat, _, id) = admin();
+    let path = format!("team/workspaces/{id}/invite");
+    // Without a body: one person, ten minutes, and the admin lets them in.
+    let plain = bat.post(&path, Value::Null).unwrap();
+    assert_eq!((&plain["uses"], &plain["admit"]), (&json!(1), &Value::Null));
+    let minutes = |invite: &Value| {
+        let end = crate::text::rfc3339(bat.daemon.now() + 60);
+        assert!(invite["expires_at"].as_str().unwrap() > end.as_str(), "{invite}");
+        let link = bat.team.link().invite(&id).unwrap();
+        let left = link.expires_at.duration_since(SystemTime::now()).unwrap();
+        (left.as_secs() + 30) / 60
+    };
+    assert_eq!(minutes(&plain), 10);
+    let nulls = json!({ "uses": null, "minutes": null, "admit": null });
+    assert_eq!(invites(&bat, &id, nulls)["uses"], 1);
+    let day = invites(&bat, &id, json!({ "uses": 11, "minutes": 1440 }));
+    assert_eq!((minutes(&day), &day["uses"]), (1_440, &json!(11)));
+
+    for (body, why) in [
+        (json!({ "uses": 0 }), "1 to 11 computers"),
+        (json!({ "uses": 12 }), "1 to 11 computers"),
+        (json!({ "uses": "2" }), "1 to 11 computers"),
+        (json!({ "minutes": 9 }), "10 minutes to 24 hours"),
+        (json!({ "minutes": 1441 }), "10 minutes to 24 hours"),
+        (json!({ "minutes": -5 }), "10 minutes to 24 hours"),
+        (json!({ "admit": "admin" }), "viewer or participant"),
+        (json!({ "admit": true }), "viewer or participant"),
+    ] {
+        let said = bat.refused(&path, body.clone());
+        assert!(said.contains(why), "{body}: {said}");
+    }
+    // A refused call leaves the open invite as it is.
+    assert_eq!(bat.workspace(&id)["invite"]["uses_left"], 11);
+
+    // Not for more computers than there are places.
+    takes_places(&bat, &id, 9);
+    assert_eq!(invites(&bat, &id, json!({ "uses": 8 }))["uses"], 2);
+    takes_places(&bat, &id, 11);
+    assert!(bat.refused(&path, json!({})).contains("at most 12 members"));
+}
+
+// ---------------------------------------------------------------------------------------
+// Messages that are too large for one frame
+// ---------------------------------------------------------------------------------------
+
+/// `trees` worktrees with `files` changed files each.
+fn many_changes(trees: usize, files: usize) -> Local {
+    let tree = |n: usize| Worktree {
+        name: format!("cart-demo-{n}"),
+        branch: format!("argus/{n}-prices"),
+        head: "a".repeat(40),
+        dirty: true,
+        changed_files: (0..files)
+            .map(|f| format!("services/prices/src/rounding/rules_of_country_{n:02}/file_{f:03}.rs"))
+            .collect(),
+        changed_count: files,
+        ..Worktree::default()
+    };
+    Local {
+        worktrees: (0..trees).map(tree).collect(),
+        running: Vec::new(),
+    }
+}
+
+#[test]
+fn a_state_that_is_too_large_for_one_message_is_told_with_fewer_names() {
+    let (bat, saraa, id, _, _) = pair();
+    let large = many_changes(32, 200);
+    assert!(serde_json::to_vec(&large).unwrap().len() > crate::wire::MAX_FRAME);
+    bat.daemon.local.lock().unwrap().insert(PROJECT.to_string(), large);
+    let mut told = Vec::new();
+    wait("the state of 32 worktrees arrives", || {
+        let all = saraa.workspace(&id);
+        told = saraa.member(&all, &bat)["worktrees"].as_array().unwrap().clone();
+        told.len() == 32
+    });
+    for tree in &told {
+        let names = tree["changed_files"].as_array().unwrap().len();
+        // Fewer names, as many as there is room for, and the true number of files.
+        assert!((90..200).contains(&names), "{names} names");
+        assert_eq!(tree["changed_count"], 200);
+    }
+    // Every worktree still counts when two change the same file.
+    let last = "services/prices/src/rounding/rules_of_country_31/file_000.rs";
+    saraa.works_on("feat-y", &[last], Vec::new());
+    wait("the overlap", || saraa.workspace(&id)["overlaps"][0]["path"] == last);
+
+    // What fits is told in full.
+    let small = many_changes(2, 150);
+    bat.daemon.local.lock().unwrap().insert(PROJECT.to_string(), small);
+    wait("a smaller state", || {
+        let all = saraa.workspace(&id);
+        let trees = saraa.member(&all, &bat)["worktrees"].as_array().unwrap().clone();
+        trees.len() == 2
+            && trees
+                .iter()
+                .all(|t| t["changed_files"].as_array().unwrap().len() == 150)
+    });
+}
+
+#[test]
+fn a_list_of_offers_that_is_too_long_is_told_without_the_oldest() {
+    let (bat, _, id) = admin();
+    let mut st = bat.team.inner.state();
+    let space = st.spaces.get_mut(&id).unwrap();
+    let offer = |n: usize| SharedRec {
+        sid: format!("{n:016x}"),
+        member: bat.me().hex(),
+        branch: format!("argus/{n}-prices"),
+        head: "a".repeat(40),
+        shared_at: n as i64,
+        ..SharedRec::default()
+    };
+    let told = |space: &Space| {
+        let msg = Inner::shares_msg(space);
+        assert!(crate::wire::encode(&msg).is_ok(), "it fits one frame");
+        let Msg::Shares { list, .. } = msg else {
+            panic!("a list of offers")
+        };
+        let times: Vec<i64> = list.iter().map(|shared| shared.shared_at).collect();
+        times
+    };
+    space.shared = (0..50).map(offer).collect();
+    assert_eq!(told(space).len(), 50, "as many as one member may share");
+    space.shared = (0..5_000).map(offer).collect();
+    let times = told(space);
+    assert!((1_000..5_000).contains(&times.len()), "{}", times.len());
+    let newest: Vec<i64> = (0..5_000).rev().take(times.len()).collect();
+    assert_eq!(times, newest);
+}
+
+// ---------------------------------------------------------------------------------------
+// Several transfers at a time, and bundles that take long to write
+// ---------------------------------------------------------------------------------------
+
+/// Bat (admin) and Saraa with a branch she shares, on computers with these options. Returns
+/// the workspace, the offer's own id and the path that fetches it.
+fn with_an_offer(bat_has: TeamOptions, saraa_has: TeamOptions) -> (Computer, Computer, String, String, String) {
+    let (bat, root, id) = admin_with(bat_has);
+    let saraa = Computer::with("Saraa", saraa_has);
+    saraa.switch(true);
+    let saraa_root = saraa.clone_of(&root);
+    joins(&bat, &saraa, &id, "Saraa", "participant");
+    branch(&saraa_root, "feat-x", "price.rs");
+    let share = format!("team/workspaces/{id}/share");
+    let shared = saraa.post(&share, json!({ "branch": "feat-x" })).unwrap();
+    wait("the offer", || bat.workspace(&id)["shared"][0].is_object());
+    let sid = saraa.team.inner.state().spaces[&id].shared[0].sid.clone();
+    let shared = shared["shared"]["id"].as_str().unwrap();
+    let fetch = format!("team/workspaces/{id}/shared/{shared}/fetch");
+    (bat, saraa, id, sid, fetch)
+}
+
+#[test]
+fn an_owner_that_is_busy_is_asked_again_by_itself() {
+    let mut slow = fast();
+    slow.pace.slow_bundle = Duration::from_millis(900);
+    // The places are free again long before the last question.
+    let mut patient = fast();
+    patient.pace.retry = Duration::from_secs(1);
+    let (bat, saraa, id, sid, fetch) = with_an_offer(patient, slow);
+    let transfer = || bat.workspace(&id)["shared"][0]["transfer"].clone();
+    // Three branches leave her computer at the same time.
+    let all_ok = std::thread::scope(|scope| {
+        let ask = || ask_for(&bat, &saraa, &id, &sid).ok;
+        let asked: Vec<_> = (0..3).map(|_| scope.spawn(ask)).collect();
+        wait("all places are taken", || saraa.team.inner.serving.load(SeqCst) == 3);
+        // The fourth waits for a place, and the person sees that it goes on.
+        bat.post(&fetch, json!({})).unwrap();
+        assert_eq!(transfer()["state"], "fetching");
+        asked.into_iter().all(|asked| asked.join().unwrap())
+    });
+    assert!(all_ok, "three at a time");
+    wait("the fetch goes through by itself", || {
+        bat.workspace(&id)["shared"][0]["fetched"].is_object()
+    });
+
+    // An owner that stays busy: after the first question and three more it is said.
+    saraa.team.inner.serving.store(3, SeqCst);
+    let started = Instant::now();
+    bat.post(&fetch, json!({})).unwrap();
+    wait("it is given up", || transfer()["state"] == "failed");
+    let why = transfer()["why"].as_str().unwrap().to_string();
+    assert!(why.contains("busy with other branches"), "{why}");
+    assert!(started.elapsed() >= Duration::from_secs(3), "three waits");
+    assert!(!bat.team.inner.busy.load(SeqCst));
+    saraa.team.inner.serving.store(0, SeqCst);
+}
+
+#[test]
+fn two_members_fetch_from_each_other_at_the_same_time() {
+    let mut options = fast();
+    options.pace.slow_bundle = Duration::from_millis(700);
+    // An owner that said "busy" would not be asked again before the test is over.
+    options.pace.retry = Duration::from_secs(60);
+    let (bat, saraa, id, _, fetch) = with_an_offer(options.clone(), options);
+    branch(&bat.dir.path().join("cart-demo"), "feat-y", "tax.rs");
+    let share = format!("team/workspaces/{id}/share");
+    let his = bat.post(&share, json!({ "branch": "feat-y" })).unwrap()["shared"]["id"].clone();
+    let offer = |computer: &Computer, mine: bool| {
+        let all = computer.workspace(&id)["shared"].as_array().unwrap().clone();
+        all.into_iter()
+            .find(|shared| shared["mine"] == mine)
+            .unwrap_or(Value::Null)
+    };
+    wait("his offer", || offer(&saraa, false).is_object());
+    bat.post(&fetch, json!({})).unwrap();
+    let path = format!("team/workspaces/{id}/shared/{}/fetch", his.as_str().unwrap());
+    saraa.post(&path, json!({})).unwrap();
+    wait("both have the other's branch", || {
+        offer(&bat, false)["fetched"].is_object() && offer(&saraa, false)["fetched"].is_object()
+    });
+}
+
+#[test]
+fn an_owner_that_writes_a_bundle_for_long_says_so_to_those_who_know_the_word() {
+    let mut slow = fast();
+    slow.pace.slow_bundle = Duration::from_millis(2_400);
+    slow.pace.wait = Duration::from_millis(200);
+    // The asker gives a stream up that brings nothing for a while.
+    let mut hasty = fast();
+    hasty.link.stall = Duration::from_millis(1_500);
+    let (bat, saraa, id, sid, fetch) = with_an_offer(hasty, slow);
+
+    // An asker that does not say that it can wait gets no word it does not know, and in
+    // that silence it gives the stream up.
+    let ask = |header: &Value| {
+        let mut stream = bat.team.link().open_stream(&saraa.me(), header).unwrap();
+        stream.reader.read_frame()
+    };
+    let old = json!({ "t": "fetch", "w": id, "sid": sid, "have": [] });
+    assert!(ask(&old).is_err(), "no byte came for that long");
+    let mut able = old.clone();
+    able["wait"] = json!(true);
+    assert_eq!(ask(&able).unwrap(), Some(json!({ "t": "wait" })));
+
+    // The product's own times: the word comes well inside the minute after which a stream
+    // that stands still is given up.
+    let (pace, link) = (Pace::default(), crate::Options::default());
+    assert!(pace.wait <= Duration::from_secs(20) && pace.wait * 3 <= link.stall);
+
+    // The person's own click asks in the later way and gets the branch.
+    wait("the places are free again", || {
+        saraa.team.inner.serving.load(SeqCst) == 0
+    });
+    bat.post(&fetch, json!({})).unwrap();
+    wait("the slow bundle arrives", || {
+        let shared = bat.workspace(&id)["shared"][0].clone();
+        assert_ne!(shared["transfer"]["state"], "failed", "{shared}");
+        shared["fetched"].is_object()
+    });
+}
+
+/// The first frame of a stream that asks for a branch, as a program reads it that does not
+/// know the later fields.
+#[derive(Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(default)]
+struct EarlierFetch {
+    t: String,
+    w: String,
+    sid: String,
+    have: Vec<String>,
+}
+
+#[test]
+fn an_earlier_program_understands_the_question_and_its_own_is_understood() {
+    let ask = Fetch {
+        t: "fetch".into(),
+        w: "w_1".into(),
+        sid: "0123456789abcdef".into(),
+        have: vec!["a".repeat(40)],
+        wait: true,
+    };
+    let sent = serde_json::to_value(&ask).unwrap();
+    let read: EarlierFetch = serde_json::from_value(sent).unwrap();
+    assert_eq!(
+        (&read.t, &read.w, &read.sid, &read.have),
+        (&ask.t, &ask.w, &ask.sid, &ask.have)
+    );
+    let earlier = json!({ "t": "fetch", "w": "w_1", "sid": "0123456789abcdef", "have": [] });
+    let read: Fetch = serde_json::from_value(earlier).unwrap();
+    assert!(!read.wait, "it gets the answer and nothing before it");
+}
+
+#[test]
+fn a_branch_that_is_taken_back_while_git_writes_it_does_not_leave() {
+    let mut slow = fast();
+    slow.pace.slow_bundle = Duration::from_millis(1_200);
+    let (bat, saraa, id, sid, _) = with_an_offer(fast(), slow);
+    let answer = std::thread::scope(|scope| {
+        let asked = scope.spawn(|| ask_for(&bat, &saraa, &id, &sid));
+        wait("she writes the bundle", || saraa.team.inner.serving.load(SeqCst) == 1);
+        // Meanwhile she takes the offer back.
+        saraa.team.inner.state().spaces.get_mut(&id).unwrap().shared.clear();
+        asked.join().unwrap()
+    });
+    assert_eq!((answer.ok, answer.why.as_deref()), (false, Some("not_shared")));
+    wait("the place is free again", || saraa.team.inner.serving.load(SeqCst) == 0);
+    let tmp = saraa.daemon.data.join(crate::identity::FOLDER).join("tmp");
+    assert_eq!(std::fs::read_dir(tmp).unwrap().count(), 0, "no bundle is left behind");
+}
+
+// ---------------------------------------------------------------------------------------
+// A member that was taken off the list while its computer was away
+// ---------------------------------------------------------------------------------------
+
+/// Bat takes Saraa off the list while her link is off: nobody can tell her.
+fn takes_off_while_away(bat: &Computer, saraa: &Computer, workspace: &str) {
+    saraa.switch(false);
+    wait("she is away", || bat.sees(workspace, saraa) != "online");
+    let path = format!("team/workspaces/{workspace}/members/{}", saraa.me().hex());
+    bat.post(&path, json!({ "remove": true })).unwrap();
+}
+
+#[test]
+fn a_member_that_was_taken_off_while_it_was_away_is_let_in_by_the_link() {
+    let (bat, saraa, id, _, _) = pair();
+    saraa.say(&id, "Before.");
+    wait("Bat has it", || bat.texts(&id).contains(&"Before.".to_string()));
+    takes_off_while_away(&bat, &saraa, &id);
+    saraa.switch(true);
+    // Her computer dials him, hears that he does not know it, and keeps the workspace.
+    wait("her computer hears it", || {
+        !saraa.team.inner.state().spaces[&id].is_in()
+    });
+    assert_eq!(saraa.workspace(&id)["removed"], false);
+    assert!(saraa.texts(&id).contains(&"Before.".to_string()));
+
+    // Its dials go on while an invite is open. They are no wrong tries: more of them than
+    // lock an address, and the link still lets her in.
+    let invite = invites(&bat, &id, json!({ "admit": "participant" }));
+    std::thread::sleep(Duration::from_secs(2));
+    let answer = pastes(&saraa, &invite, "Saraa", PROJECT);
+    assert_eq!(answer["join"]["state"], "waiting", "{answer}");
+    both_are_there(&bat, &saraa, &id);
+    wait("the join is over", || {
+        saraa.get("team")["joining"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|join| join["state"] == "joined")
+    });
+    saraa.say(&id, "After.");
+    wait("Bat has that too", || bat.texts(&id).contains(&"After.".to_string()));
+    assert!(saraa.team.inner.state().spaces[&id].is_in());
+}
+
+#[test]
+fn a_link_that_was_taken_for_a_new_address_asks_to_be_let_in_when_the_host_forgot_the_computer() {
+    let mut options = fast();
+    options.link.dial_time = Duration::from_millis(700);
+    let (bat, root, id) = admin_with(options.clone());
+    let saraa = Computer::with("Saraa", options);
+    saraa.switch(true);
+    saraa.clone_of(&root);
+    joins(&bat, &saraa, &id, "Saraa", "participant");
+    takes_off_while_away(&bat, &saraa, &id);
+    // He moved as well: at his old address nobody tells her anything.
+    bat.switch(false);
+    let moved = json!({ "on": true, "address": "127.0.0.1", "port": free_port(), "device_name": bat.name });
+    bat.post("team", moved).unwrap();
+    saraa.switch(true);
+    let answer = pastes(&saraa, &invites(&bat, &id, json!({})), "Saraa", PROJECT);
+    assert_eq!(
+        answer["join"]["state"], "joined",
+        "she is in, as far as her computer knows"
+    );
+    // It finds him, hears that it is not on the list, and asks by itself. He is asked.
+    wait("his click is waited for", || bat.get("team")["joins"][0].is_object());
+    let request = bat.get("team")["joins"][0]["id"].as_str().unwrap().to_string();
+    bat.post(
+        &format!("team/joins/{request}"),
+        json!({ "admit": true, "role": "participant" }),
+    )
+    .unwrap();
+    both_are_there(&bat, &saraa, &id);
+}
+
+#[test]
+fn a_member_that_is_connected_through_another_workspace_hears_that_it_is_off_the_list() {
+    let (bat, saraa, id, _, _) = pair();
+    let pay = bat.second_project("p_pay", "pay-demo", None);
+    saraa.second_project("p_pay", "pay-demo", Some(&pay));
+    let made = bat.post("team/workspaces", json!({ "project_id": "p_pay", "name": "pay-demo" }));
+    let second = made.unwrap()["workspace"]["id"].as_str().unwrap().to_string();
+    joins_with(&bat, &saraa, &second, "Saraa", "participant", "p_pay");
+
+    takes_off_while_away(&bat, &saraa, &id);
+    assert_eq!(saraa.workspace(&id)["removed"], false, "nobody could tell her");
+    saraa.switch(true);
+    both_are_there(&bat, &saraa, &second);
+    wait("she hears it of the first one", || {
+        saraa.workspace(&id)["removed"] == true
+    });
+    assert_eq!(saraa.workspace(&second)["removed"], false);
 }

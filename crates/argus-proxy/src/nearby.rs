@@ -3,6 +3,7 @@
 
 use anyhow::Result;
 use argus_agent::{ChangedFile, Existing, Nearby};
+use argus_core::inside::read_inside;
 use argus_mcp::{Nearest, Reader};
 use argus_retrieve::same::{Candidate, NewFile, TableCandidate};
 use argus_retrieve::withhold;
@@ -43,7 +44,7 @@ fn told(root: &Path, found: Nearest) -> Vec<Nearby> {
 
 /// Lines `from` to `to` of a file, as they are now, without the values that are not shown.
 fn lines(root: &Path, file: &str, from: i64, to: i64) -> Option<String> {
-    let text = std::fs::read_to_string(root.join(file)).ok()?;
+    let text = String::from_utf8(read_inside(root, file).ok()?).ok()?;
     let text = withhold(file, &text);
     let (from, to) = (usize::try_from(from).ok()?.max(1), usize::try_from(to).ok()?);
     let lines: Vec<&str> = text

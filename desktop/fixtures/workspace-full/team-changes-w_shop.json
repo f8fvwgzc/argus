@@ -1,0 +1,1674 @@
+{
+  "r_7c1e4a90b2d35f68/line": [
+    {
+      "review": {
+        "worktree": "fix-login",
+        "branch": "argus/fix-login",
+        "base": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+        "base_ref": "origin/main",
+        "head": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+        "snapshot": null,
+        "dirty": 3,
+        "commits": [],
+        "files": [
+          {
+            "path": "src/Login.tsx",
+            "old_path": null,
+            "status": "M",
+            "additions": 11,
+            "deletions": 3,
+            "generated": false,
+            "binary": false
+          },
+          {
+            "path": "src/api/session.ts",
+            "old_path": null,
+            "status": "M",
+            "additions": 5,
+            "deletions": 2,
+            "generated": false,
+            "binary": false
+          },
+          {
+            "path": "tests/login.test.tsx",
+            "old_path": null,
+            "status": "A",
+            "additions": 7,
+            "deletions": 0,
+            "generated": false,
+            "binary": false
+          }
+        ]
+      },
+      "diffs": {
+        "src/Login.tsx": {
+          "path": "src/Login.tsx",
+          "truncated": false,
+          "hunks": [
+            {
+              "header": "@@ -1,12 +1,19 @@",
+              "lines": [
+                {
+                  "kind": "del",
+                  "old": 1,
+                  "new": null,
+                  "text": "import { useState } from \"react\";"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 1,
+                  "text": "import { FormEvent, useState } from \"react\";"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 2,
+                  "new": 2,
+                  "text": "import { signIn } from \"../api/session\";"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 3,
+                  "new": 3,
+                  "text": ""
+                },
+                {
+                  "kind": "ctx",
+                  "old": 4,
+                  "new": 4,
+                  "text": "export function Login({ onDone }: { onDone: () => void }) {"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 5,
+                  "new": 5,
+                  "text": "  const [name, setName] = useState(\"\");"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 6,
+                  "new": 6,
+                  "text": "  const [password, setPassword] = useState(\"\");"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 7,
+                  "new": 7,
+                  "text": ""
+                },
+                {
+                  "kind": "del",
+                  "old": 8,
+                  "new": null,
+                  "text": "  async function submit() {"
+                },
+                {
+                  "kind": "del",
+                  "old": 9,
+                  "new": null,
+                  "text": "    await signIn(name, password);"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 8,
+                  "text": "  const [refused, setRefused] = useState(\"\");"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 9,
+                  "text": ""
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 10,
+                  "text": "  async function submit(event: FormEvent) {"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 11,
+                  "text": "    event.preventDefault();"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 12,
+                  "text": "    const answer = await signIn(name, password);"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 13,
+                  "text": "    if (!answer.ok) {"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 14,
+                  "text": "      setRefused(\"The name or the password is not right.\");"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 15,
+                  "text": "      return;"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 16,
+                  "text": "    }"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 10,
+                  "new": 17,
+                  "text": "    onDone();"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 11,
+                  "new": 18,
+                  "text": "  }"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 12,
+                  "new": 19,
+                  "text": ""
+                }
+              ]
+            },
+            {
+              "header": "@@ -14,6 +21,7 @@",
+              "lines": [
+                {
+                  "kind": "ctx",
+                  "old": 14,
+                  "new": 21,
+                  "text": "    <form onSubmit={submit}>"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 15,
+                  "new": 22,
+                  "text": "      <input value={name} onChange={(e) => setName(e.target.value)} />"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 16,
+                  "new": 23,
+                  "text": "      <input type=\"password\" value={password} onChange={(e) => setPassword(e.target.value)} />"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 24,
+                  "text": "      {refused && <p role=\"alert\">{refused}</p>}"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 17,
+                  "new": 25,
+                  "text": "      <button>Sign in</button>"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 18,
+                  "new": 26,
+                  "text": "    </form>"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 19,
+                  "new": 27,
+                  "text": "  );"
+                }
+              ]
+            }
+          ]
+        },
+        "src/api/session.ts": {
+          "path": "src/api/session.ts",
+          "truncated": false,
+          "hunks": [
+            {
+              "header": "@@ -1,6 +1,9 @@",
+              "lines": [
+                {
+                  "kind": "ctx",
+                  "old": 1,
+                  "new": 1,
+                  "text": "import { post } from \"./client\";"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 2,
+                  "new": 2,
+                  "text": ""
+                },
+                {
+                  "kind": "del",
+                  "old": 3,
+                  "new": null,
+                  "text": "export async function signIn(name: string, password: string) {"
+                },
+                {
+                  "kind": "del",
+                  "old": 4,
+                  "new": null,
+                  "text": "  return post(\"/session\", { name, password });"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 3,
+                  "text": "export type Answer = { ok: boolean; user?: string };"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 4,
+                  "text": ""
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 5,
+                  "text": "export async function signIn(name: string, password: string): Promise<Answer> {"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 6,
+                  "text": "  const answer = await post(\"/session\", { name, password });"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 7,
+                  "text": "  return { ok: answer.status === 200, user: answer.body?.user };"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 5,
+                  "new": 8,
+                  "text": "}"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 6,
+                  "new": 9,
+                  "text": ""
+                }
+              ]
+            }
+          ]
+        },
+        "tests/login.test.tsx": {
+          "path": "tests/login.test.tsx",
+          "truncated": false,
+          "hunks": [
+            {
+              "header": "@@ -1,1 +1,8 @@",
+              "lines": [
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 1,
+                  "text": "import { render, screen } from \"@testing-library/react\";"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 2,
+                  "text": "import { Login } from \"../src/Login\";"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 1,
+                  "new": 3,
+                  "text": ""
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 4,
+                  "text": "test(\"a wrong password is said\", async () => {"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 5,
+                  "text": "  render(<Login onDone={() => {}} />);"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 6,
+                  "text": "  await screen.findByRole(\"alert\");"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 7,
+                  "text": "});"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 8,
+                  "text": ""
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "r_2b9d6f03e8a14c57/line": [
+    {
+      "review": {
+        "worktree": "fix-login",
+        "branch": "argus/fix-login",
+        "base": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+        "base_ref": "origin/main",
+        "head": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+        "snapshot": null,
+        "dirty": 2,
+        "commits": [],
+        "files": [
+          {
+            "path": "src/auth.ts",
+            "old_path": null,
+            "status": "M",
+            "additions": 3,
+            "deletions": 2,
+            "generated": false,
+            "binary": false
+          },
+          {
+            "path": ".env.example",
+            "old_path": null,
+            "status": "M",
+            "additions": 0,
+            "deletions": 0,
+            "generated": false,
+            "binary": true,
+            "not_shown": "a file with this name often holds passwords or keys"
+          }
+        ]
+      },
+      "diffs": {
+        "src/auth.ts": {
+          "path": "src/auth.ts",
+          "truncated": false,
+          "hunks": [
+            {
+              "header": "@@ -1,12 +1,13 @@",
+              "lines": [
+                {
+                  "kind": "ctx",
+                  "old": 1,
+                  "new": 1,
+                  "text": "import { Router } from \"express\";"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 2,
+                  "new": 2,
+                  "text": "import { check } from \"./passwords\";"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 3,
+                  "text": "import { sign } from \"./tokens\";"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 3,
+                  "new": 4,
+                  "text": ""
+                },
+                {
+                  "kind": "ctx",
+                  "old": 4,
+                  "new": 5,
+                  "text": "export const auth = Router();"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 5,
+                  "new": 6,
+                  "text": ""
+                },
+                {
+                  "kind": "ctx",
+                  "old": 6,
+                  "new": 7,
+                  "text": "auth.post(\"/session\", async (req, res) => {"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 7,
+                  "new": 8,
+                  "text": "  const user = await check(req.body.name, req.body.password);"
+                },
+                {
+                  "kind": "del",
+                  "old": 8,
+                  "new": null,
+                  "text": "  if (!user) return res.status(500).end();"
+                },
+                {
+                  "kind": "del",
+                  "old": 9,
+                  "new": null,
+                  "text": "  res.cookie(\"session\", user.id);"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 9,
+                  "text": "  if (!user) return res.status(401).json({ why: \"wrong\" });"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 10,
+                  "text": "  res.cookie(\"session\", await sign(user.id), { httpOnly: true, sameSite: \"lax\" });"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 10,
+                  "new": 11,
+                  "text": "  res.json({ user: user.name });"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 11,
+                  "new": 12,
+                  "text": "});"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 12,
+                  "new": 13,
+                  "text": ""
+                }
+              ]
+            }
+          ]
+        },
+        ".env.example": {
+          "path": ".env.example",
+          "truncated": false,
+          "hunks": [],
+          "not_shown": "a file with this name often holds passwords or keys"
+        }
+      }
+    }
+  ],
+  "r_7c1e4a90b2d35f68/mine": [
+    {
+      "review": {
+        "worktree": "fix-login",
+        "branch": "argus/fix-login",
+        "base": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+        "base_ref": "origin/main",
+        "head": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+        "snapshot": null,
+        "dirty": 2,
+        "commits": [],
+        "files": [
+          {
+            "path": "src/Login.tsx",
+            "old_path": null,
+            "status": "M",
+            "additions": 1,
+            "deletions": 1,
+            "generated": false,
+            "binary": false
+          },
+          {
+            "path": "src/login.css",
+            "old_path": null,
+            "status": "M",
+            "additions": 2,
+            "deletions": 1,
+            "generated": false,
+            "binary": false
+          }
+        ]
+      },
+      "diffs": {
+        "src/Login.tsx": {
+          "path": "src/Login.tsx",
+          "truncated": false,
+          "hunks": [
+            {
+              "header": "@@ -22,7 +22,7 @@",
+              "lines": [
+                {
+                  "kind": "ctx",
+                  "old": 22,
+                  "new": 22,
+                  "text": "      <input value={name} onChange={(e) => setName(e.target.value)} />"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 23,
+                  "new": 23,
+                  "text": "      <input type=\"password\" value={password} onChange={(e) => setPassword(e.target.value)} />"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 24,
+                  "new": 24,
+                  "text": "      {refused && <p role=\"alert\">{refused}</p>}"
+                },
+                {
+                  "kind": "del",
+                  "old": 25,
+                  "new": null,
+                  "text": "      <button>Sign in</button>"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 25,
+                  "text": "      <button disabled={!name || !password}>Sign in</button>"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 26,
+                  "new": 26,
+                  "text": "    </form>"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 27,
+                  "new": 27,
+                  "text": "  );"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 28,
+                  "new": 28,
+                  "text": "}"
+                }
+              ]
+            }
+          ]
+        },
+        "src/login.css": {
+          "path": "src/login.css",
+          "truncated": false,
+          "hunks": [
+            {
+              "header": "@@ -1,3 +1,4 @@",
+              "lines": [
+                {
+                  "kind": "del",
+                  "old": 1,
+                  "new": null,
+                  "text": ".login { display: grid; gap: 12px; }"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 1,
+                  "text": ".login { display: grid; gap: 12px; max-width: 320px; }"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 2,
+                  "new": 2,
+                  "text": ".login button { height: 32px; }"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 3,
+                  "text": ".login [role=\"alert\"] { color: var(--bad); }"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 3,
+                  "new": 4,
+                  "text": ""
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "r_7c1e4a90b2d35f68/81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93:agent": [
+    {
+      "review": {
+        "worktree": "fix-login",
+        "branch": "argus/fix-login",
+        "base": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+        "base_ref": "origin/main",
+        "head": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+        "snapshot": null,
+        "dirty": 1,
+        "commits": [],
+        "files": [
+          {
+            "path": "src/Login.tsx",
+            "old_path": null,
+            "status": "M",
+            "additions": 1,
+            "deletions": 1,
+            "generated": false,
+            "binary": false
+          }
+        ]
+      },
+      "diffs": {
+        "src/Login.tsx": {
+          "path": "src/Login.tsx",
+          "truncated": false,
+          "hunks": [
+            {
+              "header": "@@ -22,7 +22,7 @@",
+              "lines": [
+                {
+                  "kind": "ctx",
+                  "old": 22,
+                  "new": 22,
+                  "text": "      <input value={name} onChange={(e) => setName(e.target.value)} />"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 23,
+                  "new": 23,
+                  "text": "      <input type=\"password\" value={password} onChange={(e) => setPassword(e.target.value)} />"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 24,
+                  "new": 24,
+                  "text": "      {refused && <p role=\"alert\">{refused}</p>}"
+                },
+                {
+                  "kind": "del",
+                  "old": 25,
+                  "new": null,
+                  "text": "      <button>Sign in</button>"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 25,
+                  "text": "      <button disabled={!name || !password}>Sign in</button>"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 26,
+                  "new": 26,
+                  "text": "    </form>"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 27,
+                  "new": 27,
+                  "text": "  );"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 28,
+                  "new": 28,
+                  "text": "}"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "review": {
+        "worktree": "fix-login",
+        "branch": "argus/fix-login",
+        "base": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+        "base_ref": "origin/main",
+        "head": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+        "snapshot": null,
+        "dirty": 2,
+        "commits": [],
+        "files": [
+          {
+            "path": "src/Login.tsx",
+            "old_path": null,
+            "status": "M",
+            "additions": 1,
+            "deletions": 1,
+            "generated": false,
+            "binary": false
+          },
+          {
+            "path": "src/login.css",
+            "old_path": null,
+            "status": "M",
+            "additions": 2,
+            "deletions": 1,
+            "generated": false,
+            "binary": false
+          }
+        ]
+      },
+      "diffs": {
+        "src/Login.tsx": {
+          "path": "src/Login.tsx",
+          "truncated": false,
+          "hunks": [
+            {
+              "header": "@@ -22,7 +22,7 @@",
+              "lines": [
+                {
+                  "kind": "ctx",
+                  "old": 22,
+                  "new": 22,
+                  "text": "      <input value={name} onChange={(e) => setName(e.target.value)} />"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 23,
+                  "new": 23,
+                  "text": "      <input type=\"password\" value={password} onChange={(e) => setPassword(e.target.value)} />"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 24,
+                  "new": 24,
+                  "text": "      {refused && <p role=\"alert\">{refused}</p>}"
+                },
+                {
+                  "kind": "del",
+                  "old": 25,
+                  "new": null,
+                  "text": "      <button>Sign in</button>"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 25,
+                  "text": "      <button disabled={!name || !password}>Sign in</button>"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 26,
+                  "new": 26,
+                  "text": "    </form>"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 27,
+                  "new": 27,
+                  "text": "  );"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 28,
+                  "new": 28,
+                  "text": "}"
+                }
+              ]
+            }
+          ]
+        },
+        "src/login.css": {
+          "path": "src/login.css",
+          "truncated": false,
+          "hunks": [
+            {
+              "header": "@@ -1,3 +1,4 @@",
+              "lines": [
+                {
+                  "kind": "del",
+                  "old": 1,
+                  "new": null,
+                  "text": ".login { display: grid; gap: 12px; }"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 1,
+                  "text": ".login { display: grid; gap: 12px; max-width: 320px; }"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 2,
+                  "new": 2,
+                  "text": ".login button { height: 32px; }"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 3,
+                  "text": ".login [role=\"alert\"] { color: var(--bad); }"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 3,
+                  "new": 4,
+                  "text": ""
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "review": {
+        "worktree": "fix-login",
+        "branch": "argus/fix-login",
+        "base": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+        "base_ref": "origin/main",
+        "head": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+        "snapshot": null,
+        "dirty": 2,
+        "commits": [],
+        "files": [
+          {
+            "path": "src/Login.tsx",
+            "old_path": null,
+            "status": "M",
+            "additions": 1,
+            "deletions": 1,
+            "generated": false,
+            "binary": false
+          },
+          {
+            "path": "src/login.css",
+            "old_path": null,
+            "status": "M",
+            "additions": 2,
+            "deletions": 1,
+            "generated": false,
+            "binary": false
+          }
+        ]
+      },
+      "diffs": {
+        "src/Login.tsx": {
+          "path": "src/Login.tsx",
+          "truncated": false,
+          "hunks": [
+            {
+              "header": "@@ -22,7 +22,7 @@",
+              "lines": [
+                {
+                  "kind": "ctx",
+                  "old": 22,
+                  "new": 22,
+                  "text": "      <input value={name} onChange={(e) => setName(e.target.value)} />"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 23,
+                  "new": 23,
+                  "text": "      <input type=\"password\" value={password} onChange={(e) => setPassword(e.target.value)} />"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 24,
+                  "new": 24,
+                  "text": "      {refused && <p role=\"alert\">{refused}</p>}"
+                },
+                {
+                  "kind": "del",
+                  "old": 25,
+                  "new": null,
+                  "text": "      <button>Sign in</button>"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 25,
+                  "text": "      <button disabled={!name || !password}>Go on</button>"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 26,
+                  "new": 26,
+                  "text": "    </form>"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 27,
+                  "new": 27,
+                  "text": "  );"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 28,
+                  "new": 28,
+                  "text": "}"
+                }
+              ]
+            }
+          ]
+        },
+        "src/login.css": {
+          "path": "src/login.css",
+          "truncated": false,
+          "hunks": [
+            {
+              "header": "@@ -1,3 +1,4 @@",
+              "lines": [
+                {
+                  "kind": "del",
+                  "old": 1,
+                  "new": null,
+                  "text": ".login { display: grid; gap: 12px; }"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 1,
+                  "text": ".login { display: grid; gap: 12px; max-width: 320px; }"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 2,
+                  "new": 2,
+                  "text": ".login button { height: 32px; }"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 3,
+                  "text": ".login [role=\"alert\"] { color: var(--bad); }"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 3,
+                  "new": 4,
+                  "text": ""
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "r_2b9d6f03e8a14c57/81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93:agent": [
+    {
+      "review": {
+        "worktree": "fix-login",
+        "branch": "argus/fix-login",
+        "base": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+        "base_ref": "origin/main",
+        "head": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+        "snapshot": null,
+        "dirty": 1,
+        "commits": [],
+        "files": [
+          {
+            "path": "src/auth.ts",
+            "old_path": null,
+            "status": "M",
+            "additions": 1,
+            "deletions": 1,
+            "generated": false,
+            "binary": false
+          }
+        ]
+      },
+      "diffs": {
+        "src/auth.ts": {
+          "path": "src/auth.ts",
+          "truncated": false,
+          "hunks": [
+            {
+              "header": "@@ -7,7 +7,7 @@",
+              "lines": [
+                {
+                  "kind": "ctx",
+                  "old": 7,
+                  "new": 7,
+                  "text": "auth.post(\"/session\", async (req, res) => {"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 8,
+                  "new": 8,
+                  "text": "  const user = await check(req.body.name, req.body.password);"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 9,
+                  "new": 9,
+                  "text": "  if (!user) return res.status(401).json({ why: \"wrong\" });"
+                },
+                {
+                  "kind": "del",
+                  "old": 10,
+                  "new": null,
+                  "text": "  res.cookie(\"session\", await sign(user.id), { httpOnly: true, sameSite: \"lax\" });"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 10,
+                  "text": "  res.cookie(\"session\", await sign(user.id), { httpOnly: true, sameSite: \"strict\" });"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 11,
+                  "new": 11,
+                  "text": "  res.json({ user: user.name });"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 12,
+                  "new": 12,
+                  "text": "});"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 13,
+                  "new": 13,
+                  "text": ""
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "r_7c1e4a90b2d35f68/d09b5f37a2e84c16b3f70d9e15c8a42670e3b1f9d4a86c2507b9e1d38f4a6c52": [
+    {
+      "review": {
+        "worktree": "fix-login",
+        "branch": "argus/fix-login",
+        "base": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+        "base_ref": "origin/main",
+        "head": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+        "snapshot": null,
+        "dirty": 1,
+        "commits": [],
+        "files": [
+          {
+            "path": "src/login.css",
+            "old_path": null,
+            "status": "M",
+            "additions": 2,
+            "deletions": 1,
+            "generated": false,
+            "binary": false
+          }
+        ]
+      },
+      "diffs": {
+        "src/login.css": {
+          "path": "src/login.css",
+          "truncated": false,
+          "hunks": [
+            {
+              "header": "@@ -1,3 +1,4 @@",
+              "lines": [
+                {
+                  "kind": "del",
+                  "old": 1,
+                  "new": null,
+                  "text": ".login { display: grid; gap: 12px; }"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 1,
+                  "text": ".login { display: grid; gap: 12px; max-width: 320px; }"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 2,
+                  "new": 2,
+                  "text": ".login button { height: 32px; }"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 3,
+                  "text": ".login [role=\"alert\"] { color: var(--bad); }"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 3,
+                  "new": 4,
+                  "text": ""
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "r_7c1e4a90b2d35f68/agent": [
+    {
+      "review": {
+        "worktree": "checkout",
+        "branch": "argus/checkout",
+        "base": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+        "base_ref": "origin/main",
+        "head": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+        "snapshot": null,
+        "dirty": 3,
+        "commits": [],
+        "files": [
+          {
+            "path": "src/Login.tsx",
+            "old_path": null,
+            "status": "M",
+            "additions": 11,
+            "deletions": 3,
+            "generated": false,
+            "binary": false
+          },
+          {
+            "path": "src/login.css",
+            "old_path": null,
+            "status": "M",
+            "additions": 2,
+            "deletions": 1,
+            "generated": false,
+            "binary": false
+          },
+          {
+            "path": "src/api/session.ts",
+            "old_path": null,
+            "status": "M",
+            "additions": 5,
+            "deletions": 2,
+            "generated": false,
+            "binary": false
+          }
+        ]
+      },
+      "diffs": {
+        "src/Login.tsx": {
+          "path": "src/Login.tsx",
+          "truncated": false,
+          "hunks": [
+            {
+              "header": "@@ -1,12 +1,19 @@",
+              "lines": [
+                {
+                  "kind": "del",
+                  "old": 1,
+                  "new": null,
+                  "text": "import { useState } from \"react\";"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 1,
+                  "text": "import { FormEvent, useState } from \"react\";"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 2,
+                  "new": 2,
+                  "text": "import { signIn } from \"../api/session\";"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 3,
+                  "new": 3,
+                  "text": ""
+                },
+                {
+                  "kind": "ctx",
+                  "old": 4,
+                  "new": 4,
+                  "text": "export function Login({ onDone }: { onDone: () => void }) {"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 5,
+                  "new": 5,
+                  "text": "  const [name, setName] = useState(\"\");"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 6,
+                  "new": 6,
+                  "text": "  const [password, setPassword] = useState(\"\");"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 7,
+                  "new": 7,
+                  "text": ""
+                },
+                {
+                  "kind": "del",
+                  "old": 8,
+                  "new": null,
+                  "text": "  async function submit() {"
+                },
+                {
+                  "kind": "del",
+                  "old": 9,
+                  "new": null,
+                  "text": "    await signIn(name, password);"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 8,
+                  "text": "  const [refused, setRefused] = useState(\"\");"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 9,
+                  "text": ""
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 10,
+                  "text": "  async function submit(event: FormEvent) {"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 11,
+                  "text": "    event.preventDefault();"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 12,
+                  "text": "    const answer = await signIn(name, password);"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 13,
+                  "text": "    if (!answer.ok) {"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 14,
+                  "text": "      setRefused(\"The name or the password is not right.\");"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 15,
+                  "text": "      return;"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 16,
+                  "text": "    }"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 10,
+                  "new": 17,
+                  "text": "    onDone();"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 11,
+                  "new": 18,
+                  "text": "  }"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 12,
+                  "new": 19,
+                  "text": ""
+                }
+              ]
+            },
+            {
+              "header": "@@ -14,6 +21,7 @@",
+              "lines": [
+                {
+                  "kind": "ctx",
+                  "old": 14,
+                  "new": 21,
+                  "text": "    <form onSubmit={submit}>"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 15,
+                  "new": 22,
+                  "text": "      <input value={name} onChange={(e) => setName(e.target.value)} />"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 16,
+                  "new": 23,
+                  "text": "      <input type=\"password\" value={password} onChange={(e) => setPassword(e.target.value)} />"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 24,
+                  "text": "      {refused && <p role=\"alert\">{refused}</p>}"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 17,
+                  "new": 25,
+                  "text": "      <button>Sign in</button>"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 18,
+                  "new": 26,
+                  "text": "    </form>"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 19,
+                  "new": 27,
+                  "text": "  );"
+                }
+              ]
+            }
+          ]
+        },
+        "src/login.css": {
+          "path": "src/login.css",
+          "truncated": false,
+          "hunks": [
+            {
+              "header": "@@ -1,3 +1,4 @@",
+              "lines": [
+                {
+                  "kind": "del",
+                  "old": 1,
+                  "new": null,
+                  "text": ".login { display: grid; gap: 12px; }"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 1,
+                  "text": ".login { display: grid; gap: 12px; max-width: 320px; }"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 2,
+                  "new": 2,
+                  "text": ".login button { height: 32px; }"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 3,
+                  "text": ".login [role=\"alert\"] { color: var(--bad); }"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 3,
+                  "new": 4,
+                  "text": ""
+                }
+              ]
+            }
+          ]
+        },
+        "src/api/session.ts": {
+          "path": "src/api/session.ts",
+          "truncated": false,
+          "hunks": [
+            {
+              "header": "@@ -1,6 +1,9 @@",
+              "lines": [
+                {
+                  "kind": "ctx",
+                  "old": 1,
+                  "new": 1,
+                  "text": "import { post } from \"./client\";"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 2,
+                  "new": 2,
+                  "text": ""
+                },
+                {
+                  "kind": "del",
+                  "old": 3,
+                  "new": null,
+                  "text": "export async function signIn(name: string, password: string) {"
+                },
+                {
+                  "kind": "del",
+                  "old": 4,
+                  "new": null,
+                  "text": "  return post(\"/session\", { name, password });"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 3,
+                  "text": "export type Answer = { ok: boolean; user?: string };"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 4,
+                  "text": ""
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 5,
+                  "text": "export async function signIn(name: string, password: string): Promise<Answer> {"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 6,
+                  "text": "  const answer = await post(\"/session\", { name, password });"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 7,
+                  "text": "  return { ok: answer.status === 200, user: answer.body?.user };"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 5,
+                  "new": 8,
+                  "text": "}"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 6,
+                  "new": 9,
+                  "text": ""
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "r_7c1e4a90b2d35f68/81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93/web-size-guide": [
+    {
+      "review": {
+        "worktree": "web-size-guide",
+        "branch": "feat/size-guide",
+        "base": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+        "base_ref": "origin/main",
+        "head": "5b0f7c2e9d1a4836b7e2c05f8a3d6914c7b0e2f1",
+        "snapshot": null,
+        "dirty": 2,
+        "commits": [],
+        "files": [
+          {
+            "path": "src/SizeGuide.tsx",
+            "old_path": null,
+            "status": "M",
+            "additions": 4,
+            "deletions": 1,
+            "generated": false,
+            "binary": false
+          },
+          {
+            "path": "src/sizes.ts",
+            "old_path": null,
+            "status": "M",
+            "additions": 2,
+            "deletions": 1,
+            "generated": false,
+            "binary": false
+          }
+        ]
+      },
+      "diffs": {
+        "src/SizeGuide.tsx": {
+          "path": "src/SizeGuide.tsx",
+          "truncated": false,
+          "hunks": [
+            {
+              "header": "@@ -8,7 +8,10 @@",
+              "lines": [
+                {
+                  "kind": "ctx",
+                  "old": 8,
+                  "new": 8,
+                  "text": "export function SizeGuide({ kind }: { kind: Kind }) {"
+                },
+                {
+                  "kind": "del",
+                  "old": 9,
+                  "new": null,
+                  "text": "  const rows = SIZES[kind];"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 9,
+                  "text": "  const [unit, setUnit] = useState<Unit>(\"cm\");"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 10,
+                  "text": "  const rows = SIZES[kind].map((size) => inUnit(size, unit));"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 10,
+                  "new": 11,
+                  "text": "  return ("
+                },
+                {
+                  "kind": "ctx",
+                  "old": 11,
+                  "new": 12,
+                  "text": "    <section aria-label=\"Size guide\">"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 13,
+                  "text": "      <UnitSwitch unit={unit} onChange={setUnit} />"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 14,
+                  "text": "      <p>Measured flat, in {unit}.</p>"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 12,
+                  "new": 15,
+                  "text": "      <SizeTable rows={rows} />"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 13,
+                  "new": 16,
+                  "text": "    </section>"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 14,
+                  "new": 17,
+                  "text": "  );"
+                }
+              ]
+            }
+          ]
+        },
+        "src/sizes.ts": {
+          "path": "src/sizes.ts",
+          "truncated": false,
+          "hunks": [
+            {
+              "header": "@@ -21,4 +21,5 @@",
+              "lines": [
+                {
+                  "kind": "ctx",
+                  "old": 21,
+                  "new": 21,
+                  "text": "export type Unit = \"cm\" | \"in\";"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 22,
+                  "new": 22,
+                  "text": ""
+                },
+                {
+                  "kind": "del",
+                  "old": 23,
+                  "new": null,
+                  "text": "export const inUnit = (size: Size) => size;"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 23,
+                  "text": "export const inUnit = (size: Size, unit: Unit) =>"
+                },
+                {
+                  "kind": "add",
+                  "old": null,
+                  "new": 24,
+                  "text": "  unit === \"cm\" ? size : { ...size, chest: size.chest / 2.54, length: size.length / 2.54 };"
+                },
+                {
+                  "kind": "ctx",
+                  "old": 24,
+                  "new": 25,
+                  "text": ""
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
