@@ -9,23 +9,25 @@
 //! The worker starts with the team and not before, so a daemon without a team has none. No
 //! lock is held here while git, a program or the network works.
 
+use super::there::{Began, Behind, Reach};
 use super::{lock, lock_within, Daemon, RepoState, BRIEF_WAIT};
 use anyhow::{anyhow, Result};
 use argus_board::{Board, Unfit, Visit, VisitEnd};
 use argus_mate::{
-    Answer, BlockAsk, Branch, Conflict, Copied, End, Level, Mate, Member, NoWork, NotReady, Place, Post, PostRefs,
-    Posted, PullAsk, Pulled, Ran, Ready, Reason, Repo, Run, Sent, Space, Standing, Told, View, Work,
+    Answer, BlockAsk, Branch, Conflict, Copied, Elsewhere, End, Level, Mate, Member, NoWork, NotReady, Open, Place,
+    Post, PostRefs, Posted, PullAsk, Pulled, Ran, Ready, Reason, Repo, Run, Sent, Space, Standing, ThereAsk, Told,
+    View, Work, WorkThere,
 };
 use argus_projects::Call;
 use argus_providers::{Cli, ProviderId, Use};
 use argus_retrieve::{evidence_pack, PackOptions};
 use argus_store::GraphStore;
 use argus_team::records::{PullRef, WorkRef};
-use argus_team::{agents, lanes, proto, Team};
+use argus_team::{agents, lanes, proto, there, Team};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 /// A turn does not start with less than this free on the disk of the data folder.
@@ -40,7 +42,17 @@ pub(super) struct MateSide {
     mate: Mate,
     /// The copies of the turns that go on, by the id of the turn: while they are here
     /// nobody else changes them.
-    works: Mutex<HashMap<String, lanes::Work>>,
+    works: Mutex<HashMap<String, Held>>,
+    /// What stands behind the addresses of the runs that go on, by their keys.
+    pub(super) keys: Mutex<HashMap<String, Arc<Behind>>>,
+    /// In place of the team's own way to the other computers.
+    pub(super) reach: OnceLock<Arc<dyn Reach>>,
+}
+
+/// What a turn has until it ends: copies on this computer, or work at another member's.
+enum Held {
+    Here(lanes::Work),
+    There(Began),
 }
 
 impl MateSide {
@@ -225,6 +237,38 @@ fn left<'a>(call: &Call<'a>) -> Option<&'a str> {
     id.strip_suffix("/leave").filter(|_| call.method == "POST")
 }
 
+fn elsewhere_of(seen: there::Elsewhere) -> Elsewhere {
+    Elsewhere {
+        member: seen.member,
+        name: seen.name,
+        state: match seen.state {
+            there::Open::Yes => Open::Yes,
+            there::Open::No => Open::No,
+            there::Open::Old => Open::Old,
+            there::Open::Away => Open::Away,
+        },
+    }
+}
+
+fn sent_of(sent: lanes::Sent) -> Sent {
+    Sent {
+        repo: sent.rid,
+        commit: sent.commit,
+        files: sent.files as usize,
+        left_out: sent.left_out,
+        marked: sent.marked,
+        why: sent.why,
+    }
+}
+
+fn not_started(why: String) -> Ran {
+    Ran {
+        end: End::NotStarted,
+        why: Some(why),
+        ..Ran::default()
+    }
+}
+
 fn branch_of(lane: agents::LaneView) -> Branch {
     let conflicts = lane.conflicts.into_iter();
     Branch {
@@ -326,7 +370,12 @@ impl argus_mate::Host for Daemon {
 
     fn view(&self, workspace: &str) -> Option<View> {
         let space = self.team_made()?.agent_space(workspace)?;
+        let reach = self.reach().ok();
         let repos = space.repos.into_iter().map(|repo| Repo {
+            elsewhere: reach
+                .as_ref()
+                .and_then(|reach| reach.elsewhere(&repo))
+                .map(elsewhere_of),
             id: repo.rid,
             name: repo.name,
             project_id: repo.project_id,
@@ -390,6 +439,16 @@ impl argus_mate::Host for Daemon {
 
     fn block(&self, ask: &BlockAsk) -> Option<argus_mate::Block> {
         let settle = ask.settle.iter().map(|(repo, path)| (repo.clone(), path.clone()));
+        let there = ask.there.iter().map(|(name, place)| {
+            let place = there::PlaceThere {
+                rid: place.repo.clone(),
+                write: place.write,
+                at: place.at.clone(),
+                moved: place.moved,
+                conflict: place.conflict.clone(),
+            };
+            (name.clone(), place)
+        });
         let asked = agents::BlockAsk {
             since: ask.since,
             answer: ask.answer.clone(),
@@ -397,6 +456,7 @@ impl argus_mate::Host for Daemon {
             read: places(&ask.read),
             write: places(&ask.write),
             settle: settle.collect(),
+            there: there.collect(),
         };
         let block = self.team_made()?.agent_block(self, &ask.workspace, &asked)?;
         Some(argus_mate::Block {
@@ -453,13 +513,28 @@ impl argus_mate::Host for Daemon {
                     Reason::Other(why) => why,
                     _ => "The program of your agent cannot run any more.".to_string(),
                 };
-                return Ran {
-                    end: End::NotStarted,
-                    why: Some(why),
-                    ..Ran::default()
-                };
+                return not_started(why);
             }
         };
+        // Only of this run, one that begins again has others: they are in its settings, and a
+        // conversation that goes on gets them anew.
+        let (mut key, mut at) = (None, None);
+        if run.there {
+            let began = match lock(&self.mate.works).get(&run.turn) {
+                Some(Held::There(began)) => began.clone(),
+                _ => return not_started("The work at the other computer did not begin.".to_string()),
+            };
+            let work = began.work.clone();
+            let (made, mcp) = (self.key_for(&run.turn, began), argus_board::Host::mcp_url(self));
+            match (made, mcp) {
+                (Ok(made), Some(mcp)) => {
+                    at = Some((made.addresses(&mcp), work));
+                    key = Some(made);
+                }
+                (Err(error), _) => return not_started(format!("Your agent could not be started: {error:#}.")),
+                (_, None) => return not_started("Argus is not ready for your agent yet.".to_string()),
+            }
+        }
         // Where the turn has a copy of the repository, the graph of the copy: that is the
         // code of its branch.
         let mut folders = run.write.iter().chain(&run.read);
@@ -469,18 +544,25 @@ impl argus_mate::Host for Daemon {
             .unwrap_or(first);
         let visit = Visit {
             graph: graph.clone(),
-            id: run.turn,
+            id: run.turn.clone(),
             pick: chosen.pick,
             cli: chosen.cli,
             folder: run.folder,
             read: run.read,
             write: run.write,
             closed: Vec::new(),
+            there: at.as_ref().map(|(addresses, _)| addresses.clone()),
             thread: run.thread,
             prompt: run.prompt,
             limit: Duration::from_secs(run.seconds),
         };
-        let visited = self.board.visit(self, visit, &mut |item| hear(json!(item)));
+        let go = || self.board.visit(self, visit, &mut |item| hear(json!(item)));
+        let (visited, over) = match &at {
+            Some((_, work)) => self.while_open(&run.turn, work, go),
+            None => (go(), None),
+        };
+        // From here on the addresses reach nothing, and no change is on its way any more.
+        drop(key.take());
         Ran {
             end: match visited.end {
                 VisitEnd::Answered => End::Answered,
@@ -490,7 +572,8 @@ impl argus_mate::Host for Daemon {
                 VisitEnd::NotStarted => End::NotStarted,
             },
             answer: visited.answer,
-            why: visited.why,
+            // The other computer ended it, not the user here.
+            why: over.filter(|_| visited.end == VisitEnd::Stopped).or(visited.why),
             thread: visited.thread,
             thread_lost: visited.thread_lost,
             busy: visited.busy,
@@ -536,25 +619,38 @@ impl argus_mate::Host for Daemon {
             copies: copies.collect(),
             cut: work.cut,
         };
-        lock(&self.mate.works).insert(turn.to_string(), work);
+        lock(&self.mate.works).insert(turn.to_string(), Held::Here(work));
+        Ok(told)
+    }
+
+    fn begin_there(&self, turn: &str, workspace: &str, ask: &ThereAsk) -> Result<WorkThere, NoWork> {
+        let space = self.team_made().and_then(|team| team.agent_space(workspace));
+        let repos = space.map(|space| space.repos).unwrap_or_default();
+        let name = |rid: &str| {
+            let repo = repos.iter().find(|repo| repo.rid == rid);
+            repo.map(|repo| repo.name.clone()).unwrap_or_default()
+        };
+        let (began, told) = self.begin_at(turn, workspace, ask, &name)?;
+        lock(&self.mate.works).insert(turn.to_string(), Held::There(began));
         Ok(told)
     }
 
     fn end_work(&self, turn: &str, message: &str, well: bool) -> Vec<Sent> {
         let work = lock(&self.mate.works).remove(turn);
-        let (Some(work), Ok(team), Ok(host)) = (work, self.team(), self.team_host()) else {
-            return Vec::new();
+        let sent = match work {
+            None => Vec::new(),
+            Some(Held::Here(work)) => match (self.team(), self.team_host()) {
+                (Ok(team), Ok(host)) => team.end_work(&host, work, message, None, well),
+                _ => Vec::new(),
+            },
+            Some(Held::There(began)) => {
+                let reach = self.reach().ok();
+                reach
+                    .map(|reach| reach.end(&began.work, message, well))
+                    .unwrap_or_default()
+            }
         };
-        let sent = team.end_work(&host, work, message, None, well).into_iter();
-        sent.map(|sent| Sent {
-            repo: sent.rid,
-            commit: sent.commit,
-            files: sent.files as usize,
-            left_out: sent.left_out,
-            marked: sent.marked,
-            why: sent.why,
-        })
-        .collect()
+        sent.into_iter().map(sent_of).collect()
     }
 
     fn open_pulls(&self, ask: &PullAsk) -> Pulled {
@@ -591,9 +687,9 @@ impl argus_mate::Host for Daemon {
         Ok(Posted { seq, id })
     }
 
-    fn ended_early(&self, workspace: &str, branch: Option<&str>, changes: bool) {
+    fn ended_early(&self, workspace: &str, branch: Option<&str>, changes: bool, there: Option<&str>) {
         if let Some(team) = self.team_made() {
-            team.agent_ended_early(self, workspace, branch, changes);
+            team.agent_ended_early(self, workspace, branch, changes, there);
         }
     }
 

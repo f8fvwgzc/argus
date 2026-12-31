@@ -3,7 +3,7 @@
 //! the real Codex against a stand-in for OpenAI.
 
 use argus_core::codex_setup::{CodexRoute, CodexSetup};
-use argus_proxy::server::{bind, Config, Daemon, ReadSetup};
+use argus_proxy::server::{serve as serve_here, Config, Daemon, ReadSetup, Serving};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -22,8 +22,7 @@ static ENVIRONMENT: Mutex<()> = Mutex::new(());
 
 struct Served {
     daemon: Arc<Daemon>,
-    server: Arc<tiny_http::Server>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    serving: Serving,
     base: String,
     agent: ureq::Agent,
 }
@@ -31,10 +30,7 @@ struct Served {
 impl Drop for Served {
     fn drop(&mut self) {
         self.daemon.end_runs();
-        self.server.unblock();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.serving.end();
     }
 }
 
@@ -63,21 +59,13 @@ impl Served {
             ..CodexSetup::default()
         });
         let daemon = Daemon::open(cfg).unwrap();
-        let (server, addr) = bind(&daemon).unwrap();
-        let server = Arc::new(server);
-        let (listening, answering) = (server.clone(), daemon.clone());
-        let thread = std::thread::spawn(move || {
-            for request in listening.incoming_requests() {
-                let daemon = answering.clone();
-                std::thread::spawn(move || daemon.handle(request));
-            }
-        });
+        let serving = serve_here(&daemon).unwrap();
+        let addr = serving.address;
         let config = ureq::Agent::config_builder().http_status_as_error(false);
         let config = config.timeout_global(Some(Duration::from_secs(40))).build();
         Served {
             daemon,
-            server,
-            thread: Some(thread),
+            serving,
             base: format!("http://{addr}/argus/api/"),
             agent: ureq::Agent::new_with_config(config),
         }

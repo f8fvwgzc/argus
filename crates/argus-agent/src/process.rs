@@ -76,7 +76,7 @@ pub(crate) fn run(
     cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().with_context(|| format!("cannot run {what}"))?;
+    let mut child = argus_core::process::spawn(&mut cmd).with_context(|| format!("cannot run {what}"))?;
     if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
         std::thread::spawn(move || {
             // A child that does not read its input ends with its own error.
@@ -129,7 +129,7 @@ pub(crate) fn stream(
 ) -> Result<()> {
     cancel.check()?;
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().with_context(|| format!("cannot run {what}"))?;
+    let mut child = argus_core::process::spawn(&mut cmd).with_context(|| format!("cannot run {what}"))?;
     let deadline = Instant::now() + limit;
     let stderr = read_all(child.stderr.take(), MAX_STDERR);
     let (send, pieces) = mpsc::sync_channel::<Vec<u8>>(PIECES);

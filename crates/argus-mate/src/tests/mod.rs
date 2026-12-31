@@ -7,6 +7,7 @@ mod limits;
 mod random;
 mod several;
 mod starts;
+mod there;
 mod turns;
 
 use crate::host::*;
@@ -53,12 +54,16 @@ pub struct Fake {
     pub takes_part: Mutex<bool>,
     /// The repositories that are connected here, and whether anybody looked for them yet.
     pub connected: Mutex<Vec<&'static str>>,
+    /// Repositories that are not here: whose computer has them, and whether agents of members
+    /// work there.
+    pub elsewhere: Mutex<BTreeMap<&'static str, (&'static str, Open)>>,
     pub looked: Mutex<bool>,
     pub ready: Mutex<Result<Ready, NotReady>>,
     script: Mutex<Script>,
     pub runs: Mutex<Vec<Run>>,
     pub asked: Mutex<Vec<BlockAsk>>,
     pub begun: Mutex<Vec<(String, Vec<String>, bool)>>,
+    pub begun_there: Mutex<Vec<ThereAsk>>,
     pub no_work: Mutex<Option<NoWork>>,
     /// The changes fit together in its folder, and the branch does not say so yet.
     pub fits: Mutex<bool>,
@@ -74,6 +79,8 @@ pub struct Fake {
     pub sent: Mutex<Option<Vec<Sent>>>,
     pub pulls: Mutex<Vec<PullAsk>>,
     pub early: Mutex<Vec<(Option<String>, bool)>>,
+    /// The member at whose computer the last one of them worked.
+    pub early_there: Mutex<Option<String>>,
     pub left: Mutex<Vec<(String, String)>>,
     pub stopped: Mutex<Vec<String>>,
     pub refuse_posts: Mutex<bool>,
@@ -254,6 +261,7 @@ impl Fake {
             joined: AtomicI64::new(100),
             takes_part: Mutex::new(true),
             connected: Mutex::new(vec!["web", "api"]),
+            elsewhere: Mutex::default(),
             looked: Mutex::new(true),
             ready: Mutex::new(Ok(Ready {
                 program: "codex".into(),
@@ -263,6 +271,7 @@ impl Fake {
             runs: Mutex::default(),
             asked: Mutex::default(),
             begun: Mutex::default(),
+            begun_there: Mutex::default(),
             no_work: Mutex::default(),
             fits: Mutex::default(),
             moved: Mutex::default(),
@@ -274,6 +283,7 @@ impl Fake {
             sent: Mutex::default(),
             pulls: Mutex::default(),
             early: Mutex::default(),
+            early_there: Mutex::default(),
             left: Mutex::default(),
             stopped: Mutex::default(),
             refuse_posts: Mutex::default(),
@@ -454,6 +464,11 @@ impl Host for Fake {
                 project_id: is_here.then(|| format!("prj_{name}")),
                 root: is_here.then(|| self.root(name)),
                 default_branch: Some("main".into()),
+                elsewhere: self.elsewhere.lock().unwrap().get(name).map(|(of, state)| Elsewhere {
+                    member: id_of(of),
+                    name: of.to_string(),
+                    state: *state,
+                }),
             }
         });
         let members = self.team.people.iter().map(|name| Member {
@@ -609,6 +624,44 @@ impl Host for Fake {
         })
     }
 
+    fn begin_there(&self, turn: &str, _workspace: &str, ask: &ThereAsk) -> Result<WorkThere, NoWork> {
+        self.mate.counts();
+        self.begun_there.lock().unwrap().push(ask.clone());
+        let branch = ask.branch.clone().unwrap_or_default();
+        self.begun
+            .lock()
+            .unwrap()
+            .push((branch.clone(), ask.repos.clone(), ask.write));
+        if let Some(no) = self.no_work.lock().unwrap().clone() {
+            return Err(no);
+        }
+        let branches = self.team.branches.lock().unwrap();
+        let known = branches.iter().find(|known| known.id == branch);
+        let conflicts = known.map_or(&[][..], |known| &known.conflicts);
+        let places = ask.repos.iter().map(|repo| {
+            let conflict = conflicts.iter().find(|conflict| conflict.repo == *repo);
+            PlaceThere {
+                repo: repo.clone(),
+                write: ask.write,
+                at: known.map_or("main at 1a2b3c4".into(), |known| format!("#{}", known.name)),
+                moved: *self.moved.lock().unwrap(),
+                conflict: conflict.map_or_else(Vec::new, |conflict| conflict.files.clone()),
+            }
+        });
+        self.held.lock().unwrap().push(turn.into());
+        let name = ask.repos.first().and_then(|repo| {
+            let elsewhere = self.elsewhere.lock().unwrap();
+            elsewhere
+                .get(repo.trim_start_matches("r_"))
+                .map(|(of, _)| of.to_string())
+        });
+        Ok(WorkThere {
+            name: name.unwrap_or_default(),
+            places: places.collect(),
+            cut: *self.cut.lock().unwrap(),
+        })
+    }
+
     fn end_work(&self, turn: &str, message: &str, well: bool) -> Vec<Sent> {
         self.mate.counts();
         let mut held = self.held.lock().unwrap();
@@ -667,8 +720,9 @@ impl Host for Fake {
         })
     }
 
-    fn ended_early(&self, _workspace: &str, branch: Option<&str>, changes: bool) {
+    fn ended_early(&self, _workspace: &str, branch: Option<&str>, changes: bool, there: Option<&str>) {
         self.mate.counts();
+        *self.early_there.lock().unwrap() = there.map(str::to_string);
         self.early.lock().unwrap().push((branch.map(str::to_string), changes));
     }
 

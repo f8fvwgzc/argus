@@ -5,7 +5,7 @@
 use crate::handles::AGENT;
 use crate::host::{Host, Local, CHANGED_FILES};
 use crate::lanes::{is_lane_id, lane_id, LanesSeen};
-use crate::proto::{Msg, WireCopy};
+use crate::proto::{Msg, WireCopy, WireGuest};
 use crate::repo;
 use crate::repos::is_repo_id;
 use crate::team::{clean_local, fitting, Inner, Place, Space};
@@ -135,14 +135,15 @@ impl Space {
     /// What this computer tells of the repository `rid`, which is not the first one.
     fn places_msg(&self, rid: &str) -> Msg {
         let local = self.own_more.get(rid).cloned().unwrap_or_default();
-        let copies = self.copies_told(rid);
+        let (copies, guests) = self.copies_told(rid);
         fitting(CHANGED_FILES, |names| {
             let mut worktrees = local.worktrees.clone();
             for tree in &mut worktrees {
                 tree.changed_files.truncate(names);
             }
             let mut copies = copies.clone();
-            for copy in &mut copies {
+            let mut guests = guests.clone();
+            for copy in copies.iter_mut().chain(guests.iter_mut().map(|guest| &mut guest.copy)) {
                 copy.paths.truncate(names);
             }
             Msg::Places {
@@ -151,6 +152,7 @@ impl Space {
                 worktrees,
                 running: local.running.clone(),
                 copies,
+                guests,
             }
         })
     }
@@ -226,7 +228,8 @@ impl Inner {
                 return;
             }
             if let Some(project) = projects.iter().find(|project| project.id == *project_id) {
-                found.insert(rid.clone(), clean_local(&host.presence(project)));
+                let mine = self.without_guests(project);
+                found.insert(rid.clone(), clean_local(&host.presence(&mine)));
                 let folder = repo::folder_seen(project);
                 self.known().folders.insert(project_id.clone(), folder);
             }
@@ -329,15 +332,8 @@ impl Inner {
     }
 
     /// What a member says is true on its computer in the repository `rid`.
-    pub(crate) fn on_places(
-        &self,
-        host: &dyn Host,
-        space: &mut Space,
-        from: Fingerprint,
-        rid: String,
-        local: Local,
-        copies: Vec<WireCopy>,
-    ) {
+    pub(crate) fn on_places(&self, host: &dyn Host, space: &mut Space, from: Fingerprint, rid: String, told: Place) {
+        let Place { local, copies, guests } = told;
         if !is_repo_id(&rid) || !space.repos.all.contains_key(&rid) {
             return;
         }
@@ -357,6 +353,17 @@ impl Inner {
                 true => Local::default(),
                 false => clean_local(&local),
             },
+            guests: guests
+                .into_iter()
+                .filter(|guest| Fingerprint::parse(&guest.member).is_some_and(|id| id != from && space.has_a_part(&id)))
+                .filter_map(|guest| {
+                    Some(WireGuest {
+                        copy: copy(guest.copy)?,
+                        ..guest
+                    })
+                })
+                .take(COPIES_MAX)
+                .collect(),
             copies: copies.into_iter().filter_map(copy).take(COPIES_MAX).collect(),
         };
         if let Some(live) = space.live.get_mut(&from) {

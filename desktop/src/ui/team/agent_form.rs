@@ -13,11 +13,11 @@ use gpui_component::dialog::DialogId;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 
-use super::agent_words::LEVELS;
-use super::calls;
+use super::agent_words::{LEVELS, level_text};
 use super::data::TeamData;
 use super::dialogs::{label, plain, quiet, refused};
 use super::form_parts::{one_of, send};
+use super::{calls, core_words};
 use crate::api::providers::{Provider, Use};
 use crate::api::team::Workspace;
 use crate::api::workspace::{AgentPatch, MyAgent, agent, level};
@@ -30,8 +30,18 @@ use crate::ui::widgets::{self, Tone};
 /// The question over the four choices.
 pub const QUESTION: &str = "What may it do by itself when somebody asks?";
 /// What such a run may read and reach.
-pub const CLOSED: &str = "It runs here and can read what you have not committed. Files like .env are closed, and it \
+pub const CLOSED: &str = "It runs here and can read what you have not committed. It cannot read files like .env, and it \
                           has no network.";
+/// The same for a run that works on the computer of the member who has the repository.
+fn closed(there: Option<&str>) -> String {
+    match there {
+        Some(name) => format!(
+            "The program runs here and the code stays on {name}'s computer. It cannot read your files here. Over \
+             there it cannot read files like .env, and it runs no commands."
+        ),
+        None => CLOSED.into(),
+    }
+}
 /// The most runs the engine takes, in an hour and in a day.
 const MOST: (i64, i64) = (100, 1_000);
 
@@ -292,7 +302,9 @@ impl Render for AgentForm {
             return overlay::inside(quiet("You are no longer in this workspace.", &p), foot, window);
         };
         let mine = shown.my_agent();
-        let rows = LEVELS.map(|(_, name, text)| (name, SharedString::from(text)));
+        let there = core_words::only_there(&shown);
+        let text = |at: usize| SharedString::from(level_text(at, there.as_deref()));
+        let rows: [_; LEVELS.len()] = std::array::from_fn(|at| (LEVELS[at].1, text(at)));
         let choice = one_of("team-agent-level", &rows, self.level, self.sent, &p).on_click(cx.listener(
             |this, at: &usize, _, cx| {
                 this.level = Some((*at).min(LEVELS.len() - 1));
@@ -312,18 +324,27 @@ impl Render for AgentForm {
             div().w_full().pl(px(36.)).child(tick)
         });
         let stuck = (mine.state == agent::NOT_READY).then(|| mine.why.clone()).flatten();
+        let help = stuck.as_ref().and_then(|_| core_words::who_can_help(&shown));
+        let stuck = stuck.map(|why| {
+            let why = core_words::why_not(&why, &shown);
+            let lines = std::iter::once(why).chain(help);
+            lines.collect::<Vec<_>>().join(" ")
+        });
+        let works = core_words::works_on(&shown).map(|works| plain(works, &p));
         // Close together: a dialog has a greatest height, and with "As a draft" the last box to
         // tick would else be under the edge, where nobody looks for it.
         let body = v_flex()
             .w_full()
             .gap(theme::SM)
             .children(stuck.map(|why| widgets::text_banner(Tone::Warn, why, &p)))
+            .children(works)
             .child(plain(QUESTION, &p))
             .child(v_flex().w_full().gap(theme::XS).child(choice).children(draft))
             .child(quiet(whose_account(&shown), &p))
             // Off: nothing runs, and how it runs is not asked.
             .when(self.level.is_some_and(|at| at > 0), |s| {
-                s.child(self.how(&mine, &p, cx)).child(quiet(CLOSED, &p))
+                s.child(self.how(&mine, &p, cx))
+                    .child(quiet(closed(there.as_deref()), &p))
             })
             .child(
                 Checkbox::new("team-agent-reads")
@@ -376,6 +397,14 @@ mod tests {
             draft: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_run_reads_nothing_of_this_computer_while_the_code_is_at_a_member() {
+        assert_eq!(closed(None), CLOSED);
+        let there = closed(Some("Bat"));
+        assert!(there.starts_with("The program runs here and the code stays on Bat's computer."));
+        assert!(there.contains("It cannot read your files here"));
     }
 
     #[test]

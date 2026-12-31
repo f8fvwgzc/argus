@@ -29,7 +29,7 @@ use super::agent_words::{self, person};
 use super::branches_page::quiet;
 use super::data::{STOP, TeamData};
 use super::dialogs::Ask;
-use super::{calls, page};
+use super::{calls, core_words, page};
 use crate::api::team::{Workspace, unix_of};
 use crate::api::workspace::{MyAgent, Turn, Waiting, agent, waits};
 use crate::theme::{self, Palette};
@@ -185,6 +185,10 @@ impl AgentCard {
         });
         // Under the words, not under the dot.
         let under = theme::DOT + theme::SM;
+        // Whose computer it works on; else, while it cannot run, who can let it in.
+        let stuck = mine.state == agent::NOT_READY;
+        let help = stuck.then(|| core_words::who_can_help(workspace)).flatten();
+        let there = help.or_else(|| core_words::works_on(workspace));
         let left = v_flex()
             .w_full()
             .min_w_0()
@@ -201,10 +205,11 @@ impl AgentCard {
                             .flex_1()
                             .min_w_0()
                             .text_size(theme::CAPTION)
-                            .text_color(if mine.state == agent::NOT_READY { p.warn } else { p.ink })
+                            .text_color(if stuck { p.warn } else { p.ink })
                             .child(state),
                     ),
             )
+            .children(there.map(|there| div().pl(under).child(quiet(there, p))))
             .child(div().pl(under).child(quiet(what_it_is(mine), p)))
             .child(div().pl(under).child(quiet(agent_words::runs(mine), p)));
         let right = h_flex()
@@ -244,7 +249,7 @@ impl AgentCard {
                     .w_full()
                     .text_size(theme::LABEL)
                     .text_color(p.dim)
-                    .child(waiting.why.clone()),
+                    .child(core_words::why_not(&waiting.why, workspace)),
             );
         let right = h_flex().gap(theme::SM).children(answer).child(leave);
         page::list_line(left, Some(right.into_any_element())).into_any_element()

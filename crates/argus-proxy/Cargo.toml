@@ -41,13 +41,15 @@ argus-mate = { path = "../argus-mate" }
 regex = "1.13.1"
 # Reads Codex's config.toml (read-only) to tell which configuration entry a tool comes from.
 toml = { version = "1.2.1", default-features = false, features = ["std", "serde", "parse"] }
-argus-providers = { version = "0.9.0", path = "../argus-providers" }
+argus-providers = { version = "0.9.1", path = "../argus-providers" }
 # Names the file that keeps a whole output after its content.
 blake3.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # Whose folder the kept outputs are in, and that no link is followed there.
 libc = "0.2"
+# A second socket at the address the daemon listens on, when the system has taken the first.
+socket2 = { version = "0.6.7", features = ["all"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

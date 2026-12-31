@@ -19,7 +19,43 @@ pub(crate) struct Overlap {
     pub members: Vec<(Fingerprint, String, i64)>,
 }
 
+/// What the agent of a member changed in its copy on another computer than its own.
+pub(crate) struct GuestChanges<'a> {
+    pub member: Fingerprint,
+    /// The branch of the workspace, by its name.
+    pub branch: &'a str,
+    pub paths: &'a [String],
+}
+
 impl Space {
+    /// The open changes of the agents that work as guests, here and at others, but for those of
+    /// this computer's own agent.
+    pub(crate) fn guests_changes(&self, rid: &str) -> Vec<GuestChanges<'_>> {
+        let mut out = Vec::new();
+        for ((r, lid, whose), seen) in &self.lanes.seen {
+            let member = whose.guest().and_then(|guest| self.member_of(guest.id()));
+            out.extend(member.filter(|_| r == rid).map(|member| (member, lid, &seen.paths)));
+        }
+        for (id, _) in self.others() {
+            let live = self.live.get(id).filter(|live| live.connected);
+            let place = live.and_then(|live| live.places.get(rid));
+            for guest in place.into_iter().flat_map(|place| &place.guests) {
+                let member = Fingerprint::parse(&guest.member);
+                out.extend(member.map(|member| (member, &guest.copy.lid, &guest.copy.paths)));
+            }
+        }
+        out.retain(|(member, _, paths)| *member != self.me && self.has_a_part(member) && !paths.is_empty());
+        let mut all = Vec::new();
+        for (member, lid, paths) in out {
+            all.extend(self.lanes.all.get(lid).map(|lane| GuestChanges {
+                member,
+                branch: &lane.told.name,
+                paths,
+            }));
+        }
+        all
+    }
+
     /// What is true on this computer in the repository `rid`.
     pub(crate) fn own_in(&self, rid: &str) -> Option<&Local> {
         match rid == self.first_repo() {
@@ -45,13 +81,18 @@ impl Space {
             let Some(own) = self.own_in(&rid) else {
                 continue;
             };
-            for (id, member) in self.others() {
-                let Some(theirs) = self.theirs_in(id, &rid).filter(|_| member.role != VIEWER) else {
-                    continue;
-                };
+            let guests = self.guests_changes(&rid);
+            for (id, _) in self.others().filter(|(_, member)| member.role != VIEWER) {
+                let theirs = self.theirs_in(id, &rid);
                 for mine in &own.worktrees {
                     for path in &mine.changed_files {
-                        let Some(tree) = theirs.worktrees.iter().find(|t| t.changed_files.contains(path)) else {
+                        let trees = theirs.into_iter().flat_map(|local| &local.worktrees);
+                        let mut trees = trees.filter(|tree| tree.changed_files.contains(path));
+                        let mut guests = guests
+                            .iter()
+                            .filter(|guest| guest.member == *id && guest.paths.contains(path));
+                        let branch = trees.next().map(|tree| tree.branch.as_str());
+                        let Some(branch) = branch.or_else(|| guests.next().map(|guest| guest.branch)) else {
                             continue;
                         };
                         let key = (rid.clone(), mine.name.clone(), path.clone());
@@ -64,7 +105,7 @@ impl Space {
                             members: Vec::new(),
                         });
                         let seq = seq.copied().unwrap_or(0);
-                        overlap.members.push((*id, tree.branch.clone(), seq));
+                        overlap.members.push((*id, branch.to_string(), seq));
                     }
                 }
             }

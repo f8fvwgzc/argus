@@ -2,8 +2,8 @@
 //! it prints (code.claude.com/docs, "Headless mode" and "Sandboxing"). A
 //! message this version does not know is skipped.
 
-use crate::cli::{Dialect, Fence, Start, GRAPH, MEMORY};
-use crate::events::{error_text, is_thread_id, plain_values, shown_path, text_of, Event};
+use crate::cli::{Dialect, Fence, Start, There, CODE, GRAPH, MEMORY, THERE_SECONDS};
+use crate::events::{error_text, is_thread_id, plain_values, shown_path, step_there, text_of, Event};
 use crate::model::Mode;
 use crate::permissions;
 use crate::visit::closed::any_letter;
@@ -96,6 +96,14 @@ fn server(url: &str) -> String {
     json!({ "mcpServers": { GRAPH: { "type": "http", "url": url } } }).to_string()
 }
 
+/// Both servers of a turn whose code is at another computer. Without `alwaysLoad` the first
+/// question could go out before their tools are known, and nothing else reaches the code. An
+/// answer can take longer than the minute Claude Code waits for a request by itself.
+fn servers_there(there: &There) -> String {
+    let server = |url: &str| json!({ "type": "http", "url": url, "timeout": THERE_SECONDS * 1000, "alwaysLoad": true });
+    json!({ "mcpServers": { CODE: server(&there.code), GRAPH: server(&there.graph) } }).to_string()
+}
+
 /// What a run with a fence may do, as tried with Claude Code 2.1.302.
 ///
 /// `--restricted` leaves out all that the developer and the folder set up: settings, rules,
@@ -109,6 +117,8 @@ fn server(url: &str) -> String {
 ///   the work needs, the nearer path wins. An added folder can be written to, so those that
 ///   are only to be read are closed for writing, and so is what a program would start by
 ///   itself when somebody opens the copy.
+/// - Where the code is at another computer it has none of Claude Code's own tools: its folder
+///   is empty, and what it reads and changes goes through the two servers.
 fn fenced(start: &Start, fence: &Fence) -> Vec<String> {
     let works = start.mode == Mode::Work;
     let mut args: Vec<String> = ["--restricted", "--strict-mcp-config", "--disable-slash-commands"]
@@ -117,7 +127,13 @@ fn fenced(start: &Start, fence: &Fence) -> Vec<String> {
     let mut add = |name: &str, value: String| args.extend([name.to_string(), value]);
     let mut allowed = Vec::new();
     if let Some(url) = start.graph_url() {
-        add("--mcp-config", server(&url));
+        match start.there() {
+            Some(there) => {
+                add("--mcp-config", servers_there(there));
+                allowed.push(format!("mcp__{CODE}"));
+            }
+            None => add("--mcp-config", server(&url)),
+        }
         allowed.push(format!("mcp__{GRAPH}"));
         // What a teammate wrote does not become a fact of the developer's, and none of
         // those is told to the others.
@@ -151,6 +167,7 @@ fn fenced(start: &Start, fence: &Fence) -> Vec<String> {
         deny.extend(theirs.flatten().filter_map(Value::as_str).map(String::from));
     }
     let (tools, mode) = match works {
+        _ if start.there().is_some() => ("", "dontAsk"),
         true => (FENCED_WORK_TOOLS, "acceptEdits"),
         false => (READ_TOOLS, "dontAsk"),
     };
@@ -310,9 +327,11 @@ fn step(tool: &str, input: &Value, dir: &Path) -> (String, String) {
         "Read" => ("read_file", file()),
         "Grep" | "Glob" => ("search_code", text("pattern").to_string()),
         _ => {
-            let graph = tool.strip_prefix("mcp__").and_then(|t| t.strip_prefix(GRAPH));
-            let name = graph.and_then(|t| t.strip_prefix("__")).unwrap_or(tool);
-            return (name.to_string(), plain_values(input));
+            let of = |server: &str| tool.strip_prefix("mcp__")?.strip_prefix(server)?.strip_prefix("__");
+            if let Some(name) = of(CODE) {
+                return step_there(name, input);
+            }
+            return (of(GRAPH).unwrap_or(tool).to_string(), plain_values(input));
         }
     };
     (name.to_string(), args)
@@ -481,6 +500,77 @@ mod tests {
         assert!(!command
             .get_envs()
             .any(|(name, value)| name == "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD" && value.is_some()));
+    }
+
+    #[test]
+    fn a_turn_at_another_computer_has_only_the_two_servers() {
+        let mut start = behind_a_fence(Mode::Discuss);
+        start.fence = Some(Fence {
+            graph: "/w t".into(),
+            there: Some(There {
+                code: "http://127.0.0.1:1/mcp/there/k/code".into(),
+                graph: "http://127.0.0.1:1/mcp/there/k/graph".into(),
+            }),
+            ..Fence::default()
+        });
+        let args = arguments(&start);
+        let after = |name: &str| args[args.iter().position(|arg| arg == name).unwrap() + 1].clone();
+        let server = |name: &str| {
+            json!({ "type": "http", "url": format!("http://127.0.0.1:1/mcp/there/k/{name}"), "timeout": 120_000,
+                    "alwaysLoad": true })
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&after("--mcp-config")).unwrap(),
+            json!({ "mcpServers": { "team_code": server("code"), "local_graph": server("graph") } })
+        );
+        assert!(args.contains(&"--strict-mcp-config".to_string()) && args.contains(&"--restricted".to_string()));
+        assert_eq!(after("--allowedTools"), "mcp__team_code,mcp__local_graph");
+        assert_eq!(
+            after("--disallowedTools"),
+            "mcp__local_graph__recall_memory,mcp__local_graph__retain_memory"
+        );
+        // None of Claude Code's own tools: nothing of this computer is a part of the turn.
+        assert_eq!(
+            (after("--tools"), after("--permission-mode")),
+            (String::new(), "dontAsk".into())
+        );
+        assert!(!args.contains(&"--add-dir".to_string()));
+    }
+
+    #[test]
+    fn a_step_at_another_computer_is_told_without_what_it_writes() {
+        let step = |tool: &str, input: Value| {
+            let (name, args) = step(tool, &input, Path::new("/w"));
+            format!("{name}: {args}")
+        };
+        for (tool, input, said) in [
+            (
+                "read_file",
+                json!({"repo": "web", "path": "src/a.ts", "from": 3}),
+                "read_file: web src/a.ts",
+            ),
+            (
+                "search_text",
+                json!({"text": "total due", "folder": "src"}),
+                "search_code: total due src",
+            ),
+            ("list_files", json!({"repo": "api"}), "list_files: api"),
+            (
+                "write_file",
+                json!({"path": "b.ts", "text": "a secret plan"}),
+                "edit: b.ts",
+            ),
+            (
+                "edit_file",
+                json!({"repo": "web", "path": "a.ts", "old": "one", "new": "two"}),
+                "edit: web a.ts",
+            ),
+            ("move_file", json!({"from": "a.ts", "to": "b.ts"}), "edit: a.ts b.ts"),
+            ("show_changes", json!({"of": "mine"}), "show_changes: "),
+        ] {
+            assert_eq!(step(&format!("mcp__team_code__{tool}"), input), said);
+        }
+        assert_eq!(step("mcp__local_graph__repo_map", json!({"focus": "a"})), "repo_map: a");
     }
 
     #[test]

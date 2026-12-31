@@ -286,6 +286,9 @@ pub(crate) fn build(
         let worktrees = git::run(&dir, &["worktree", "list", "--porcelain", "-z"])
             .map(|b| git::parse_worktrees(&b))
             .unwrap_or_default();
+        // Those in which the agents of other members work are no work of this user's.
+        let own = |tree: &WorktreeEntry| !crate::place::is_hidden(Path::new(&tree.path));
+        let worktrees: Vec<WorktreeEntry> = worktrees.into_iter().filter(own).collect();
         (worktrees, git::refs(&dir), git::origin_url(&dir))
     });
     let mut facts_of: HashMap<usize, (Vec<WorktreeEntry>, Vec<RefEntry>)> = HashMap::new();

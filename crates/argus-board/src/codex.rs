@@ -2,8 +2,8 @@
 //! (codex-rs/exec/src/exec_events.rs). An event this version does not know is
 //! skipped, so a newer Codex still runs.
 
-use crate::cli::{Dialect, Fence, Start, GRAPH, MEMORY};
-use crate::events::{error_text, is_thread_id, plain_values, shown_path, text_of, Event};
+use crate::cli::{Dialect, Fence, Start, CODE, GRAPH, MEMORY, THERE_SECONDS};
+use crate::events::{error_text, is_thread_id, plain_values, shown_path, step_there, text_of, Event};
 use crate::model::Mode;
 use crate::visit::closed::{any_letter, is_pattern};
 use argus_core::command_line::Own;
@@ -78,6 +78,27 @@ fn args(start: &Start) -> Vec<OsString> {
         // Nothing in it has to be escaped in a TOML string: the folder is encoded.
         args.extend(["-c".into(), format!("mcp_servers.{GRAPH}.url=\"{url}\"").into()]);
     }
+    if let Some(there) = start.there() {
+        let mut set = |key: String, value: String| args.extend(["-c".into(), format!("{key}={value}").into()]);
+        set(format!("mcp_servers.{CODE}.url"), quoted(&there.code));
+        // Codex asks before a tool that changes something, and nobody is there to be asked.
+        // Which of them there are is decided by the turn, and by the person over there.
+        set(
+            format!("mcp_servers.{CODE}.default_tools_approval_mode"),
+            quoted("approve"),
+        );
+        for server in [CODE, GRAPH] {
+            let mut of = |key: &str, value: String| set(format!("mcp_servers.{server}.{key}"), value);
+            of("tool_timeout_sec", THERE_SECONDS.to_string());
+            // Codex goes on after a second without a server that has not said what it has, and
+            // a computer can be busy for longer. Nothing but these two reaches the code.
+            of("required", "true".into());
+            // The person can have switched off the one of the graph for the own work.
+            of("enabled", "true".into());
+            // Else the model reads that there are such servers, and has to look for their tools.
+            of("omit_tools_from", format!("[{}]", quoted("deferred")));
+        }
+    }
     for (key, value) in &start.options {
         // TOML writes a text or a number as JSON does.
         args.extend(["-c".into(), format!("{key}={value}").into()]);
@@ -110,6 +131,8 @@ fn args(start: &Start) -> Vec<OsString> {
 ///   more in each turn of the conversation: thousands of tokens, and the names of the
 ///   developer's folders, for a teammate to ask for. Its folder and the day go missing with
 ///   the list, so the prompt has to name what the model needs of them.
+/// - Where the code is at another computer it has no shell and none of the tools for files: its
+///   folder is empty, and nothing of this computer is a part of the turn.
 fn fenced(start: &Start, fence: &Fence) -> Vec<OsString> {
     let mut args = vec!["--ignore-rules".to_string()];
     args.extend(["--web-search", "disabled"].map(String::from));
@@ -134,7 +157,7 @@ fn fenced(start: &Start, fence: &Fence) -> Vec<OsString> {
     let others: Vec<_> = others
         .map(|name| (name.clone(), "{enabled=false}".to_string()))
         .collect();
-    let has_graph = start.mcp_url.is_some() || others.len() < fence.servers.len();
+    let has_graph = start.graph_url().is_some() || others.len() < fence.servers.len();
     if !others.is_empty() {
         set("mcp_servers", table(others));
     }
@@ -162,6 +185,18 @@ fn fenced(start: &Start, fence: &Fence) -> Vec<OsString> {
         "include_environment_context",
     ] {
         set(off, "false".to_string());
+    }
+    if start.there().is_some() {
+        for off in ["features.shell_tool", "features.unified_exec", "features.view_image"] {
+            set(off, "false".to_string());
+        }
+        // `apply_patch` is always there, and says that it edits files. It would be refused, and
+        // the model could take that for the end of its rights. This keeps Codex's own tools out
+        // of the scripts by which its newer models call every tool.
+        set(
+            "features.code_mode",
+            format!("{{excluded_tool_namespaces=[{}]}}", quoted("functions")),
+        );
     }
     args.into_iter().map(OsString::from).collect()
 }
@@ -268,7 +303,11 @@ fn item(item: &Value, complete: bool, dir: &Path) -> Option<Event> {
                 Some(error) => error.to_string(),
                 None => text_of(&item["result"]["content"]),
             };
-            (text("tool"), plain_values(&item["arguments"]), output)
+            let (name, args) = match item["server"] == CODE {
+                true => step_there(&text("tool"), &item["arguments"]),
+                false => (text("tool"), plain_values(&item["arguments"])),
+            };
+            (name, args, output)
         }
         "web_search" => ("web_search".to_string(), text("query"), String::new()),
         // What the model does with other agents.
@@ -338,7 +377,7 @@ fn changed_files(changes: &Value, dir: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::example;
+    use crate::cli::{example, There};
     use crate::visit::closed::Closed;
     use argus_providers::ProviderId;
     use serde_json::json;
@@ -463,6 +502,46 @@ mod tests {
                 SHUT.replace("&memory", "&also=/w%20t&also=/w2&memory")
             )
         );
+    }
+
+    #[test]
+    fn a_turn_at_another_computer_has_the_two_servers_and_no_shell() {
+        let mut start = behind_a_fence(Mode::Discuss, Some("id-1"));
+        start.fence.as_mut().unwrap().there = Some(There {
+            code: "http://127.0.0.1:1/mcp/there/k/code".into(),
+            graph: "http://127.0.0.1:1/mcp/there/k/graph".into(),
+        });
+        let args = arguments(&start);
+        assert!(args.contains("{argus-team={extends=\":read-only\""));
+        assert!(args.contains(
+            "|-c|features.shell_tool=false|-c|features.unified_exec=false|-c|features.view_image=false|\
+                                 -c|features.code_mode={excluded_tool_namespaces=[\"functions\"]}|"
+        ));
+        assert!(args.contains("|-c|mcp_servers.local_graph.disabled_tools=[\"recall_memory\",\"retain_memory\"]|"));
+        assert!(args.contains("|-c|mcp_servers={\"do.t\"={enabled=false},\"mail\"={enabled=false}}|"));
+        let end = "-c|mcp_servers.local_graph.url=\"http://127.0.0.1:1/mcp/there/k/graph\"|\
+                   -c|mcp_servers.team_code.url=\"http://127.0.0.1:1/mcp/there/k/code\"|\
+                   -c|mcp_servers.team_code.default_tools_approval_mode=\"approve\"|\
+                   -c|mcp_servers.team_code.tool_timeout_sec=120|-c|mcp_servers.team_code.required=true|-c|mcp_servers.team_code.enabled=true|\
+                   -c|mcp_servers.team_code.omit_tools_from=[\"deferred\"]|\
+                   -c|mcp_servers.local_graph.tool_timeout_sec=120|-c|mcp_servers.local_graph.required=true|\
+                   -c|mcp_servers.local_graph.enabled=true|\
+                   -c|mcp_servers.local_graph.omit_tools_from=[\"deferred\"]|\
+                   resume|id-1|-";
+        assert!(args.ends_with(end), "{args}");
+        // A turn here has none of it.
+        let here = arguments(&behind_a_fence(Mode::Discuss, None));
+        for no in [
+            "team_code",
+            "shell_tool",
+            "tool_timeout",
+            "required",
+            "omit_tools",
+            "code_mode",
+            "view_image",
+        ] {
+            assert!(!here.contains(no), "{no}");
+        }
     }
 
     #[test]
@@ -647,6 +726,14 @@ mod tests {
                 Some("3 found".into()),
                 true
             )
+        );
+        // What is written into a file at another computer is no part of the row.
+        let there = json!({ "server": "team_code", "tool": "edit_file", "status": "completed",
+                            "arguments": { "repo": "web", "path": "a.ts", "old": "one", "new": "two" },
+                            "result": { "content": [{ "type": "text", "text": "Changed." }] } });
+        assert_eq!(
+            call(there),
+            ("edit".into(), "web a.ts".into(), Some("Changed.".into()), true)
         );
         let refused = json!({ "result": null, "error": { "message": "no graph" }, "status": "failed" });
         assert_eq!(call(refused).2.as_deref(), Some("no graph"));

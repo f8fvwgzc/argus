@@ -64,6 +64,9 @@ pub(crate) struct Known {
     linked: bool,
     /// What there is to do since the start, for the first round.
     first: Vec<Job>,
+    /// The program that was chosen last on this computer: it holds in every workspace where
+    /// the user did not choose yet. `None`: it is not read yet.
+    pub last: Option<Option<Use>>,
     /// By the id of the workspace.
     pub lives: BTreeMap<String, Life>,
     /// What the last turns did, the newest turn last.
@@ -135,6 +138,7 @@ pub(crate) enum Job {
         workspace: String,
         branch: Option<String>,
         changes: bool,
+        there: Option<String>,
     },
     /// A conflict is for the user from now on.
     Leave {
@@ -481,12 +485,24 @@ impl Inner {
             }
             let kept = {
                 let _one = self.write();
-                records::load(host.store(), space)
+                // Before what is left of an earlier time in this workspace is deleted: it can be
+                // the only place where the program stands.
+                self.learn_last(host, now)
+                    .and_then(|_| records::load(host.store(), space))
             };
             // Tried again with the next round.
             let Ok(kept) = kept else { continue };
             self.begin(host, space, owner, kept, now, jobs);
         }
+    }
+
+    /// Read once which program was chosen last. The caller holds [`Inner::write`].
+    fn learn_last(&self, host: &dyn Host, now: i64) -> Result<()> {
+        if self.known().last.is_none() {
+            let last = records::last(host.store(), now)?;
+            self.known().last.get_or_insert(last);
+        }
+        Ok(())
     }
 
     /// What is kept of a workspace, after a start of the daemon: a turn that was not over
@@ -518,6 +534,9 @@ impl Inner {
             {
                 return;
             }
+            if !life.rights.chosen {
+                life.rights.pick = known.last.clone().flatten();
+            }
             known.lives.insert(space.id.clone(), life);
         }
         for turn in &cut {
@@ -525,6 +544,7 @@ impl Inner {
                 workspace: space.id.clone(),
                 branch: turn.branch.clone(),
                 changes: turn.kind.writes(),
+                there: turn.there.as_ref().map(|there| there.member.clone()),
             });
         }
         if !cut.is_empty() {
@@ -739,7 +759,8 @@ impl Inner {
                 workspace,
                 branch,
                 changes,
-            } => host.ended_early(&workspace, branch.as_deref(), changes),
+                there,
+            } => host.ended_early(&workspace, branch.as_deref(), changes, there.as_deref()),
             Job::Leave {
                 workspace,
                 branch,
@@ -911,6 +932,7 @@ impl Life {
             asked_by,
             branch: next.branch.clone(),
             repos: next.repos,
+            there: next.there,
             counts: next.follows.is_none(),
             follows: next.follows,
             ..Turn::default()

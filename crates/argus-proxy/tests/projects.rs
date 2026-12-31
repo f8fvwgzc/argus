@@ -1,7 +1,7 @@
 //! The Projects API routes of the daemon (desktop/DESIGN.md section 4), over a
 //! fake Codex home and a temporary git repository, through a real socket.
 
-use argus_proxy::server::{bind, Config, Daemon};
+use argus_proxy::server::{serve as serve_here, Config, Daemon, Serving};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Command;
@@ -46,33 +46,23 @@ fn enc(s: &str) -> String {
 }
 
 struct Served {
-    server: Arc<tiny_http::Server>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    serving: Serving,
+    _daemon: Arc<Daemon>,
     base: String,
 }
 
 impl Drop for Served {
     fn drop(&mut self) {
-        self.server.unblock();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        self.serving.end();
     }
 }
 
 fn serve(daemon: Arc<Daemon>) -> Served {
-    let (server, addr) = bind(&daemon).unwrap();
-    let server = Arc::new(server);
-    let listening = server.clone();
-    let thread = std::thread::spawn(move || {
-        for request in listening.incoming_requests() {
-            let daemon = daemon.clone();
-            std::thread::spawn(move || daemon.handle(request));
-        }
-    });
+    let serving = serve_here(&daemon).unwrap();
+    let addr = serving.address;
     Served {
-        server,
-        thread: Some(thread),
+        serving,
+        _daemon: daemon,
         base: format!("http://{addr}"),
     }
 }

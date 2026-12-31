@@ -26,6 +26,11 @@ impl Dice {
     }
 }
 
+/// Whether a run may change files, here or at another computer.
+fn changes(run: &Run, ask: &BlockAsk) -> bool {
+    !run.write.is_empty() || ask.there.iter().any(|(_, place)| place.write)
+}
+
 /// What the test itself knows of one agent.
 #[derive(Default)]
 struct Seen {
@@ -161,7 +166,7 @@ impl World {
     /// Something that goes wrong, or is right again.
     fn trouble(&self, fake: &Fake) {
         let no = |on: bool| on;
-        match self.roll(9) {
+        match self.roll(10) {
             0 => {
                 let no_work = [
                     None,
@@ -169,8 +174,10 @@ impl World {
                     Some(NoWork::Held),
                     Some(NoWork::Conflict),
                     Some(NoWork::Failed("The folder of web is not there.".into())),
+                    Some(NoWork::Away),
+                    Some(NoWork::Stopped),
                 ];
-                *fake.no_work.lock().unwrap() = no_work[self.roll(5) as usize].clone();
+                *fake.no_work.lock().unwrap() = no_work[self.roll(7) as usize].clone();
             }
             1 => *fake.refuse_posts.lock().unwrap() = no(self.roll(3) == 0),
             2 => *fake.no_view.lock().unwrap() = no(self.roll(3) == 0),
@@ -201,6 +208,16 @@ impl World {
                     _ => away.push(self.pick(&PEOPLE).to_string()),
                 }
             }
+            // A repository comes to this computer, or is at another one from now on.
+            8 => {
+                let repo = self.pick(&["web", "api"]);
+                let (of, is_here) = (self.pick(&["Saraa", "Tomo"]), self.roll(2) == 0);
+                let state = self.pick(&[Open::Yes, Open::Yes, Open::No, Open::Away, Open::Old]);
+                let mut connected = fake.connected.lock().unwrap();
+                connected.retain(|here| *here != repo);
+                connected.extend(is_here.then_some(repo));
+                fake.elsewhere.lock().unwrap().insert(repo, (of, state));
+            }
             _ => {}
         }
     }
@@ -208,8 +225,8 @@ impl World {
     /// The program: before it answers, others do things too.
     fn program(&self, fake: &Fake, run: &Run) -> Ran {
         self.check(fake, run);
-        let writes = !run.write.is_empty();
         let ask = fake.asked.lock().unwrap().last().unwrap().clone();
+        let writes = changes(run, &ask);
         self.with(&fake.me, |seen| seen.now.push((run.turn.clone(), writes, ask.branch)));
         for _ in 0..self.roll(4) {
             let at = self.roll(3) as usize;
@@ -283,7 +300,11 @@ impl World {
             .cloned()
             .expect("a turn is written down before it runs");
         assert!(turn.state == State::Working && *fake.takes_part.lock().unwrap());
-        let writes = !run.write.is_empty();
+        let writes = changes(run, &ask);
+        // It is at one computer: here, or at one other that lets it.
+        assert_eq!(run.there, !ask.there.is_empty());
+        assert!(!run.there || (run.read.is_empty() && run.write.is_empty() && run.graph.is_none()));
+        assert!(ask.there.iter().all(|(name, _)| *name == ask.there[0].0));
         let me = id_of(&fake.me);
         let posts = self.team.posts();
         let mut seen = self.seen.lock().unwrap();
@@ -414,6 +435,7 @@ fn week(seed: u64) {
         *fake.refuse_posts.lock().unwrap() = false;
         *fake.no_view.lock().unwrap() = false;
         *fake.linked.lock().unwrap() = true;
+        *fake.connected.lock().unwrap() = vec!["web", "api"];
         *fake.ready.lock().unwrap() = Ok(Ready {
             program: "codex".into(),
             label: "Codex".into(),

@@ -7,7 +7,8 @@
 //! nothing asks a question, nothing goes on when the call is over, and of the programs that the
 //! repository's own settings name none is started. What cannot be switched off is refused with
 //! a reason ([`Quiet::refuse_programs`]). What the user set up for the account (git-lfs, where
-//! passwords are kept) still holds.
+//! passwords are kept) still holds, but for the filters in a folder in which the agents of other
+//! members work: there somebody else says which file goes through which.
 
 use crate::checkout::some_of;
 use crate::git::{self, Filters, Output, Status};
@@ -149,7 +150,7 @@ pub(crate) struct Quiet {
     dir: PathBuf,
     filters: Filters,
     /// What goes before each command, as `-c` and `name=value`.
-    settings: Vec<String>,
+    pub(crate) settings: Vec<String>,
     env: Vec<(String, OsString)>,
     limit: Duration,
     /// What the settings of the repository name that a merge or a commit would start.
@@ -160,25 +161,31 @@ impl Quiet {
     /// Git in `dir`, where a call may take until `limit`. What the settings name is read here.
     /// `dir` is a folder that only the user works in; for every other there is [`Quiet::in_place`].
     pub(crate) fn at(dir: &Path, limit: Duration) -> Result<Quiet> {
-        Quiet::told(dir, &[], limit)
+        Quiet::told(dir, &[], limit, false)
+    }
+
+    /// The same without the filters of the account too, to make a folder for others.
+    pub(crate) fn for_others(dir: &Path, limit: Duration) -> Result<Quiet> {
+        Quiet::told(dir, &[], limit, true)
     }
 
     /// Git in a checkout that says nothing about where its repository is: every call names it.
+    /// In one that is for others no filter runs, also none of the account's.
     pub(crate) fn in_place(place: &Place, limit: Duration) -> Result<Quiet> {
-        Quiet::told(&place.folder, &place.variables(), limit)
+        Quiet::told(&place.folder, &place.variables(), limit, place.is_for_others())
     }
 
     /// The same for a `status` that comes every few seconds, which starts no hook: the settings
     /// are asked for only when their file has changed.
     pub(crate) fn for_a_look(place: &Place, limit: Duration) -> Result<Quiet> {
-        match plain::names_nothing(place)? {
+        match !place.is_for_others() && plain::names_nothing(place)? {
             true => Ok(Quiet::of(&place.folder, &place.variables(), limit, Named::default())),
             false => Quiet::in_place(place, limit),
         }
     }
 
-    fn told(dir: &Path, place: &[(&str, &OsStr)], limit: Duration) -> Result<Quiet> {
-        let filters = git::filters_with(dir, place)?;
+    fn told(dir: &Path, place: &[(&str, &OsStr)], limit: Duration, for_others: bool) -> Result<Quiet> {
+        let filters = git::filters_but(dir, place, for_others)?;
         let (programs, hooks) = named_programs(dir, place)?;
         let named = Named {
             filters,

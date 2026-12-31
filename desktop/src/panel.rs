@@ -1,9 +1,10 @@
 //! The menu-bar panel: a 360 px `WindowKind::PopUp` (a non-activating `NSPanel`) right under
 //! the status item, like JetBrains Toolbox. It shows the proxy pill with Start/Stop, the
-//! net tokens kept out of requests today, the chat that waits for an answer, what waits in the
-//! workspaces, the agents that work for one (with Stop, so that it is there without the window),
-//! the most recent projects with state dots, "Open Argus", the update badge and a "…" menu with
-//! Quit. It closes when it loses focus.
+//! net tokens kept out of requests today, the agents of members that ask to work on this computer
+//! (with the answers, since somebody waits at another computer), the chat that waits for an answer,
+//! what waits in the workspaces, the agents that work for one (with Stop, so that it is there
+//! without the window), the most recent projects with state dots, "Open Argus", the update badge
+//! and a "…" menu with Quit. It closes when it loses focus.
 //!
 //! Positioning: gpui places a window by its top-left corner relative to the top-left of the
 //! display given by `display_id` (`setFrameTopLeftPoint`), so the status item's frame is
@@ -23,7 +24,6 @@ use gpui_component::menu::DropdownMenu as _;
 use gpui_component::{Disableable as _, Icon, Root, Sizable as _, h_flex, v_flex};
 
 use crate::api::models::SessionRow;
-use crate::api::team::JoinRequest;
 use crate::app::{OpenArgus, OpenSettings, Quit};
 use crate::cli::DaemonAction;
 use crate::log::{debug, info};
@@ -34,7 +34,7 @@ use crate::ui::chats::data::ChatData;
 use crate::ui::chats::words;
 use crate::ui::icons;
 use crate::ui::projects::{fixtures, style};
-use crate::ui::team;
+use crate::ui::team::{self, core_cards};
 use crate::ui::widgets::{self, DotState};
 
 /// Panel width.
@@ -44,13 +44,16 @@ pub const HEIGHT: f32 = 380.;
 /// Gap between the menu bar and the panel.
 const GAP: f32 = 4.;
 
-/// How many projects are listed under the rows of what waits for the user: the panel has one
-/// height, and a row that waits takes the room of a project, the first one also a gap.
-fn top_projects(waiting: usize) -> usize {
-    match waiting {
-        0 => 5,
-        1 => 3,
-        _ => 2,
+/// What there is room for besides what waits for the user: whether the numbers of today are
+/// shown, and how many projects are listed. The panel has one height, and a row that waits takes
+/// the room of a project, the first one also a gap. The card about agents of members says all
+/// that a yes means, and takes the room of both.
+fn room(waiting: usize, card: bool) -> (bool, usize) {
+    match (card, waiting) {
+        (true, _) => (false, 0),
+        (false, 0) => (true, 5),
+        (false, 1) => (true, 3),
+        (false, _) => (true, 2),
     }
 }
 
@@ -183,11 +186,16 @@ fn open(anchor: Anchor, state: Entity<AppState>, cx: &mut App) {
 pub struct PanelView {
     state: Entity<AppState>,
     chats: Entity<ChatData>,
-    /// Who waits to be let into a workspace, by name. How many do is in the status; the names are
-    /// asked for once, while the panel is open and there is somebody.
-    joins: Vec<JoinRequest>,
-    /// How many there were when the names were asked for.
-    asked_for: i64,
+    /// Who waits to be let into a workspace, by name, and whose agents ask to work on
+    /// this computer. How many do is in the status; who they are is asked for once, while the panel is open and
+    /// there is somebody.
+    others: team::calls::Waiting,
+    /// How many wanted in, and how much waited in the workspaces, when it was asked for.
+    asked_for: (i64, i64),
+    /// The answer about agents of members is on its way.
+    answering: bool,
+    /// Why it did not get there.
+    refusal: Option<SharedString>,
     /// The agents were told to stop; the status says it a moment later.
     stopping: bool,
     _subscriptions: Vec<Subscription>,
@@ -199,7 +207,7 @@ impl PanelView {
         let chats = crate::app::chats(cx);
         let subscriptions = vec![
             cx.observe(&state, |this, _, cx| {
-                this.ask_for_names(cx);
+                this.ask_who_waits(cx);
                 cx.notify();
             }),
             cx.observe(&chats, |_, _, cx| cx.notify()),
@@ -219,12 +227,14 @@ impl PanelView {
         let mut view = Self {
             state,
             chats,
-            joins: Vec::new(),
-            asked_for: 0,
+            others: Default::default(),
+            asked_for: (0, 0),
+            answering: false,
+            refusal: None,
             stopping: false,
             _subscriptions: subscriptions,
         };
-        view.ask_for_names(cx);
+        view.ask_who_waits(cx);
         view
     }
 
@@ -240,26 +250,37 @@ impl PanelView {
         }
     }
 
-    /// Asks for the names of those who wait when their number is another one than before. With
-    /// nobody waiting nothing is asked: the first question about the team link makes the engine
-    /// write its device key, which is not the panel's to cause.
-    fn ask_for_names(&mut self, cx: &mut Context<Self>) {
-        let counted = self.joins_counted(cx);
+    /// How many things wait in the workspaces for the person, as the status says: agents of
+    /// members that ask are one of them.
+    fn needs_counted(&self, cx: &App) -> i64 {
+        let state = self.state.read(cx);
+        let team = state.status.as_ref().and_then(|status| status.team.as_ref());
+        match team {
+            Some(team) => team.needs,
+            None => i64::from(fixtures::enabled()),
+        }
+    }
+
+    /// Asks who waits when their number is another one than before. With nobody waiting nothing
+    /// is asked: the first question about the team link makes the engine write its device key,
+    /// which is not the panel's to cause.
+    fn ask_who_waits(&mut self, cx: &mut Context<Self>) {
+        let counted = (self.joins_counted(cx), self.needs_counted(cx));
         if counted == self.asked_for {
             return;
         }
         self.asked_for = counted;
-        if counted <= 0 {
-            self.joins.clear();
+        if counted.0 <= 0 && counted.1 <= 0 {
+            self.others = Default::default();
             return;
         }
-        let link = self.state.read(cx).call(cx, team::calls::link);
+        let others = self.state.read(cx).call(cx, team::calls::waiting);
         cx.spawn(async move |this, cx| {
             // Without an answer the row counts them.
-            let joins = link.await.map(|link| link.joins).unwrap_or_default();
+            let others = others.await.unwrap_or_default();
             this.update(cx, |this, cx| {
-                if this.asked_for > 0 {
-                    this.joins = joins;
+                if this.asked_for == counted {
+                    this.others = others;
                     cx.notify();
                 }
             })
@@ -268,31 +289,76 @@ impl PanelView {
         .detach();
     }
 
-    /// What waits in the workspaces. While that is only somebody who wants in, a click opens the
-    /// workspace, where the request stands with "Admit" and "Refuse".
+    /// Agents of members that ask to work on this computer, with the answers: those of the first
+    /// workspace, while the others are counted in the row below.
+    fn core_card(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let p = theme::palette(cx);
+        let one = self.others.asks.first()?;
+        let shown = core_cards::Shown {
+            named: true,
+            busy: self.answering,
+            inset: theme::MD,
+        };
+        let (view, workspace) = (cx.entity().downgrade(), one.workspace.clone());
+        let card = core_cards::card(one, shown, &p, move |open, cx| {
+            view.update(cx, |this, cx| this.answer(&workspace, open, cx)).ok();
+        });
+        let refusal = self.refusal.clone();
+        let refusal = refusal.map(|why| div().w_full().text_size(theme::CAPTION).text_color(p.bad).child(why));
+        let whole = v_flex().w_full().gap(theme::XS).child(card).children(refusal);
+        Some(whole.into_any_element())
+    }
+
+    /// Answers whether agents of members may work on this computer in a workspace.
+    fn answer(&mut self, workspace: &str, open: bool, cx: &mut Context<Self>) {
+        (self.answering, self.refusal) = (true, None);
+        cx.notify();
+        let id = workspace.to_string();
+        let answer = self.state.read(cx).call(cx, {
+            let id = id.clone();
+            move |client| team::calls::set_core(client, &id, open)
+        });
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            this.update(cx, |this, cx| {
+                this.answering = false;
+                match answer {
+                    // The status counts what waits anew a moment later.
+                    Ok(_) => this.others.asks.retain(|one| one.workspace != id),
+                    Err(error) => this.refusal = Some(error.to_string().into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// What waits in the workspaces, besides the one who has a card. While that is only somebody
+    /// who wants in, a click opens the workspace, where the request stands with "Admit" and
+    /// "Refuse".
     fn asked(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let p = theme::palette(cx);
         let state = self.state.read(cx);
         let status = state.status.as_ref().and_then(|status| status.team.as_ref());
+        let joins = &self.others.joins;
         let counted = match fixtures::enabled() {
-            true => self.joins.len() as i64,
+            true => joins.len() as i64,
             false => self.joins_counted(cx),
         };
+        let asks = self.others.asks.len() as i64;
         // The samples have no status: there only the requests count.
-        let waits = team::words::waits(status, &state.prefs.team_seen).max(counted);
+        let waits = team::words::waits(status, &state.prefs.team_seen).max(counted + asks);
+        let waits = waits - asks.min(1);
         let row = Row {
             id: "panel-joins".into(),
             icon: icons::users(),
-            name: team::words::waits_words(waits, &self.joins, counted)?.into(),
+            name: team::words::waits_words(waits, joins, counted)?.into(),
             note: if waits == counted { "" } else { "Workspaces" }.into(),
             dot: DotState::NeedsYou,
         };
         let only_joins = waits == counted;
-        let workspace = self
-            .joins
-            .first()
-            .filter(|_| only_joins)
-            .map(|join| join.workspace.clone());
+        let workspace = joins.first().filter(|_| only_joins).map(|join| join.workspace.clone());
         let state = self.state.clone();
         let row = row.build(&p, move |cx| {
             state.update(cx, |state, cx| match &workspace {
@@ -602,7 +668,9 @@ impl Render for PanelView {
         let today = self.today(cx);
         let waiting = [self.waiting(cx), self.asked(cx), self.at_work(cx)];
         let waiting: Vec<AnyElement> = waiting.into_iter().flatten().collect();
-        let projects = self.projects(top_projects(waiting.len()), cx);
+        let card = self.core_card(cx);
+        let (today_fits, top) = room(waiting.len(), card.is_some());
+        let projects = (top > 0).then(|| self.projects(top, cx));
         let footer = self.footer(cx);
         v_flex()
             .size_full()
@@ -613,15 +681,18 @@ impl Render for PanelView {
             .text_color(p.ink)
             .child(
                 v_flex()
+                    .id("panel-body")
                     .flex_1()
                     .min_h_0()
-                    .overflow_hidden()
-                    .gap(theme::XL)
+                    // All of it fits, but for a member or a repository with a very long name.
+                    .overflow_y_scroll()
+                    .gap(if today_fits { theme::XL } else { theme::MD })
                     .p(theme::LG)
                     .child(header)
-                    .child(today)
+                    .children(today_fits.then_some(today))
+                    .children(card)
                     .children((!waiting.is_empty()).then(|| v_flex().gap(px(1.)).children(waiting)))
-                    .child(projects),
+                    .children(projects),
             )
             .child(footer)
     }
@@ -649,7 +720,12 @@ mod tests {
 
     #[test]
     fn the_projects_give_way_to_what_waits_for_the_user() {
-        assert_eq!([0, 1, 2, 3].map(top_projects), [5, 3, 2, 2]);
+        assert_eq!(
+            [0, 1, 2, 3].map(|rows| room(rows, false)),
+            [(true, 5), (true, 3), (true, 2), (true, 2)]
+        );
+        // Somebody at another computer waits for the answer: the card says all of what goes there.
+        assert_eq!([0, 2].map(|rows| room(rows, true)), [(false, 0); 2]);
     }
 
     #[test]

@@ -17,7 +17,7 @@ use crate::lanes::{copies, is_lane_id};
 use crate::proto::{ChangesAnswer, ChangesAsk};
 use crate::repo;
 use crate::repos::is_repo_id;
-use crate::rule::Whose;
+use crate::rule::{Guest, Whose};
 use crate::team::{Inner, Space};
 use crate::text::{clean_line, clean_path, rfc3339};
 use crate::{Fingerprint, Stream};
@@ -204,9 +204,17 @@ impl Inner {
                 ("line", None) => Whom::Line,
                 ("mine", None) => Whom::Copy(space.me, Whose::Own),
                 ("agent", None) => Whom::Copy(space.me, Whose::Agent),
-                (other, None) => match other.strip_suffix(":agent") {
-                    Some(id) => Whom::Copy(member(id)?, copies::whose(true)),
-                    None => Whom::Copy(member(other)?, copies::whose(false)),
+                (other, None) => match (other.strip_suffix(":agent"), other.strip_suffix(":guest")) {
+                    (Some(id), _) => Whom::Copy(member(id)?, Whose::Agent),
+                    (None, None) => Whom::Copy(member(other)?, Whose::Own),
+                    (None, Some(id)) => {
+                        let guest = Guest::of(id).ok_or_else(|| anyhow!("`of` names nobody who takes part here."))?;
+                        let lid = branch.as_deref().unwrap_or_default();
+                        let on = need("on").map(|on| member(&on)).transpose()?;
+                        let on = on.or_else(|| space.host_of(&rid, lid, guest));
+                        let on = on.ok_or_else(|| anyhow!("There is no copy of this branch."))?;
+                        Whom::Copy(on, Whose::Guest(guest))
+                    }
                 },
             };
             let lid = match whom {
@@ -312,11 +320,16 @@ impl Inner {
         let name = {
             let st = self.state();
             let space = st.spaces.get(&want.workspace);
+            // An earlier Argus has no copies of guests.
+            let need = match want.whom {
+                Whom::Copy(_, Whose::Guest(_)) => crate::proto::KNOWS,
+                _ => crate::proto::LANES,
+            };
             let live = space
                 .and_then(|space| space.live.get(owner))
                 .filter(|live| live.connected);
             let name = space.map(|space| space.name_of(owner)).unwrap_or_default();
-            if live.is_none_or(|live| live.told.v < crate::proto::KNOWS) {
+            if live.is_none_or(|live| live.told.v < need) {
                 bail!("{name} is not online now.");
             }
             name
@@ -325,9 +338,15 @@ impl Inner {
             Whom::Line => ("line", None),
             Whom::Copy(_, Whose::Own) => ("own", None),
             Whom::Copy(_, Whose::Agent) => ("agent", None),
+            Whom::Copy(_, Whose::Guest(_)) => ("guest", None),
             Whom::Tree(_, name) => ("worktree", Some(name.clone())),
         };
+        let guest = match &want.whom {
+            Whom::Copy(_, Whose::Guest(guest)) => Some(guest.id().to_string()),
+            _ => None,
+        };
         let ask = ChangesAsk {
+            guest,
             t: "changes".to_string(),
             w: want.workspace.clone(),
             rid: want.rid.clone(),
@@ -586,6 +605,10 @@ impl Inner {
             ("line", _) => Whom::Line,
             ("own", _) => Whom::Copy(self.me(), Whose::Own),
             ("agent", _) => Whom::Copy(self.me(), Whose::Agent),
+            ("guest", _) => {
+                let guest = ask.guest.as_deref().and_then(Guest::of);
+                Whom::Copy(self.me(), Whose::Guest(guest.ok_or("no")?))
+            }
             ("worktree", Some(name)) => Whom::Tree(self.me(), name.clone()),
             _ => return Err("no"),
         };

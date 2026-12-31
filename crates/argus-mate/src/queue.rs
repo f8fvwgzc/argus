@@ -2,8 +2,8 @@
 //! waits. Nothing here has an effect: it looks at what is known and says what follows.
 
 use crate::ending;
-use crate::host::{Level, NotReady, Post, Ready, Space, Standing, View};
-use crate::records::{Asked, Kind, Rights, Talk, Thread, Turn, Waiting, DAY, HOUR};
+use crate::host::{Elsewhere, Level, NotReady, Open, Post, Ready, Repo, Space, Standing, View};
+use crate::records::{Asked, Core, Kind, Rights, Talk, Thread, Turn, Waiting, DAY, HOUR};
 use crate::words::{self, Code};
 use crate::RE_MAX;
 use std::collections::BTreeMap;
@@ -14,10 +14,6 @@ pub(crate) const OLD_AFTER: i64 = 4 * HOUR;
 /// A person's post is 0, an agent's one more than what it answers. A post with so many
 /// starts nobody.
 pub(crate) const CHAIN_MAX: u32 = 10;
-/// How long an agent waits for the answer of one that was named in front of it.
-pub(crate) const PATIENCE: i64 = 120;
-/// So many of all agents start at the same time.
-const AT_ONCE: usize = 3;
 /// After so many turns in a row that settled a conflict of one branch and repository, the
 /// next one there is for a person.
 pub(crate) const SETTLES_MAX: u32 = 2;
@@ -107,6 +103,8 @@ pub(crate) struct Next {
     pub kind: Kind,
     pub branch: Option<String>,
     pub repos: Vec<String>,
+    /// The member at whose computer these repositories are; `None`: they are here.
+    pub there: Option<Core>,
     /// By id.
     pub posts: Vec<String>,
     pub follows: Option<String>,
@@ -123,11 +121,6 @@ pub(crate) fn take_in(talk: &mut Talk, view: &View, posts: &[Post], now: i64) {
         if post.by_agent && post.mine {
             ask(talk, view, post);
             continue;
-        }
-        if post.by_agent {
-            for waiting in talk.waiting.iter_mut().filter(|w| post.re.contains(&w.post)) {
-                waiting.answered.entry(post.author.clone()).or_insert(now);
-            }
         }
         if post.by_viewer {
             continue;
@@ -256,6 +249,81 @@ fn used(turns: &[Turn], rights: &Rights, now: i64) -> (u32, u32, Option<(i64, bo
     (hour.len() as u32, day.len() as u32, until)
 }
 
+/// Of `repos` those a turn can work on, and the member at whose computer: `None` is here. One
+/// that is here goes first, and a run is never at two computers: of several members the one
+/// who has the most of them. Empty when there is none.
+pub(crate) fn grounds<'a>(view: &View, repos: impl IntoIterator<Item = &'a String>) -> (Vec<String>, Option<Core>) {
+    let repos: Vec<&Repo> = repos.into_iter().filter_map(|id| view.repo(id)).collect();
+    let ids = |of: &dyn Fn(&Repo) -> bool| -> Vec<String> {
+        let repos = repos.iter().filter(|repo| of(repo));
+        repos.map(|repo| repo.id.clone()).collect()
+    };
+    let here = ids(&Repo::is_here);
+    if !here.is_empty() {
+        return (here, None);
+    }
+    let mut most: (Vec<String>, Option<&Elsewhere>) = Default::default();
+    for core in repos.iter().filter_map(|repo| repo.there()) {
+        let its = ids(&|repo| repo.there().is_some_and(|other| other.member == core.member));
+        if its.len() > most.0.len() {
+            most = (its, Some(core));
+        }
+    }
+    let core = most.1.map(|core| Core {
+        member: core.member.clone(),
+        name: core.name.clone(),
+    });
+    (most.0, core)
+}
+
+/// Why a turn can work on none of `repos` at another computer; `None` when nobody else has one
+/// of them where agents could work at all.
+pub(crate) fn why_not_there<'a>(view: &View, repos: impl IntoIterator<Item = &'a String>) -> Option<(Code, String)> {
+    let mut repos = repos.into_iter().filter_map(|id| view.repo(id));
+    let core = repos.find_map(|repo| repo.elsewhere.as_ref())?;
+    match core.state {
+        Open::Yes => None,
+        Open::No => Some((Code::CoreClosed, words::core_closed(&core.name))),
+        Open::Away => Some((Code::CoreAway, words::core_away(&core.name))),
+        Open::Old => Some((Code::CoreOld, words::core_old(&core.name))),
+    }
+}
+
+/// The repositories of a question without a branch. Those that are here are all looked into.
+/// It goes to another computer when none is here, and when it names only such as are there.
+fn asked_about(view: &View, text: &str) -> (Vec<String>, Option<Core>) {
+    let ids = |repos: Vec<&Repo>| repos.into_iter().map(|repo| repo.id.clone()).collect::<Vec<_>>();
+    let all = ids(view.repos.iter().collect());
+    let named = ids(named(view, text));
+    let (_, core) = match named
+        .iter()
+        .any(|id| view.repo(id).is_some_and(|repo| repo.there().is_none()))
+    {
+        true => grounds(view, &all),
+        false => match grounds(view, &named) {
+            (_, None) => grounds(view, &all),
+            found => found,
+        },
+    };
+    let Some(core) = core else { return (Vec::new(), None) };
+    // What it does not name can still be needed for the answer.
+    let is_there = |repo: &&Repo| repo.there().is_some_and(|other| other.member == core.member);
+    (ids(view.repos.iter().filter(is_there).collect()), Some(core))
+}
+
+/// The repositories whose names stand in `text`.
+pub(crate) fn named<'a>(view: &'a View, text: &str) -> Vec<&'a Repo> {
+    let words: Vec<String> = text
+        .split_whitespace()
+        // Whom it names is no part of the question.
+        .filter(|word| !word.starts_with(['@', '＠']))
+        .flat_map(|word| word.split(|c: char| !(c.is_alphanumeric() || "-_.".contains(c))))
+        .map(|word| word.trim_matches('.').to_lowercase())
+        .collect();
+    let is_named = |repo: &&Repo| words.contains(&repo.name.to_lowercase());
+    view.repos.iter().filter(is_named).collect()
+}
+
 /// What is in the way of every post.
 struct Wall {
     standing: Standing,
@@ -286,8 +354,11 @@ fn wall(look: &Look, until: Option<(i64, bool)>) -> Option<Wall> {
     if !look.view.looked {
         return wall(Standing::Waiting, None, words::STARTING);
     }
-    if !look.view.repos.iter().any(|repo| repo.is_here()) {
-        return wall(Standing::NotReady, Some(Code::Repository), words::NO_REPOSITORY);
+    let is_usable = |repo: &Repo| repo.is_here() || repo.there().is_some();
+    if !look.view.repos.iter().any(is_usable) {
+        let of_core = why_not_there(look.view, look.view.repos.iter().map(|repo| &repo.id));
+        let (code, why) = of_core.unwrap_or_else(|| (Code::Repository, words::NO_REPOSITORY.to_string()));
+        return wall(Standing::NotReady, Some(code), &why);
     }
     if let Some(Err(not)) = look.ready {
         return wall(Standing::NotReady, None, &words::not_ready(not));
@@ -309,6 +380,7 @@ struct Want {
     kind: Kind,
     branch: Option<String>,
     repos: Vec<String>,
+    there: Option<Core>,
 }
 
 fn is_old(waiting: &Waiting, now: i64) -> bool {
@@ -340,7 +412,7 @@ fn want(look: &Look, waiting: &Waiting) -> Result<Want, (Code, String)> {
     if !waiting.go && waiting.at < look.rights.on_at {
         return Err((Code::Old, words::before(&waiting.name)));
     }
-    // What follows goes by the repositories that are here.
+    // What follows goes by where the repositories are.
     if !look.view.looked {
         return Err((Code::Next, words::STARTING.to_string()));
     }
@@ -348,8 +420,12 @@ fn want(look: &Look, waiting: &Waiting) -> Result<Want, (Code, String)> {
         kind: Kind::Talk,
         branch: waiting.branch.clone(),
         repos: Vec::new(),
+        there: None,
     };
     let mut name = "";
+    if waiting.branch.is_none() {
+        (want.repos, want.there) = asked_about(look.view, &waiting.text);
+    }
     if let Some(id) = &waiting.branch {
         let branch = look.view.branch(id);
         name = branch.map_or("", |branch| branch.name.as_str());
@@ -357,29 +433,21 @@ fn want(look: &Look, waiting: &Waiting) -> Result<Want, (Code, String)> {
             return Err((Code::Closed, words::CLOSED.to_string()));
         };
         let asked_for = waiting.work.as_ref().map_or(&branch.repos, |work| &work.repos);
-        let (here, away): (Vec<&String>, Vec<&String>) = asked_for
-            .iter()
-            .partition(|id| look.view.repo(id).is_some_and(|repo| repo.is_here()));
-        if here.is_empty() {
-            let names: Vec<String> = away
+        (want.repos, want.there) = grounds(look.view, asked_for);
+        if want.repos.is_empty() {
+            let names: Vec<String> = asked_for
                 .iter()
                 .filter_map(|id| look.view.repo(id))
                 .map(|repo| repo.name.clone())
                 .collect();
-            let why = match names.is_empty() {
+            let why = || match names.is_empty() {
                 true => words::NO_REPOSITORY.to_string(),
                 false => words::not_connected(&names),
             };
-            return Err((Code::Repository, why));
+            return Err(why_not_there(look.view, asked_for).unwrap_or_else(|| (Code::Repository, why())));
         }
-        want.repos = here.into_iter().cloned().collect();
         if look.rights.level >= Level::Changes {
             want.kind = Kind::Work;
-        }
-    }
-    if !waiting.go && waiting.work.is_none() {
-        if let Some((other, named)) = in_front(look, waiting) {
-            return Err((Code::Order, words::after(&other, named)));
         }
     }
     if look.now < waiting.later {
@@ -406,13 +474,14 @@ fn want(look: &Look, waiting: &Waiting) -> Result<Want, (Code, String)> {
     Ok(want)
 }
 
-/// Whose agent starts before this one: its person's name, and whether the post names it. One
-/// that is off, paused, at its limit, cannot run or is away is passed over. Each computer
-/// works this out alone, from the same post and what it was told of the others.
-fn in_front(look: &Look, waiting: &Waiting) -> Option<(String, bool)> {
-    let me = look.view.me.as_str();
+/// How many agents a post asks, and which place this one has among them. All of them start at
+/// the same time, so none can read who takes what: each computer works its place out alone,
+/// from the same post and from what it was told of the others. One that is off, paused, at its
+/// limit, cannot run or is away does nothing now and has no place. `None`: it asks nobody else.
+pub(crate) fn place(view: &View, waiting: &Waiting) -> Option<(usize, usize)> {
+    let me = view.me.as_str();
     let can_start = |id: &str| {
-        let member = look.view.member(id);
+        let member = view.member(id);
         member.is_some_and(|member| {
             let told = member.told.as_ref();
             member.online
@@ -422,43 +491,18 @@ fn in_front(look: &Look, waiting: &Waiting) -> Option<(String, bool)> {
                 })
         })
     };
-    let name = |id: &str| {
-        look.view
-            .member(id)
-            .map_or("", |member| member.name.as_str())
-            .to_string()
+    // Those that a post names stand in its order. All of them have no order there: the ids
+    // give one that is the same on every computer.
+    let mut asked: Vec<&str> = match waiting.all {
+        true => view.members.iter().map(|member| member.id.as_str()).collect(),
+        false => waiting.agents.iter().map(String::as_str).collect(),
     };
-    if let Some(mine) = waiting.agents.iter().position(|id| id == me) {
-        let mut start = waiting.seen;
-        for other in waiting.agents[..mine].iter().filter(|id| can_start(id)) {
-            let latest = start + PATIENCE;
-            start = match waiting.answered.get(other) {
-                Some(at) => (*at).clamp(start, latest),
-                None => latest,
-            };
-            if look.now < start {
-                return Some((name(other), true));
-            }
-        }
-        return None;
+    if waiting.all {
+        asked.sort_unstable();
     }
-    if !waiting.all {
-        return None;
-    }
-    let mut order: Vec<&str> = look
-        .view
-        .members
-        .iter()
-        .map(|member| member.id.as_str())
-        .filter(|id| *id == me || can_start(id))
-        .collect();
-    let place = |id: &&str| *blake3::hash(format!("{}:{id}", waiting.post).as_bytes()).as_bytes();
-    order.sort_by_key(place);
-    let group = order.iter().position(|id| *id == me)? / AT_ONCE;
-    if group == 0 || look.now >= waiting.seen + group as i64 * PATIENCE {
-        return None;
-    }
-    order.get(group * AT_ONCE - 1).map(|id| (name(id), false))
+    asked.retain(|id| *id == me || can_start(id));
+    let place = asked.iter().position(|id| *id == me)? + 1;
+    (asked.len() > 1).then_some((asked.len(), place))
 }
 
 /// How it stands with the agent in one workspace, and what can start.
@@ -526,7 +570,7 @@ fn work(look: &Look, wants: &[Option<Want>], settle: Option<Next>) -> Option<Nex
         .or_else(|| group(look, wants, asked))
 }
 
-/// The posts of one turn: they are for the same branch. The posts of whoever had the fewest
+/// The posts of one turn: they are for the same branch, and at the same computer. The posts of whoever had the fewest
 /// runs of the last hour go first, so that nobody who writes a lot keeps the others waiting.
 fn group(look: &Look, wants: &[Option<Want>], fits: impl Fn(&Waiting, &Want) -> bool) -> Option<Next> {
     let mut had: BTreeMap<&str, usize> = BTreeMap::new();
@@ -555,10 +599,12 @@ fn group(look: &Look, wants: &[Option<Want>], fits: impl Fn(&Waiting, &Want) -> 
             kind: want.kind,
             branch: want.branch.clone(),
             repos: want.repos.clone(),
+            there: want.there.clone(),
             posts: Vec::new(),
             follows: follows.clone(),
         });
-        if next.branch == want.branch && next.follows == follows && next.posts.len() < RE_MAX {
+        let is_alike = next.branch == want.branch && next.there == want.there && next.follows == follows;
+        if is_alike && next.posts.len() < RE_MAX {
             next.posts.push(waiting.post.clone());
         }
     }
@@ -585,12 +631,10 @@ fn conflicts(look: &Look, leave: &mut Vec<(String, String)>) -> Option<Next> {
                         leave.push((branch.id.clone(), conflict.repo.clone()));
                     }
                 }
-                _ if look.view.repo(&conflict.repo).is_some_and(|repo| repo.is_here()) => {
-                    repos.push(conflict.repo.clone());
-                }
-                _ => {}
+                _ => repos.push(conflict.repo.clone()),
             }
         }
+        let (repos, there) = grounds(look.view, &repos);
         let works = look
             .running
             .iter()
@@ -604,6 +648,7 @@ fn conflicts(look: &Look, leave: &mut Vec<(String, String)>) -> Option<Next> {
                 kind: Kind::Settle,
                 branch: Some(branch.id.clone()),
                 repos,
+                there,
                 ..Next::default()
             });
         }
@@ -615,17 +660,24 @@ pub(crate) fn settled_key(branch: &str, repo: &str) -> String {
     format!("{branch}/{repo}")
 }
 
-/// The conversation that a turn goes on in; `None`: it begins one.
-pub(crate) fn thread(talk: &Talk, branch: Option<&str>, program: &str, now: i64) -> Option<Thread> {
+/// The conversation that a turn goes on in; `None`: it begins one. One that read the code at
+/// another computer (`there`) knows it by other tools and is told other rules: it goes on only
+/// where it was.
+pub(crate) fn thread(talk: &Talk, branch: Option<&str>, there: &str, program: &str, now: i64) -> Option<Thread> {
     let thread = talk.threads.get(branch.unwrap_or(""))?;
+    if thread.there != there {
+        return None;
+    }
     let goes_on = branch.is_some() || (now - thread.ended < TALK_REST && thread.turns < TALK_TURNS);
     (goes_on && !thread.id.is_empty() && thread.program == program).then(|| thread.clone())
 }
 
 /// Whether posts, or a conflict in a branch, wait for something only the user can do. A
-/// conflict that the user has to settle is counted with the branches.
+/// conflict that the user has to settle is counted with the branches. What only the person of
+/// another computer can do is not for this one.
 pub(crate) fn needs(out: &Outlook) -> bool {
-    let cannot = out.standing == Standing::NotReady && (out.settles || !out.reasons.is_empty());
+    let is_of_core = out.code.is_some_and(Code::is_of_core);
+    let cannot = out.standing == Standing::NotReady && !is_of_core && (out.settles || !out.reasons.is_empty());
     let waits = |code: &Code| matches!(code, Code::Held | Code::Old | Code::Level | Code::Repository);
     cannot || out.reasons.iter().any(|(code, _)| waits(code))
 }

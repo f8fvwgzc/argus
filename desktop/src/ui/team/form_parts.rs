@@ -1,6 +1,6 @@
 //! What the forms of a workspace share: how one sends and closes, the name behind `@`, the
-//! address the team link listens on, the rows of a choice, and the repositories of this
-//! computer to tick.
+//! address the team link listens on, the rows of a choice, the repositories of this computer to
+//! tick, and whether agents of members may work on this computer.
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -11,10 +11,11 @@ use gpui_component::button::Button;
 use gpui_component::checkbox::Checkbox;
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::radio::{Radio, RadioGroup};
+use gpui_component::switch::Switch;
 use gpui_component::{Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 
 use super::dialogs::{label, quiet};
-use super::{calls, link_page};
+use super::{calls, core_words, link_page};
 use crate::api::projects::Project;
 use crate::api::team::{LinkPatch, TeamLink, WorkspaceRow};
 use crate::api::{ApiError, Client};
@@ -282,6 +283,41 @@ pub(super) fn tick_folders(
         .max_h(px(176.))
         .overflow_y_scroll()
         .child(v_flex().w_full().children(rows))
+        .into_any_element()
+}
+
+/// Whether agents of members may work on this computer, with what that means (`means`): the
+/// person reads it before the click that sends it.
+pub(super) fn core_switch(
+    id: impl Into<gpui::ElementId>,
+    on: bool,
+    means: &'static str,
+    disabled: bool,
+    p: &Palette,
+    click: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let words = v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap(px(2.))
+        .child(
+            div()
+                .text_size(theme::MESSAGE)
+                .text_color(p.ink)
+                .child(core_words::SWITCH),
+        )
+        .child(quiet(means, p));
+    let switch = Switch::new(id)
+        .checked(on)
+        .disabled(disabled)
+        .accessibility_label(core_words::SWITCH)
+        .on_click(click);
+    h_flex()
+        .w_full()
+        .items_start()
+        .gap(theme::LG)
+        .child(words)
+        .child(div().flex_none().child(switch))
         .into_any_element()
 }
 

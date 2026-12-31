@@ -22,15 +22,20 @@ mod halfway;
 mod joined;
 mod known;
 mod modules;
+mod reading;
 mod settle;
 mod undo;
 
 pub use check::check_tree;
 pub(crate) use check::check_with;
-pub use copies::{forward, look, look_sorted, make_copy, remove_copy, Copy, Forward, Seen, Whose};
+pub use copies::{
+    forward, leave_copy, look, look_sorted, make_copy, make_guest_copy, remove_copy, take_back_copy, Copy, Forward,
+    Seen, Whose,
+};
 pub(crate) use halfway::take_back;
 pub use joined::{can_merge, contains, has, join, Joined};
 pub use known::{dates, heads_of, meets, only_mine, shared};
+pub use reading::{reading_folder, readings, ready_to_read, remove_reading};
 pub use settle::{settle_done, settle_left, settle_start, settle_stop, Settling, FIT};
 pub use undo::undo;
 
@@ -131,7 +136,7 @@ fn blobs(mut said: &[u8]) -> Vec<Option<&[u8]>> {
 }
 
 /// The names in a list that git ends with NUL characters.
-fn names_in(listed: &[u8]) -> Vec<String> {
+pub(crate) fn names_in(listed: &[u8]) -> Vec<String> {
     let names = listed.split(|b| *b == 0).filter(|name| !name.is_empty());
     names.map(|name| String::from_utf8_lossy(name).into_owned()).collect()
 }

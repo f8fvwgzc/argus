@@ -10,13 +10,17 @@
 //!   [x] shop-api    ~/src/shop-api
 //!   [ ] cart-demo   in the workspace demo
 //!   Choose another folder…
+//!  Members' agents work on this computer                              [on]
+//!  They read the code of these repositories and change it in folders …
 //!  Address     [192.168.1.20 · LAN v]          only while the link is off
 //!  Members see your name, your branches there and the names of the files you change.
 //!                              Cancel   Make workspace
 //! ```
 //!
 //! Nothing is ticked but the repository the form was opened for: a guess would show the wrong
-//! one to others. Once it is made its chat shows, where the rest is asked.
+//! one to others. The computer of who makes a workspace is where the agents of the others work:
+//! the switch is on and says what that means. It is not there with an engine that does not know
+//! it. Once the workspace is made its chat shows, where the rest is asked.
 
 use gpui::App;
 use gpui::prelude::FluentBuilder as _;
@@ -28,10 +32,12 @@ use gpui_component::dialog::DialogId;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{Disableable as _, WindowExt as _, v_flex};
 
-use super::calls;
 use super::data::TeamData;
 use super::dialogs::{field, label, plain_refusal, quiet, refused, refused_field};
-use super::form_parts::{self, Folder, address_field, choose_folder, folders, link_first, tick_folders, who_you_are};
+use super::form_parts::{
+    self, Folder, address_field, choose_folder, core_switch, folders, link_first, tick_folders, who_you_are,
+};
+use super::{calls, core_words};
 use crate::api::team::TeamLink;
 use crate::state::WorkspacePart;
 use crate::theme;
@@ -85,6 +91,8 @@ struct NewForm {
     your_name: Entity<InputState>,
     /// The projects whose repositories the workspace begins with.
     ticked: Vec<SharedString>,
+    /// Agents of members may work on this computer.
+    open: bool,
     /// Where the link listens once it is turned on.
     address: Option<String>,
     sent: bool,
@@ -131,6 +139,7 @@ pub fn open(data: &Entity<TeamData>, project: Option<SharedString>, window: &mut
             name,
             your_name,
             ticked: first.map(|folder| folder.project).into_iter().collect(),
+            open: true,
             address: form_parts::first_address(&link),
             sent: false,
             refusal: None,
@@ -164,6 +173,11 @@ impl NewForm {
     fn typed(&self, cx: &App) -> (String, String) {
         let text = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
         (text(&self.name), text(&self.your_name))
+    }
+
+    /// The form asks whether agents of members may work here: the engine knows it.
+    fn asks_for_guests(&self, cx: &App) -> bool {
+        self.data.read(cx).link.as_ref().is_some_and(|link| link.knows_guests())
     }
 
     /// The address the link is turned on at: nothing while it is on.
@@ -211,6 +225,7 @@ impl NewForm {
         cx.notify();
         let projects: Vec<String> = self.ticked.iter().map(SharedString::to_string).collect();
         let address = self.address.clone().filter(|_| off);
+        let open = self.asks_for_guests(cx).then_some(self.open);
         let data = self.data.clone();
         let state = data.read(cx).app_state().clone();
         form_parts::send(
@@ -219,7 +234,7 @@ impl NewForm {
             cx,
             move |client| {
                 link_first(client, address.as_deref())?;
-                calls::new_workspace(client, &name, &me, &projects)
+                calls::new_workspace(client, &name, &me, &projects, open)
             },
             move |workspace, cx| {
                 let id = workspace.id.clone();
@@ -305,6 +320,19 @@ impl Render for NewForm {
                 ),
             )
             .children(self.refusal(About::Repositories).map(|why| refused(why, &p)));
+        let guests = self.asks_for_guests(cx).then(|| {
+            core_switch(
+                "team-new-core",
+                self.open,
+                core_words::MEANS,
+                self.sent,
+                &p,
+                cx.listener(|this, on: &bool, _, cx| {
+                    this.open = *on;
+                    cx.notify();
+                }),
+            )
+        });
         let address = off.then(|| {
             address_field(
                 "team-new-address",
@@ -338,6 +366,7 @@ impl Render for NewForm {
                     .children(you.map(|you| quiet(you, &p))),
             )
             .child(repositories)
+            .children(guests)
             .children(address)
             .child(quiet(MEMBERS_SEE, &p))
             .children(self.refusal(About::Whole).map(|why| refused(why, &p)));

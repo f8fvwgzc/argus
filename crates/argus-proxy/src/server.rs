@@ -50,15 +50,19 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response};
 
 mod graph_calls;
+mod guests;
 mod listen;
 mod mate;
 mod team;
+pub mod there;
+
+pub use listen::Serving;
 
 use graph_calls::{folder_asked, is_open, is_without_memory, named_folders, named_paths};
 
@@ -2762,6 +2766,10 @@ impl Daemon {
             *lock(&repo.index_seconds) = Some(started.elapsed().as_secs_f64());
             // A repository listed as ready has its warnings too.
             let _ = bulky.join();
+            // And its counts, also for a status that comes while the graph is in use already.
+            if let RepoState::Ready(server) = &state {
+                *lock(&repo.stats) = server.store().stats().unwrap_or_default();
+            }
             *lock(&repo.state) = state;
             daemon.share_facts(&repo);
         });
@@ -4965,7 +4973,12 @@ impl Daemon {
                 "The folder no longer exists (deleted or moved). Remove it from the list.".to_string(),
                 Vec::new(),
             ),
-            None => ("ready", String::new(), lock(&repo.stats).clone()),
+            None => {
+                let stats = lock(&repo.stats).clone();
+                // They are read before it is ready for the first time.
+                let word = if stats.is_empty() { "indexing" } else { "ready" };
+                (word, String::new(), stats)
+            }
             Some(RepoState::Indexing) => ("indexing", String::new(), Vec::new()),
             Some(RepoState::Failed(e)) => ("failed", e.clone(), Vec::new()),
             Some(RepoState::Ready(server)) => {
@@ -5977,6 +5990,8 @@ impl Daemon {
             self.api(request);
         } else if path == "/mcp" || path == "/mcp/" {
             self.mcp(request);
+        } else if Daemon::is_there(path) {
+            self.answer_there(request);
         } else if (path == "/" || path == "/index.html") && *request.method() == Method::Get {
             let mut response = Response::from_string(UI);
             if let Some(h) = header("Content-Type", "text/html; charset=utf-8") {
@@ -6761,10 +6776,23 @@ pub fn run(daemon: Arc<Daemon>, server: tiny_http::Server) {
     // asked before somebody looks.
     std::thread::spawn(argus_core::programs::find_codex);
     let socket = lock(&daemon.socket).take().expect("bind() made the server");
-    listen::serve(server, &socket, move |request| {
+    listen::serve(server, socket, &AtomicBool::new(false), move |request| {
         let daemon = daemon.clone();
         std::thread::spawn(move || daemon.handle(request));
     });
+}
+
+/// Serve as [`run`] does, in a thread of this program and without the daily work, until the
+/// value is dropped. It does not keep the daemon.
+pub fn serve(daemon: &Arc<Daemon>) -> Result<Serving> {
+    let (server, _) = bind(daemon)?;
+    let socket = lock(&daemon.socket).take().expect("bind() made the server");
+    let daemon = Arc::downgrade(daemon);
+    Serving::start(server, socket, move |request| {
+        if let Some(daemon) = daemon.upgrade() {
+            std::thread::spawn(move || daemon.handle(request));
+        }
+    })
 }
 
 /// The folders the page's picker shows for `path`. With no path it starts at
@@ -7657,6 +7685,32 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_in_use_is_ready_only_with_its_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let [project, worktree, _] = checkouts(&root);
+        let daemon = daemon_in(&root);
+        let told = |root: &Path| {
+            let repo = daemon.holding(root).unwrap();
+            let _in_use = lock(&repo.state);
+            let told = daemon.repo_json(&repo);
+            (
+                told["state"].as_str().unwrap().to_string(),
+                told["files"].as_i64().unwrap(),
+            )
+        };
+        add_indexing(&daemon, &worktree);
+        assert_eq!(told(&worktree), ("indexing".to_string(), 0));
+        daemon.add_repo(&project).unwrap();
+        assert!(daemon.wait_ready(&project, Duration::from_secs(60)).is_some());
+        let (state, files) = told(&project);
+        assert!(
+            state == "ready" && files > 0,
+            "{state} {files}: no status was asked for before"
+        );
+    }
+
+    #[test]
     fn an_index_that_panics_has_failed() {
         let state = RepoState::after(|| panic!("slice index out of range"));
         let RepoState::Failed(why) = state else {
@@ -8053,6 +8107,27 @@ mod tests {
             .filter(|line| line.starts_with("- [experience] Commit "));
         assert_eq!(commits.count(), 1, "{history}");
         assert!(!recalled(&other, "cache amounts").contains("cents"), "another project");
+    }
+
+    #[test]
+    fn a_folder_of_a_member_that_is_gone_takes_its_graph_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let [project, worktree, _] = checkouts(&root);
+        let daemon = daemon_in(&root);
+        for repo in [&project, &worktree] {
+            daemon.add_repo(repo).unwrap();
+            assert!(daemon.wait_ready(repo, Duration::from_secs(60)).is_some());
+        }
+        let host: &dyn argus_team::Host = &*daemon;
+        let (kept, graph) = (daemon.graph_dir(&project), daemon.graph_dir(&worktree));
+        host.folder_gone(&worktree);
+        assert!(graph.exists(), "the folder is still there");
+        std::fs::remove_dir_all(&worktree).unwrap();
+        host.folder_gone(&worktree);
+        assert!(!graph.exists() && kept.exists());
+        let listed: Vec<PathBuf> = lock(&daemon.repos).keys().cloned().collect();
+        assert_eq!(listed, [project]);
     }
 
     #[test]

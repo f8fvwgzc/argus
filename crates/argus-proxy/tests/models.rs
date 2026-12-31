@@ -3,7 +3,7 @@
 //! provider kept from the model, and a reasoning level that is changed inside a
 //! conversation.
 use argus_core::codex_setup::{CodexRoute, CodexSetup};
-use argus_proxy::server::{bind, Config, Daemon, ReadSetup};
+use argus_proxy::server::{serve as serve_here, Config, Daemon, ReadSetup, Serving};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -79,8 +79,7 @@ struct Argus {
     base: String,
     provider: Provider,
     agent: ureq::Agent,
-    server: Arc<tiny_http::Server>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    serving: Serving,
     daemon: Arc<Daemon>,
     dir: Arc<tempfile::TempDir>,
     _open: MutexGuard<'static, ()>,
@@ -110,15 +109,8 @@ fn start(dir: Arc<tempfile::TempDir>, codex: CodexSetup) -> Argus {
     cfg.codex_home = Some(dir.path().join("codex"));
     cfg.codex_setup = ReadSetup::new(move || codex.clone());
     let daemon = Daemon::open(cfg).unwrap();
-    let (server, addr) = bind(&daemon).unwrap();
-    let server = Arc::new(server);
-    let (listening, serving) = (server.clone(), daemon.clone());
-    let thread = std::thread::spawn(move || {
-        for request in listening.incoming_requests() {
-            let daemon = serving.clone();
-            std::thread::spawn(move || daemon.handle(request));
-        }
-    });
+    let serving = serve_here(&daemon).unwrap();
+    let addr = serving.address;
     Argus {
         base: format!("http://{addr}"),
         provider,
@@ -127,8 +119,7 @@ fn start(dir: Arc<tempfile::TempDir>, codex: CodexSetup) -> Argus {
             .timeout_global(Some(LONG))
             .build()
             .into(),
-        server,
-        thread: Some(thread),
+        serving,
         daemon,
         dir,
         _open: open,
@@ -139,10 +130,7 @@ impl Drop for Argus {
     /// Stop listening and wait until nothing else holds the daemon, so that its
     /// databases are closed.
     fn drop(&mut self) {
-        self.server.unblock();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        self.serving.end();
         let deadline = Instant::now() + Duration::from_secs(60);
         while Arc::strong_count(&self.daemon) > 1 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));

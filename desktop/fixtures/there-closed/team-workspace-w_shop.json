@@ -1,0 +1,191 @@
+{
+  "now": "2026-12-29T10:45:00Z",
+  "id": "w_shop",
+  "name": "shop",
+  "project_id": "",
+  "role": "participant",
+  "admin": "5d17c0be94a2386f71e5d3084bc9a6f2e80d47b1365c92fa0e8b7d4163c5f29a",
+  "me": "d09b5f37a2e84c16b3f70d9e15c8a42670e3b1f9d4a86c2507b9e1d38f4a6c52",
+  "agents_read": true,
+  "invite": null,
+  "repos": [
+    {
+      "id": "r_7c1e4a90b2d35f68",
+      "name": "web",
+      "kind": "frontend",
+      "first": true,
+      "project_id": null,
+      "path": null,
+      "candidates": [],
+      "here": [
+        "5d17c0be94a2386f71e5d3084bc9a6f2e80d47b1365c92fa0e8b7d4163c5f29a"
+      ],
+      "can_remove": false,
+      "elsewhere": {
+        "member": "5d17c0be94a2386f71e5d3084bc9a6f2e80d47b1365c92fa0e8b7d4163c5f29a",
+        "name": "Bat",
+        "state": "closed"
+      }
+    },
+    {
+      "id": "r_2b9d6f03e8a14c57",
+      "name": "api",
+      "kind": "backend",
+      "first": false,
+      "project_id": null,
+      "path": null,
+      "candidates": [],
+      "here": [
+        "5d17c0be94a2386f71e5d3084bc9a6f2e80d47b1365c92fa0e8b7d4163c5f29a"
+      ],
+      "can_remove": false,
+      "elsewhere": {
+        "member": "5d17c0be94a2386f71e5d3084bc9a6f2e80d47b1365c92fa0e8b7d4163c5f29a",
+        "name": "Bat",
+        "state": "closed"
+      }
+    }
+  ],
+  "branches": [
+    {
+      "id": "b_0000000000000001",
+      "name": "fix-login",
+      "state": "open",
+      "made_by": {
+        "member": "5d17c0be94a2386f71e5d3084bc9a6f2e80d47b1365c92fa0e8b7d4163c5f29a",
+        "name": "Bat",
+        "agent": false
+      },
+      "made_at": "2026-12-29T09:30:00Z",
+      "at": "2026-12-29T10:44:20Z",
+      "repos": [
+        {
+          "repo": "r_7c1e4a90b2d35f68",
+          "connected": false,
+          "line": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+          "start": "9e1c3a5b7d8f60124a6c8e0b2d4f6a8c0e2b4d61",
+          "files": 3,
+          "ahead": 2,
+          "waits_for": null,
+          "copy": null,
+          "agent_copy": null,
+          "others": [],
+          "guests": [],
+          "conflicts": [],
+          "stuck": [],
+          "pull": null,
+          "pull_ready": null,
+          "publishing": null
+        }
+      ]
+    }
+  ],
+  "agent": {
+    "chosen": true,
+    "level": "changes",
+    "program": "codex",
+    "label": "Codex",
+    "use": null,
+    "draft": true,
+    "per_hour": 10,
+    "per_day": 40,
+    "state": "not_ready",
+    "why": "core_closed",
+    "until": null,
+    "hour": 0,
+    "today": 0,
+    "turn": null,
+    "waiting": [
+      {
+        "post": "p_d09b5f37a2e8_4",
+        "at": "2026-12-29T10:40:30Z",
+        "name": "Tomo",
+        "agent": false,
+        "text": "@tomo-agent please fix #fix-login: the message comes twice.",
+        "branch": null,
+        "code": "core_closed",
+        "why": "core_closed"
+      }
+    ]
+  },
+  "members": [
+    {
+      "id": "5d17c0be94a2386f71e5d3084bc9a6f2e80d47b1365c92fa0e8b7d4163c5f29a",
+      "name": "Bat",
+      "role": "admin",
+      "me": false,
+      "state": "online",
+      "last_seen": "2026-12-29T10:45:00Z",
+      "handle": "bat",
+      "version": 3,
+      "takes_part": true,
+      "agent": {
+        "handle": "bat-agent",
+        "by": "claude",
+        "level": "changes",
+        "state": "ready",
+        "branch": null,
+        "since": null,
+        "until": null,
+        "why": null
+      },
+      "worktrees": [],
+      "running": []
+    },
+    {
+      "id": "81c4e02b97d35a6f0e1b4c8d72a9f3564b0d8e17c3a52f96e4d1b70a2c8f5e93",
+      "name": "Saraa",
+      "role": "participant",
+      "me": false,
+      "state": "online",
+      "last_seen": "2026-12-29T10:45:00Z",
+      "handle": "saraa",
+      "version": 3,
+      "takes_part": true,
+      "agent": {
+        "handle": "saraa-agent",
+        "by": "claude",
+        "level": "changes",
+        "state": "ready",
+        "branch": null,
+        "since": null,
+        "until": null,
+        "why": null
+      },
+      "worktrees": [],
+      "running": []
+    },
+    {
+      "id": "d09b5f37a2e84c16b3f70d9e15c8a42670e3b1f9d4a86c2507b9e1d38f4a6c52",
+      "name": "Tomo",
+      "role": "participant",
+      "me": true,
+      "state": "online",
+      "last_seen": "2026-12-29T10:45:00Z",
+      "handle": "tomo",
+      "version": 3,
+      "takes_part": true,
+      "agent": {
+        "handle": "tomo-agent",
+        "by": "codex",
+        "level": "changes",
+        "state": "not_ready",
+        "branch": null,
+        "since": null,
+        "until": null,
+        "why": "core_closed"
+      },
+      "worktrees": [],
+      "running": []
+    }
+  ],
+  "shared": [],
+  "overlaps": [],
+  "drafts": [],
+  "last_seq": 4,
+  "agents_paused": null,
+  "show_open": false,
+  "needs": 0,
+  "core": null,
+  "lost": null
+}

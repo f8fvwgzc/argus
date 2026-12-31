@@ -20,11 +20,11 @@ use crate::mentions::Looked;
 use crate::namesakes::{without_source, Namesake, Namesakes, ANSWERED};
 use anyhow::{bail, Result};
 use argus_core::inside::{inside, is_file_inside};
+use argus_core::secrets::{leads_to_secret, looks_secret};
 use argus_core::{content_hash, Hit, NodeLabel, NodeRec};
 use argus_memory::{
     recall, refresh_pages, retain, search_pages, Asked, Outcome, RecallOptions, RetainInput, Said, BRANCH_TAG,
 };
-use argus_projects::commit::looks_secret;
 use argus_retrieve::budget::{count, truncate_lines, DEFAULT_TOOL_BUDGET};
 use argus_retrieve::definitions;
 use argus_retrieve::members;
@@ -756,7 +756,11 @@ struct ToShow {
 /// Said for a file that is there: a program asks for it that may be shut out of it, and the
 /// answer goes to a model in any case.
 fn file_is_secret(file: &str) -> String {
-    format!("{file}: a file with this name often holds passwords or keys, so Argus does not open it.\n")
+    let what = match looks_secret(file) {
+        true => "a file with this name often holds passwords or keys",
+        false => "this name leads to a file that often holds passwords or keys",
+    };
+    format!("{file}: {what}, so Argus does not open it.\n")
 }
 
 fn file_is_gone(file: &str) -> String {
@@ -2040,6 +2044,12 @@ impl Server {
         out
     }
 
+    /// Whether a file is likely to hold passwords or keys: by its name, however that is written, or
+    /// by the name of the file a link leads to.
+    fn is_secret(&self, rel: &str) -> bool {
+        looks_secret(rel) || leads_to_secret(&self.root, rel)
+    }
+
     /// A file as it is now. `None` when it is gone, or cannot be read.
     fn file_now(&self, rel: &str) -> Result<Option<FileNow>> {
         FileNow::read(self.store.as_ref(), &self.root, rel)
@@ -2094,7 +2104,7 @@ impl Server {
             Ok(rel) => rel,
             Err(e) => return Ok(format!("{e}\n")),
         };
-        if looks_secret(&rel) {
+        if self.is_secret(&rel) {
             return Ok(file_is_secret(&rel));
         }
         let Some(now) = self.file_now(&rel)? else {
@@ -2279,7 +2289,7 @@ impl Server {
             .or_else(|| file.and_then(|f| clean_target(f).lines));
         if let Some(file) = file {
             match self.resolve_file(file) {
-                Ok(rel) if looks_secret(&rel) => out.push_str(&file_is_secret(&rel)),
+                Ok(rel) if self.is_secret(&rel) => out.push_str(&file_is_secret(&rel)),
                 Ok(rel) => {
                     let now = self.file_now(&rel)?;
                     let total = now.as_ref().map_or(0, |now| now.text().lines().count());

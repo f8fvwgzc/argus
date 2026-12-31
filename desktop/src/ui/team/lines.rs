@@ -13,7 +13,7 @@ use super::data::{PAUSE, TeamData};
 use super::ready_card::and;
 use super::words::{Local, files, moment};
 use crate::api::team::{Workspace, unix_of};
-use crate::api::workspace::{Branch, Of, waits};
+use crate::api::workspace::{Branch, Of, Whose, waits};
 use crate::theme::{self, Palette};
 use crate::ui::overlay::{ButtonHeights as _, Question};
 use crate::ui::widgets::{self, Tone};
@@ -32,8 +32,9 @@ pub fn paused(workspace: &Workspace, now: i64, local: Local) -> Option<String> {
     ))
 }
 
-/// The branches where the own changes do not fit, and what to say about each.
-pub fn conflicts(workspace: &Workspace) -> Vec<(String, String)> {
+/// The branches where changes do not fit that this person has to fix, what to say about each, and
+/// whose changes the page shows: the own ones, or those a member's agent made on this computer.
+pub fn conflicts(workspace: &Workspace) -> Vec<(String, Of, String)> {
     let line = |branch: &Branch| {
         let mine = branch.repos.iter().filter_map(|repo| {
             let own = repo.conflicts.iter().filter(|c| c.mine && !c.by_agent);
@@ -41,12 +42,13 @@ pub fn conflicts(workspace: &Workspace) -> Vec<(String, String)> {
             (count > 0).then(|| format!("{} in {}", files(count), workspace.repo_name(&repo.repo)))
         });
         let places: Vec<String> = mine.collect();
+        let (whose, of) = branch_words::mine_to_fix(workspace, branch);
         let text = format!(
-            "Your changes in #{} do not fit with what others sent: {}.",
+            "{whose} in #{} do not fit with what others sent: {}.",
             branch.name,
             and(&places)
         );
-        (!places.is_empty()).then(|| (branch.id.clone(), text))
+        (!places.is_empty()).then(|| (branch.id.clone(), of, text))
     };
     workspace.open_branches().filter_map(line).collect()
 }
@@ -119,13 +121,13 @@ pub fn lines(data: &Entity<TeamData>, workspace: &Workspace, p: &Palette, cx: &A
     }
     // The page of that branch says it itself, with what can be done about it.
     let open = data.read(cx).app_state().read(cx).place.open_branch().map(String::from);
-    for (branch, text) in conflicts(workspace) {
+    for (branch, of, text) in conflicts(workspace) {
         if open.as_ref() == Some(&branch) {
             continue;
         }
         let (state, id) = (data.read(cx).app_state().clone(), id.clone());
         let show = button(format!("team-conflict-{branch}"), "Show").on_click(move |_, _, cx| {
-            state.update(cx, |state, cx| state.open_branch(&id, &branch, Of::Mine, cx));
+            state.update(cx, |state, cx| state.open_branch(&id, &branch, of.clone(), cx));
         });
         lines.push(line(text, vec![show], p));
     }
@@ -191,7 +193,7 @@ impl TeamData {
             move |client| {
                 let mut left = 0;
                 for repo in &repos {
-                    left += calls::send_changes(client, &workspace, &branch, repo, true)?
+                    left += calls::send_changes(client, &workspace, &branch, repo, &Whose::MyAgent)?
                         .left_out
                         .len();
                 }
@@ -232,7 +234,9 @@ impl TeamData {
 mod tests {
     use super::*;
     use crate::api::team::Member;
-    use crate::api::workspace::{BranchRepo, Conflict, LeftOut, MyAgent, Paused, Repo, Waiting, WorkCopy, branch};
+    use crate::api::workspace::{
+        BranchRepo, Conflict, GuestCopy, LeftOut, MyAgent, Paused, Repo, Waiting, WorkCopy, branch, copy,
+    };
 
     fn shop(repos: Vec<BranchRepo>) -> Workspace {
         Workspace {
@@ -293,8 +297,48 @@ mod tests {
             with(conflict(true, false)),
             [(
                 "b_1".to_string(),
+                Of::Mine,
                 "Your changes in #fix-login do not fit with what others sent: 2 files in web.".to_string()
             )]
+        );
+        // What the agent of a member made on this computer is not called the person's own, and the
+        // page opens at the folder it is in.
+        let guest = |name: &str| GuestCopy {
+            member: "tomo".into(),
+            name: name.into(),
+            on: "bat".into(),
+            state: copy::FIXING.into(),
+            ..Default::default()
+        };
+        let left = |from_name: Option<&str>, name: &str| {
+            let mut shop = shop(vec![BranchRepo {
+                repo: "r_web".into(),
+                conflicts: vec![Conflict {
+                    from_name: from_name.map(String::from),
+                    ..conflict(true, false)
+                }],
+                guests: vec![guest(name)],
+                ..Default::default()
+            }]);
+            shop.me = "bat".into();
+            conflicts(&shop).remove(0)
+        };
+        let of = Of::GuestOf("tomo".into());
+        assert_eq!(
+            left(Some("Tomo"), "Tomo"),
+            (
+                "b_1".to_string(),
+                of.clone(),
+                "The changes of Tomo's agent in #fix-login do not fit with what others sent: 2 files in web."
+                    .to_string()
+            )
+        );
+        // Tomo left, and the engine does not know the name any more.
+        let (_, shown, text) = left(None, "");
+        assert_eq!(shown, of);
+        assert!(
+            text.starts_with("The changes of the agent of an earlier member in #fix-login do not fit"),
+            "{text}"
         );
         // The own agent fixes its own, and a teammate theirs.
         assert!(with(conflict(true, true)).is_empty());

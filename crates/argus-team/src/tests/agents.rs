@@ -248,8 +248,8 @@ fn a_viewer_says_nothing_of_an_agent_and_pauses_nothing() {
 #[test]
 fn a_turn_that_ended_early_is_told_in_one_sentence_everywhere() {
     let (bat, saraa, id, ..) = pair();
-    saraa.team.agent_ended_early(&*saraa.daemon, &id, None, true);
-    saraa.team.agent_ended_early(&*saraa.daemon, &id, None, false);
+    saraa.team.agent_ended_early(&*saraa.daemon, &id, None, true, None);
+    saraa.team.agent_ended_early(&*saraa.daemon, &id, None, false, None);
     let stopped = "Saraa's agent stopped before it was done. Its changes stay on Saraa's computer and are not sent.";
     let failed = "Saraa's agent could not answer.";
     for computer in [&bat, &saraa] {
@@ -263,8 +263,23 @@ fn a_turn_that_ended_early_is_told_in_one_sentence_everywhere() {
             (&fact["kind"], &fact["author"]["kind"]),
             (&json!("agent"), &json!("argus"))
         );
+        assert_eq!(fact["refs"]["member"], Value::Null);
         // Facts are nothing to answer.
         assert!(posts_of(computer, &id).is_empty());
+    }
+    // The agent of a member can work at the computer of another one: the files are there.
+    let there = bat.me().hex();
+    saraa
+        .team
+        .agent_ended_early(&*saraa.daemon, &id, None, true, Some(&there));
+    let name = saraa.member(&saraa.workspace(&id), &bat)["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let elsewhere =
+        format!("Saraa's agent stopped before it was done. Its changes stay on {name}'s computer and are not sent.");
+    for computer in [&bat, &saraa] {
+        wait("where the files are", || computer.texts(&id).contains(&elsewhere));
     }
     // A sentence its sender chose is not taken, and a word that is not on the list drops it.
     let n = 9;

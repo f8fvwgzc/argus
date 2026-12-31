@@ -10,7 +10,7 @@
 //! every call.
 
 use crate::git;
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::ErrorKind;
@@ -21,6 +21,10 @@ use std::time::{Duration, Instant};
 
 /// What git writes into these files is one path.
 const MAX_NOTE: u64 = 8 * 1024;
+/// Lies in the entry of a checkout that Argus made for the agents of other members.
+const FOR_OTHERS: &str = "argus-for-others";
+/// What stands in it when the workspace is gone and the folder is still there.
+const LEFT: &str = "left\n";
 
 /// Where git said that the repository of a main folder is, for the looks that come every few
 /// seconds: by which `.git` it was found, its device and number, and when.
@@ -55,6 +59,15 @@ fn noted(file: &Path, front: &str) -> Option<PathBuf> {
     let text = std::fs::read_to_string(file).ok()?;
     let path = text.strip_prefix(front)?.trim_end_matches(['\n', '\r']);
     (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+/// Whether the agents of other members work in the worktree `folder`, so that it is not in a list
+/// of this user's own ones. One that was left to the user ([`Place::note_left`]) is in it: nothing
+/// else shows it. Only its own files are read.
+pub(crate) fn is_hidden(folder: &Path) -> bool {
+    let entry = noted(&folder.join(".git"), "gitdir: ");
+    let note = entry.and_then(|entry| std::fs::read_to_string(entry.join(FOR_OTHERS)).ok());
+    note.is_some_and(|note| note != LEFT)
 }
 
 /// Why the copy `folder` cannot be used, when the repository it was made in is not where it was:
@@ -204,6 +217,29 @@ impl Place {
                 .join(&to)
                 .canonicalize()
                 .is_ok_and(|real| real == self.entry)
+    }
+
+    /// Note beside the index that only others work in this checkout: git then starts no program
+    /// for its files, also none of the account's settings. Nobody who works in the folder reaches
+    /// that note, and it goes with the checkout.
+    pub(crate) fn is_for_others(&self) -> bool {
+        !self.is_main() && self.entry.join(FOR_OTHERS).symlink_metadata().is_ok()
+    }
+
+    pub(crate) fn note_for_others(&self) -> Result<()> {
+        if self.is_main() {
+            bail!("{} is not a worktree", self.folder.display());
+        }
+        std::fs::write(self.entry.join(FOR_OTHERS), "").context("cannot write a note into the repository")
+    }
+
+    /// Nobody works here for others any more, but it has files that nobody sent. No program of the
+    /// account runs for them now either.
+    pub(crate) fn note_left(&self) -> Result<()> {
+        if !self.is_for_others() {
+            bail!("{} is not a folder for others", self.folder.display());
+        }
+        std::fs::write(self.entry.join(FOR_OTHERS), LEFT).context("cannot write a note into the repository")
     }
 
     /// The variables that tell git both places.

@@ -270,7 +270,7 @@ fn changes_are_asked_for_only_where_there_are_some() {
         ),
     ]);
     let asked = |of: Of| {
-        asked(&branch, &of)
+        asked(&workspace, &branch, &of)
             .iter()
             .map(|repo| repo.repo.clone())
             .collect::<Vec<_>>()
@@ -283,9 +283,10 @@ fn changes_are_asked_for_only_where_there_are_some() {
     assert_eq!(asked(Of::Mine), ["r_web"]);
     assert!(asked(Of::MyAgent).is_empty());
     assert_eq!(asked(Of::Member("tomo".into())), ["r_web"]);
-    assert!(
-        asked(Of::AgentOf("saraa".into())).is_empty(),
-        "only where it is connected here"
+    assert_eq!(
+        asked(Of::AgentOf("saraa".into())),
+        ["r_dep"],
+        "the computer of Saraa has it, also when this one does not"
     );
 
     let nothing = |of: Of| nothing(&workspace, &branch, &of, true).0;
@@ -320,7 +321,13 @@ fn the_foot_says_what_was_not_sent_and_offers_to_send_it() {
         "You changed 2 files in web and 1 file in api. They are not sent."
     );
     let repos = vec!["r_web".to_string(), "r_api".to_string()];
-    assert_eq!(lines[0].acts[1], Act::Send { repos, agent: false });
+    assert_eq!(
+        lines[0].acts[1],
+        Act::Send {
+            repos,
+            whose: Whose::Mine
+        }
+    );
 
     let (workspace, branch) = at(&[("r_web", json!({ "copy": a_copy("changed", 1) }))]);
     assert_eq!(
@@ -424,7 +431,10 @@ fn files_the_agent_left_are_sent_or_given_up_by_a_person_only() {
                 repos: repos.clone(),
                 files: 3
             },
-            Act::Send { repos, agent: true }
+            Act::Send {
+                repos,
+                whose: Whose::MyAgent
+            }
         ]
     );
     // While it works they are its own.
@@ -818,4 +828,271 @@ fn no_word_of_the_engine_is_on_the_page() {
             assert!(!small.contains(word), "{word} in: {text}");
         }
     }
+}
+
+// ------------------------------------------------------------------------------------------
+// Agents that work where the code is
+// ------------------------------------------------------------------------------------------
+
+fn a_guest(member: &str, name: &str, on: (&str, &str), state: &str, files: i64) -> Value {
+    json!({ "member": member, "name": name, "agent": "codex", "on": on.0, "on_name": on.1, "state": state,
+            "files": files, "worktree": (on.0 == "bat").then(|| format!("/work/web/{member}")) })
+}
+
+/// The branch on a computer that has none of its repositories: all are at `name`.
+fn far(role: &str, state: &str, repos: &[(&str, Value)]) -> (Workspace, Branch) {
+    let (mut workspace, mut branch) = of(role, repos);
+    for repo in &mut workspace.repos {
+        repo.project_id = None;
+        repo.elsewhere = Some(crate::api::workspace::Elsewhere {
+            member: "saraa".into(),
+            name: "Saraa".into(),
+            state: state.into(),
+        });
+    }
+    branch.repos.iter_mut().for_each(|repo| repo.connected = false);
+    workspace.branches = vec![branch.clone()];
+    (workspace, branch)
+}
+
+const SAY: (&str, &str) = ("saraa", "Saraa");
+
+#[test]
+fn a_branch_that_is_at_a_member_says_where_its_code_is() {
+    let guests =
+        json!({ "guests": [a_guest("tomo", "Tomo", SAY, "changed", 2), a_guest("bat", "Bat", SAY, "same", 0)] });
+    let (workspace, branch) = far("participant", "open", &[("r_web", guests), ("r_api", json!({}))]);
+    assert_eq!(standing(&workspace, &branch, true), Standing::There("Saraa".into()));
+    assert_eq!(standing(&workspace, &branch, true).words(), "On Saraa's computer");
+    // Nothing asks for a folder: neither "Connect…" nor a copy of the own.
+    assert_eq!(not_here(&workspace, &branch), None);
+    assert_eq!(own(&workspace, &branch, true), Vec::new());
+    assert_eq!(
+        there(&workspace, &branch),
+        ["web and api: The code stays on Saraa's computer, and your agent works there."]
+    );
+    let names: Vec<String> = people(&workspace, &branch, &Of::Together)
+        .into_iter()
+        .map(|person| person.name)
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "Together",
+            "Tomo's agent, on Saraa's computer",
+            "Your agent, on Saraa's computer"
+        ]
+    );
+    // What was sent to the branch is asked for there, as the changes of an agent are.
+    let ids = |of: &Of| {
+        let asked = asked(&workspace, &branch, of);
+        asked.iter().map(|repo| repo.repo.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&Of::Together), ["r_web", "r_api"]);
+    assert_eq!(nothing(&workspace, &branch, &Of::Together, true).0, "No changes yet");
+    let tomo = Of::GuestOf("tomo".into());
+    assert_eq!(ids(&tomo), ["r_web"]);
+    assert_eq!(asking(&workspace, &tomo), "Asking Saraa's computer…");
+    assert_eq!(
+        nothing(&workspace, &branch, &tomo, true).0,
+        "Tomo's agent has no changes on Saraa's computer that are not sent"
+    );
+
+    let (workspace, branch) = far("viewer", "closed", &[("r_web", json!({}))]);
+    assert_eq!(there(&workspace, &branch), ["The code stays on Saraa's computer."]);
+    let (workspace, branch) = far("participant", "closed", &[("r_web", json!({}))]);
+    assert_eq!(
+        there(&workspace, &branch),
+        ["The code stays on Saraa's computer. Saraa has to allow your agent to work there."]
+    );
+}
+
+/// "Show changes" under an answer: what was sent is not in the copy it was made in any more.
+#[test]
+fn a_post_leads_to_the_place_where_its_changes_are() {
+    let web = |more: Value| {
+        let (workspace, branch) = at(&[("r_web", more)]);
+        let by = |member: &str, agent: bool| changed_by(&workspace, &branch, member, agent);
+        (by("bat", true), by("bat", false), by("tomo", true))
+    };
+    let guest = |state: &str, files: i64| json!({ "guests": [a_guest("tomo", "Tomo", SAY, state, files)] });
+    let (all, tomo) = (Of::Together, Of::GuestOf("tomo".into()));
+    assert_eq!(web(guest("same", 0)).2, all);
+    assert_eq!(web(guest("changed", 1)).2, tomo);
+    assert_eq!(web(guest("conflict", 0)).2, tomo, "its commit waits there");
+    assert_eq!(web(guest("working", 1)).2, all, "it works on something else already");
+    let both = json!({
+        "copy": a_copy("same", 0), "agent_copy": a_copy("changed", 2),
+        "others": [someone("tomo", "Tomo", true, "changed", 1)],
+    });
+    assert_eq!(web(both), (Of::MyAgent, all.clone(), Of::AgentOf("tomo".into())));
+    assert_eq!(web(json!({ "agent_copy": a_copy("same", 0) })).0, all);
+    // The own agent at the computer of another member.
+    let mine = json!({ "guests": [a_guest("bat", "Bat", SAY, "same", 0)] });
+    let (workspace, branch) = far("participant", "open", &[("r_web", mine)]);
+    assert_eq!(changed_by(&workspace, &branch, "bat", true), all);
+    let people = people(&workspace, &branch, &all);
+    assert!(people.iter().all(|person| person.name != "Your agent"));
+}
+
+#[test]
+fn a_branch_whose_computer_is_away_is_not_called_empty() {
+    let quiet = json!({ "line": null, "files": 0, "ahead": 0 });
+    let (workspace, branch) = far("participant", "away", &[("r_web", quiet.clone())]);
+    let standing = standing(&workspace, &branch, true);
+    assert_eq!(standing.words(), "Saraa is not online");
+    assert_eq!(facts(&workspace, &branch, true), "Made by Saraa");
+    // What came from it before still shows, so it is asked for. Until then no error stands there.
+    assert_eq!(asked(&workspace, &branch, &Of::Together).len(), 1);
+    let away = |title: &str, text: &str| Some((title.to_string(), text.to_string()));
+    assert_eq!(
+        unread(&workspace, &branch, &Of::Together),
+        away(
+            "Saraa's computer is not online",
+            "What was sent to this branch shows here when that computer is back."
+        )
+    );
+    // Its folders are not told of either: that nothing waits in them is not known.
+    let mine = Of::GuestOf("bat".into());
+    assert_eq!(name_of(&workspace, &mine), "Your agent, on Saraa's computer");
+    assert_eq!(
+        Some(nothing(&workspace, &branch, &mine, true)),
+        away(
+            "Saraa's computer is not online",
+            "What the agent changed there shows here when that computer is back."
+        )
+    );
+    // Another member is online and has what was sent.
+    let (workspace, branch) = far("participant", "away", &[("r_web", json!({}))]);
+    assert_eq!(unread(&workspace, &branch, &Of::Together), None);
+    // Nobody began it, and the computer that has the code is there.
+    let (workspace, branch) = far("participant", "open", &[("r_web", quiet)]);
+    assert_eq!(
+        super::standing(&workspace, &branch, true),
+        Standing::NotStarted("web".into(), true)
+    );
+    assert!(asked(&workspace, &branch, &Of::Together).is_empty());
+}
+
+#[test]
+fn the_folder_of_a_member_who_left_is_not_somebodys() {
+    let here = ("bat", "Bat");
+    let fixing = |name: &str| {
+        let mut guest = a_guest("dash", name, here, "fixing", 0);
+        guest["by"] = "agent".into();
+        let web =
+            json!({ "copy": a_copy("same", 0), "guests": [guest], "conflicts": [conflict("bat", "Bat", true, false)] });
+        at(&[("r_web", web)])
+    };
+    // The engine keeps the last name it knew.
+    let (workspace, branch) = fixing("Dash");
+    let text = |workspace: &Workspace, branch: &Branch| troubles(workspace, branch)[0].line.text.clone();
+    let said = text(&workspace, &branch);
+    assert!(said.starts_with("The changes of Dash's agent and newer ones"), "{said}");
+    // An earlier one does not: it is still not called the change of the person here.
+    let (workspace, branch) = fixing("");
+    let said = text(&workspace, &branch);
+    assert!(
+        said.starts_with("The changes of the agent of an earlier member and newer ones"),
+        "{said}"
+    );
+    assert_eq!(troubles(&workspace, &branch)[0].line.acts, [Act::Fix("r_web".into())]);
+    let people = people(&workspace, &branch, &Of::Together);
+    assert_eq!(people[2].name, "The agent of an earlier member, on this computer");
+    assert!(who(&workspace, &branch).contains("the agent of an earlier member"));
+    let (workspace, branch) = at(&[("r_web", json!({ "guests": [a_guest("dash", "", here, "changed", 1)] }))]);
+    let line = &guests(&workspace, &branch)[0];
+    assert_eq!(
+        line.text,
+        "The agent of an earlier member left 1 file in web on this computer. It is not sent."
+    );
+    // The own copy does not fit either: then it is the person's.
+    let own = json!({ "copy": a_copy("conflict", 0), "guests": [a_guest("dash", "", here, "conflict", 0)],
+                      "conflicts": [conflict("bat", "Bat", true, false)] });
+    let (workspace, branch) = at(&[("r_web", own)]);
+    assert!(text(&workspace, &branch).starts_with("Your changes and newer ones"));
+}
+
+#[test]
+fn an_agent_at_work_over_there_shows_in_the_list() {
+    let guests = json!({ "guests": [a_guest("tomo", "Tomo", SAY, "working", 2)] });
+    let (workspace, branch) = far("participant", "open", &[("r_web", guests)]);
+    assert_eq!(standing(&workspace, &branch, true).words(), "1 at work");
+    assert!(facts(&workspace, &branch, true).contains("Tomo's agent"));
+}
+
+#[test]
+fn the_folder_of_a_members_agent_can_be_sent_and_removed_here() {
+    let here = ("bat", "Bat");
+    let web = json!({ "copy": a_copy("same", 0), "guests": [
+        a_guest("tomo", "Tomo", here, "changed", 3),
+        a_guest("saraa", "Saraa", here, "same", 0),
+        a_guest("dorj", "Dorj", here, "working", 1),
+    ] });
+    let api = json!({ "copy": a_copy("same", 0), "guests": [a_guest("tomo", "Tomo", here, "changed", 1)] });
+    let (workspace, branch) = at(&[("r_web", web), ("r_api", api)]);
+    let lines = guests(&workspace, &branch);
+    assert_eq!(
+        lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
+        [
+            "Tomo's agent left 3 files in web and 1 file in api on this computer. They are not sent.",
+            "Saraa's agent has a folder for web on this computer. Everything in it is sent.",
+        ],
+        "one that works now has a line with Stop"
+    );
+    let repos = vec!["r_web".to_string(), "r_api".to_string()];
+    assert_eq!(
+        lines[0].acts,
+        [
+            Act::Show(vec!["/work/web/tomo".into(), "/work/web/tomo".into()]),
+            Act::Remove {
+                repos: repos.clone(),
+                member: "tomo".into(),
+                name: "Tomo's agent".into()
+            },
+            Act::Send {
+                repos,
+                whose: Whose::Guest("tomo".into())
+            },
+        ]
+    );
+    assert!(lines[0].warn && !lines[1].warn);
+    // One whose commit does not fit has no file to send, and is not up to date either.
+    let mut waits = a_guest("tomo", "Tomo", here, "conflict", 0);
+    let (workspace, branch) = at(&[("r_web", json!({ "guests": [waits.clone()] }))]);
+    assert_eq!(
+        guests(&workspace, &branch)[0].text,
+        "Tomo's agent has a folder for web on this computer. Something in it is not in the branch yet."
+    );
+    // Its agent gave it up: the person here has the folder, and fixes it there.
+    let mut left = conflict("bat", "Bat", true, false);
+    left["from_name"] = "Tomo".into();
+    let (workspace, branch) = at(&[(
+        "r_web",
+        json!({ "guests": [waits.clone()], "conflicts": [left.clone()] }),
+    )]);
+    let line = &troubles(&workspace, &branch)[0].line;
+    assert!(
+        line.text.starts_with("The changes of Tomo's agent and newer ones"),
+        "{}",
+        line.text
+    );
+    assert_eq!(line.acts, [Act::Fix("r_web".into())]);
+    (waits["state"], waits["by"], waits["marked"]) = ("fixing".into(), "person".into(), json!(["a.ts"]));
+    let (workspace, branch) = at(&[("r_web", json!({ "guests": [waits.clone()], "conflicts": [left] }))]);
+    let line = &troubles(&workspace, &branch)[0].line;
+    assert!(line.text.ends_with("Still marked: a.ts"), "{}", line.text);
+    assert_eq!(line.acts[0], Act::Show(vec!["/work/web/tomo".into()]));
+    assert!(guests(&workspace, &branch).is_empty(), "it is said once");
+    // While that agent fixes it, nobody here has to.
+    waits["by"] = "agent".into();
+    let (workspace, branch) = at(&[("r_web", json!({ "guests": [waits] }))]);
+    assert!(troubles(&workspace, &branch).is_empty() && guests(&workspace, &branch).is_empty());
+    // At the other members the folder is not theirs to touch.
+    let (mut workspace, branch) = at(&[(
+        "r_web",
+        json!({ "guests": [a_guest("tomo", "Tomo", here, "changed", 3)] }),
+    )]);
+    workspace.me = "saraa".into();
+    assert!(guests(&workspace, &branch).is_empty());
 }

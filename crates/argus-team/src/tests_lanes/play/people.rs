@@ -9,7 +9,8 @@ impl Play {
         Author {
             name: format!("Member {i}"),
             email: format!("member{i}@example.com"),
-            agent: whose == Whose::Agent,
+            agent: whose.is_agents(),
+            always: whose.guest().is_some(),
         }
     }
 
@@ -19,16 +20,28 @@ impl Play {
 
     pub(in crate::tests_lanes) fn make_copy(&mut self, i: usize, whose: Whose) -> Option<Copy> {
         let line = self.refs(i).line?;
-        let of = match whose {
-            Whose::Own => lane::Whose::Own,
-            Whose::Agent => lane::Whose::Agent,
-        };
         let m = &mut self.machines[i];
-        let copy = lane::make_copy(&m.project, &m.data, "fix", of, &line).unwrap();
+        let made = match whose {
+            Whose::Own => lane::make_copy(&m.project, &m.data, "fix", lane::Whose::Own, &line),
+            Whose::Agent => lane::make_copy(&m.project, &m.data, "fix", lane::Whose::Agent, &line),
+            Whose::Guest(guest) => {
+                lane::make_guest_copy(&m.project, &m.data, "fix", &format!("m{}", guest.id()), &line, &|_| {
+                    Ok(())
+                })
+            }
+        };
+        let copy = made.unwrap();
         m.record.copies.entry(whose).or_default().copy = Some(copy.clone());
         self.touched(i);
         self.say(i, format!("makes the {whose:?} copy"));
         Some(copy)
+    }
+
+    pub(super) fn all_copies(&self, i: usize) -> Vec<Whose> {
+        let mut all = vec![Whose::Own, Whose::Agent];
+        let more = self.machines[i].record.copies.keys();
+        all.extend(more.filter(|whose| whose.guest().is_some()));
+        all
     }
 
     pub(super) fn text(&self, copy: &Copy, name: &str) -> Option<String> {
@@ -140,11 +153,11 @@ impl Play {
 
     pub(super) fn turn(&mut self, i: usize) {
         let m = &self.machines[i];
-        let wanted: &[Whose] = if self.two {
-            &[Whose::Agent, Whose::Own]
-        } else {
-            &[Whose::Agent]
-        };
+        let mut wanted = vec![Whose::Agent];
+        if self.two {
+            wanted.push(Whose::Own);
+        }
+        wanted.extend(&self.guests);
         let can = m.here && m.takes_part() && m.record.keeper.ver > 0;
         let missing = wanted.iter().find(|whose| self.copy(i, **whose).is_none()).copied();
         let mut free: Vec<Whose> = wanted
@@ -336,7 +349,7 @@ impl Play {
         }
         let crashes = self.crashes;
         let die = self.dice.chance(crashes);
-        for whose in [Whose::Own, Whose::Agent] {
+        for whose in self.all_copies(i) {
             let m = &self.machines[i];
             let rec = m.record.copies.get(&whose).cloned().unwrap_or_default();
             let (Some(copy), Some(settling)) = (rec.copy, rec.settle) else {
@@ -382,12 +395,21 @@ impl Play {
                 continue;
             }
             let mut copies = Vec::new();
-            for whose in [Whose::Own, Whose::Agent] {
+            let mut wanted = vec![Whose::Own, Whose::Agent];
+            for whose in self.all_copies(i) {
                 if let Some(copy) = self.copy(i, whose) {
                     if self.on_branch(&copy) {
+                        let head = git(&copy.path, &["rev-parse", "HEAD"]);
+                        // The agent of a guest settles what came from its own copy.
+                        if whose.guest().is_some() {
+                            match lane::contains(&root, &head, &stuck).unwrap() {
+                                true => wanted.insert(0, whose),
+                                false => continue,
+                            }
+                        }
                         copies.push(CopyNow {
                             whose,
-                            head: git(&copy.path, &["rev-parse", "HEAD"]),
+                            head,
                             settle: None,
                             free: !self.machines[i].busy.contains(&whose),
                             sends: true,
@@ -396,7 +418,7 @@ impl Play {
                 }
             }
             let mut contains = |newer: &str, older: &str| lane::contains(&root, newer, older);
-            let found = rule::place(&copies, &[Whose::Own, Whose::Agent], &stuck, &line, &mut contains).unwrap();
+            let found = rule::place(&copies, &wanted, &stuck, &line, &mut contains).unwrap();
             let (whose, offered) = match found {
                 Some(Place::Copy(whose, offered)) => (whose, offered),
                 Some(Place::New(whose)) => {

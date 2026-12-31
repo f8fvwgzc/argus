@@ -3,7 +3,7 @@
 
 mod common;
 
-use argus_board::{Board, Host, Item, Kind, Unfit, Visit, VisitEnd, Visited};
+use argus_board::{Board, Host, Item, Kind, There, Unfit, Visit, VisitEnd, Visited};
 use argus_providers::{ProviderId, Tokens, Use};
 use common::*;
 use serde_json::{json, Value};
@@ -91,9 +91,26 @@ impl Desk {
             read: vec![self.pay.clone()],
             write: Vec::new(),
             closed: Vec::new(),
+            there: None,
             thread: None,
             prompt: PROMPT.into(),
             limit: Duration::from_secs(60),
+        }
+    }
+
+    /// A turn whose code is at another computer: here it has an empty folder.
+    fn at_another(&self, id: &str, provider: ProviderId) -> Visit {
+        let empty = self.b.host.data_dir().join("talk/w_1");
+        std::fs::create_dir_all(&empty).unwrap();
+        Visit {
+            folder: empty.clone(),
+            graph: empty,
+            read: Vec::new(),
+            there: Some(There {
+                code: "http://127.0.0.1:1/mcp/there/k/code".into(),
+                graph: "http://127.0.0.1:1/mcp/there/k/graph".into(),
+            }),
+            ..self.reads(id, provider)
         }
     }
 
@@ -362,6 +379,65 @@ fn the_graph_tools_are_told_of_each_folder_of_a_turn() {
     let address = format!("mcp_servers.local_graph.url=\"http://127.0.0.1:1/mcp?repo={copy}&also={pay}&memory=off\"");
     let args = desk.runs(1).args;
     assert!(args.contains(&address), "{args:?}");
+}
+
+#[test]
+fn a_turn_at_another_computer_has_nothing_of_this_one() {
+    let desk = Desk::new();
+    assert_eq!(
+        desk.visit(desk.at_another("v1", ProviderId::Codex)).end,
+        VisitEnd::Answered
+    );
+    let args = desk.runs(1).args;
+    assert_eq!(args.iter().filter(|arg| arg.contains("/mcp/there/k/")).count(), 2);
+    assert!(!args.iter().any(|arg| arg.contains("/mcp?repo=")));
+    // Everything beside the empty folder is closed, the repositories too.
+    let files = desk.files(1);
+    for closed in ["home/Documents=deny", "home/.ssh=deny"] {
+        assert!(files.iter().any(|file| file == closed), "{closed}: {files:?}");
+    }
+    assert!(!files.iter().any(|file| file.ends_with("=write")));
+    // It has folders of this computer, or none: never both.
+    let mut both = desk.at_another("v2", ProviderId::Codex);
+    both.read = vec![desk.pay.clone()];
+    assert_eq!(desk.visit(both).end, VisitEnd::NotStarted);
+}
+
+#[test]
+fn a_server_of_the_users_settings_does_not_take_the_place_of_the_one_over_there() {
+    let desk = Desk::new();
+    let settings = desk.b.host.codex_home().join("config.toml");
+    std::fs::write(&settings, "[mcp_servers.team_code]\ncommand = \"x\"\n").unwrap();
+    let visited = desk.visit(desk.at_another("v1", ProviderId::Codex));
+    assert_eq!(visited.end, VisitEnd::NotStarted);
+    assert!(visited.why.unwrap().contains("a tool server `team_code` of their own"));
+    // It is in nobody's way in a turn here.
+    assert_eq!(desk.visit(desk.reads("v2", ProviderId::Codex)).end, VisitEnd::Answered);
+}
+
+#[test]
+fn claude_starts_the_two_servers_of_a_turn_at_another_computer_and_no_other() {
+    let desk = Desk::new();
+    let says = |servers: &str| {
+        format!(
+            r#"
+echo '{{"type":"system","subtype":"init","session_id":"0199a213-81c0-7800-8aa1-bbab2a035a53","mcp_servers":[{servers}]}}'
+sleep 1
+echo '{{"type":"assistant","session_id":"0199a213-81c0-7800-8aa1-bbab2a035a53","message":{{"content":[{{"type":"text","text":"It is in a.ts."}}]}}}}'
+echo '{{"type":"result","subtype":"success","is_error":false,"result":"It is in a.ts.","usage":{{}}}}'
+"#
+        )
+    };
+    let both = r#"{"name":"team_code","status":"connected"},{"name":"local_graph","status":"connected"}"#;
+    desk.b.claude_does(&says(both));
+    let there = || desk.at_another("v1", ProviderId::Claude);
+    let visited = desk.visit(there());
+    assert_eq!((visited.end, visited.why), (VisitEnd::Answered, None));
+    desk.b.claude_does(&says(&format!(r#"{both},{{"name":"mail"}}"#)));
+    assert_eq!(desk.visit(there()).end, VisitEnd::Failed);
+    // A turn here has no such server.
+    desk.b.claude_does(&says(both));
+    assert_eq!(desk.visit(desk.reads("v2", ProviderId::Claude)).end, VisitEnd::Failed);
 }
 
 #[test]

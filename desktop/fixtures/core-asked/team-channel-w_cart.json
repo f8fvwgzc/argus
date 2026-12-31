@@ -1,0 +1,24 @@
+{
+  "now": "2026-12-29T10:45:00Z",
+  "posts": [
+    {
+      "seq": 1,
+      "id": "p_5d17c0be94a2_1",
+      "at": "2026-12-28T15:02:00Z",
+      "kind": "joined",
+      "text": "Tomo joined.",
+      "author": {
+        "member": "5d17c0be94a2386f71e5d3084bc9a6f2e80d47b1365c92fa0e8b7d4163c5f29a",
+        "name": "Bat",
+        "kind": "argus",
+        "agent": null,
+        "me": false
+      },
+      "refs": {},
+      "mentions": [],
+      "chain": 0,
+      "branches": []
+    }
+  ],
+  "last_seq": 1
+}

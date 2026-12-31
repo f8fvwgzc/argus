@@ -80,6 +80,16 @@ const COUNTED_ONE: &str = "max min num count limit budget usage used per cost pr
 const LONGEST_NAME: usize = 80;
 const MOST_BLANKS: usize = 3;
 
+/// The end of a name that is longer than `most`: it is read again for each value that it stands for.
+pub(super) fn end_of(name: &str, most: usize) -> &str {
+    &name[name.ceil_char_boundary(name.len().saturating_sub(most))..]
+}
+
+/// The same with so much of it that it still counts as too long for a name.
+fn near(name: &str) -> &str {
+    end_of(name, 2 * LONGEST_NAME)
+}
+
 pub(super) fn is_one_of(list: &str, word: &str) -> bool {
     list.split(' ').any(|w| w == word)
 }
@@ -120,9 +130,11 @@ pub(super) fn key(name: &str) -> Says {
 
 /// Whether a key is a sentence or the path of a file: `"tests/test_password.py": 0.4`.
 pub(super) fn is_text(name: &str) -> bool {
+    if name.len() > LONGEST_NAME {
+        return true;
+    }
     let ending = name.rsplit_once('.').map_or("", |(_, ending)| ending);
-    name.len() > LONGEST_NAME
-        || name.matches(' ').count() > MOST_BLANKS
+    name.matches(' ').count() > MOST_BLANKS
         || name.contains('/') && (1..=4).contains(&ending.len()) && ending.bytes().all(|b| b.is_ascii_lowercase())
 }
 
@@ -181,36 +193,38 @@ pub(super) fn has_secrets(name: &str) -> bool {
 
 /// `tokens: { color: { primary: ... } }` is about colours one level further down.
 pub(super) fn is_tokens(name: &str) -> bool {
-    split_words(name).last().is_some_and(|w| w == "tokens")
+    split_words(near(name)).last().is_some_and(|w| w == "tokens")
 }
 
 /// `cache_key`, `restore-keys`: what a thing is found by.
 pub(super) fn is_key(name: &str) -> bool {
-    split_words(name).last().is_some_and(|w| w == "key" || w == "keys")
+    split_words(near(name))
+        .last()
+        .is_some_and(|w| w == "key" || w == "keys")
 }
 
 /// Whether a key that says nothing by itself only tells of the secret above it: `type`, `file`.
 pub(super) fn is_about(name: &str) -> bool {
-    name.starts_with('$') || split_words(name).last().is_some_and(|w| is_one_of(ABOUT, w))
+    name.starts_with('$') || split_words(near(name)).last().is_some_and(|w| is_one_of(ABOUT, w))
 }
 
 /// Whether a key holds what the user reads about the setting above it, in one language or in many.
 pub(super) fn is_explanation(name: &str) -> bool {
     is_one_of(
         "label title description comment note message placeholder hint help",
-        &name.to_ascii_lowercase(),
+        &near(name).to_ascii_lowercase(),
     )
 }
 
 /// The address of a webhook is its key: who has it can call it.
 pub(super) fn is_webhook(name: &str) -> bool {
-    name.to_ascii_lowercase().contains("webhook")
+    near(name).to_ascii_lowercase().contains("webhook")
 }
 
 /// Whether the keys below this one are names of packages, scripts or features, which say nothing
 /// about their values: `"scripts": { "token": "node make-token.js" }`.
 pub(super) fn has_names(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
+    let name = near(name).to_ascii_lowercase();
     name.ends_with("dependencies")
         || is_one_of(
             "scripts overrides resolutions features extras tasks exports imports bin paths alias aliases",
@@ -224,5 +238,5 @@ pub(super) fn has_parts(name: &str) -> bool {
     const PARTS: &str =
         "jobs services stages containers volumes networks properties patternproperties definitions $defs \
         schemas components tables models columns mcpservers servers plugins commands targets workflows";
-    is_one_of(PARTS, &name.to_ascii_lowercase())
+    is_one_of(PARTS, &near(name).to_ascii_lowercase())
 }

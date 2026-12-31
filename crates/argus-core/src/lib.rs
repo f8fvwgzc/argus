@@ -18,6 +18,7 @@ pub mod process;
 pub mod programs;
 pub mod request;
 pub mod schema;
+pub mod secrets;
 pub mod terminal;
 pub mod words;
 

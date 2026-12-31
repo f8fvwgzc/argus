@@ -1,6 +1,9 @@
 //! "Finish on this computer": what is left to do after a workspace was made or joined. Its
 //! repositories that lie on this computer are connected with one click, and the person says what
 //! their agent may do. It stands over the chat until both are done, or until "Later".
+//!
+//! A repository that is on the computer of a member is not asked for: the code stays there and
+//! the own agent works there, which the card says. Then only the choice for the agent is left.
 
 use std::collections::BTreeSet;
 
@@ -13,14 +16,14 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::{Disableable as _, Sizable as _, h_flex, v_flex};
 
-use super::agent_words::LEVELS;
-use super::calls;
+use super::agent_words::{LEVELS, level_text};
 use super::data::TeamData;
 use super::dialogs::{plain, quiet};
 use super::form_parts::{choose_folder, one_of};
+use super::{calls, core_words};
 use crate::api::projects::Project;
 use crate::api::team::Workspace;
-use crate::api::workspace::AgentPatch;
+use crate::api::workspace::{AgentPatch, Repo};
 use crate::state::WorkspacePart;
 use crate::theme::{self, Palette};
 use crate::ui::widgets::Tone;
@@ -36,6 +39,8 @@ pub fn connected_means(shown: bool) -> &'static str {
 }
 /// What a run means for this computer.
 const EACH_RUN: &str = "Each run is on this computer and on your account, at most 10 an hour.";
+/// The same while the code is on the computer of a member.
+const EACH_RUN_THERE: &str = "Each run uses your account, at most 10 an hour.";
 /// How many repositories that are not here get a line of their own.
 const MISSING: usize = 3;
 /// What is busy while the repositories are being connected, and while the choice is sent.
@@ -57,6 +62,8 @@ pub struct Left {
     pub asks: bool,
     /// The members see the lines that are changed in what is connected here.
     pub shown: bool,
+    /// Where the repositories are that are on the computers of others, in finished sentences.
+    pub there: Vec<String>,
 }
 
 /// What is left to do; `None`: nothing, or nothing this person can do.
@@ -67,9 +74,13 @@ pub fn left(workspace: &Workspace) -> Option<Left> {
     let mut left = Left {
         asks: !workspace.my_agent().chosen,
         shown: workspace.show_open,
+        there: core_words::what_is_there(workspace),
         ..Default::default()
     };
-    for repo in workspace.repos.iter().filter(|repo| repo.project_id.is_none()) {
+    // Of a repository that is on the computer of a member nothing is missing here. That it lies
+    // here too is on the page Repositories.
+    let open = |repo: &&Repo| repo.project_id.is_none() && repo.elsewhere.is_none();
+    for repo in workspace.repos.iter().filter(open) {
         match repo.candidates.as_slice() {
             [] if repo.looking => left.looking.push(repo.name.clone()),
             [] => left.missing.push((repo.id.clone(), repo.name.clone())),
@@ -192,7 +203,7 @@ impl ReadyCard {
     /// Where the repositories are, and the way to connect them.
     fn repositories(&self, left: &Left, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let said = where_they_are(left);
-        if said.is_none() && left.looking.is_empty() {
+        if said.is_none() && left.looking.is_empty() && left.there.is_empty() {
             return None;
         }
         let busy = self.data.read(cx).is_busy(CONNECT);
@@ -257,6 +268,7 @@ impl ReadyCard {
             v_flex()
                 .w_full()
                 .gap(theme::SM)
+                .children(left.there.iter().map(|there| plain(there.clone(), p)))
                 .children(said.map(|said| {
                     let words = v_flex()
                         .gap(px(2.))
@@ -271,9 +283,11 @@ impl ReadyCard {
     }
 
     /// What the own agent may do.
-    fn agent(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn agent(&self, workspace: &Workspace, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let busy = self.data.read(cx).is_busy(LEVEL);
-        let rows = LEVELS.map(|(_, name, text)| (name, SharedString::from(text)));
+        let there = core_words::only_there(workspace);
+        let text = |at: usize| SharedString::from(level_text(at, there.as_deref()));
+        let rows: [_; LEVELS.len()] = std::array::from_fn(|at| (LEVELS[at].1, text(at)));
         let choice =
             one_of("team-ready-level", &rows, self.level, busy, p).on_click(cx.listener(|this, at: &usize, _, cx| {
                 this.level = Some((*at).min(LEVELS.len() - 1));
@@ -289,13 +303,13 @@ impl ReadyCard {
 
     /// The button that says so. It stands under what scrolls: in a low window the choices are
     /// longer than the card, and the button shows that there is something to choose.
-    fn foot(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn foot(&self, there: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let label = match self.level {
             Some(0) => "Keep it off",
             _ => "Turn on",
         };
         line(
-            quiet(EACH_RUN, p),
+            quiet(if there { EACH_RUN_THERE } else { EACH_RUN }, p),
             vec![
                 Button::new("team-ready-agent")
                     .label(label)
@@ -361,6 +375,7 @@ impl Render for ReadyCard {
             );
         let repositories = self.repositories(&left, &p, cx);
         let both = repositories.is_some() && left.asks;
+        let there = core_words::only_there(&shown).is_some();
         let list = v_flex()
             .id("team-ready")
             .w_full()
@@ -372,7 +387,7 @@ impl Render for ReadyCard {
             .gap(theme::MD)
             .children(repositories)
             .when(both, |s| s.child(div().w_full().h(px(1.)).flex_none().bg(p.hairline)))
-            .when(left.asks, |s| s.child(self.agent(&p, cx)));
+            .when(left.asks, |s| s.child(self.agent(&shown, &p, cx)));
         // In a low window not every choice has room. The bar is there all the time then, and not
         // only while somebody scrolls: nothing else shows that there is more. It stands in the
         // padding of the card, beside the buttons and not over them.
@@ -406,7 +421,7 @@ impl Render for ReadyCard {
                         .child(bar),
                 )
                 .when(left.asks, |s| {
-                    s.child(div().w_full().flex_none().child(self.foot(&p, cx)))
+                    s.child(div().w_full().flex_none().child(self.foot(there, &p, cx)))
                 }),
         );
         // The posts scroll away at a line under the card, clear of its edge.
@@ -425,7 +440,7 @@ impl Render for ReadyCard {
 mod tests {
     use super::*;
     use crate::api::team;
-    use crate::api::workspace::{Candidate, MyAgent, Repo};
+    use crate::api::workspace::{Candidate, Elsewhere, MyAgent};
 
     fn repo(name: &str, project: Option<&str>, candidates: usize) -> Repo {
         Repo {
@@ -534,6 +549,37 @@ mod tests {
         );
         let none = left(&shop(false, vec![repo("api", None, 0)])).unwrap();
         assert_eq!(where_they_are(&none).as_deref(), Some("api is not on this computer."));
+    }
+
+    #[test]
+    fn a_repository_on_the_computer_of_a_member_is_not_asked_for() {
+        let there = |name: &str, state: &str, candidates: usize| Repo {
+            elsewhere: Some(Elsewhere {
+                member: "bat".into(),
+                name: "Bat".into(),
+                state: state.into(),
+            }),
+            ..repo(name, None, candidates)
+        };
+        let first = left(&shop(false, vec![there("web", "open", 0), there("api", "open", 0)])).unwrap();
+        assert!(first.asks && first.missing.is_empty() && where_they_are(&first).is_none());
+        assert_eq!(
+            first.there,
+            ["web and api are on Bat's computer. The code stays there, and your agent works there."]
+        );
+        // The agent was chosen: nothing is left, in whatever state that computer is.
+        for state in ["open", "closed", "away", "old"] {
+            assert_eq!(left(&shop(true, vec![there("web", state, 0)])), None, "{state}");
+            assert!(
+                left(&shop(false, vec![there("web", state, 1)]))
+                    .unwrap()
+                    .found
+                    .is_empty()
+            );
+        }
+        // Nobody has it: as before.
+        let nobody = left(&shop(false, vec![repo("docs", None, 0), there("web", "open", 0)])).unwrap();
+        assert_eq!(nobody.missing, [("r_docs".to_string(), "docs".to_string())]);
     }
 
     #[test]

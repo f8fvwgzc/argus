@@ -9,13 +9,14 @@
 
 use std::collections::BTreeMap;
 
+use super::core_cards::{Asking, asking};
 use crate::api::providers::{Provider, ProvidersResponse, providers_path};
 use crate::api::team::{
-    self, Channel, Done, Invite, InviteTerms, JoinAnswer, LinkPatch, Opened, Overlaps, PostAnswer, SharedAnswer,
-    TeamLink, Workspace, WorkspaceAnswer,
+    self, Channel, Done, Invite, InviteTerms, JoinAnswer, JoinRequest, LinkPatch, Opened, Overlaps, PostAnswer,
+    SharedAnswer, TeamLink, Workspace, WorkspaceAnswer,
 };
 use crate::api::workspace::{
-    self, AgentPatch, BranchMade, Changes, CopyMade, Of, Sent, Settled, TurnSteps, Turns, Where,
+    self, AgentPatch, BranchMade, Changes, CopyMade, Of, Sent, Settled, TurnSteps, Turns, Where, Whose,
 };
 use crate::api::{ApiError, Client};
 use crate::ui::projects::data::{get, post, post_long};
@@ -31,6 +32,31 @@ pub fn link(client: &Client) -> Result<TeamLink, ApiError> {
     get(client, team::TEAM)
 }
 
+/// Who waits for this person at other computers.
+#[derive(Debug, Clone, Default)]
+pub struct Waiting {
+    /// Those who want into a workspace.
+    pub joins: Vec<JoinRequest>,
+    /// The workspaces in which agents of members ask to work on this computer.
+    pub asks: Vec<Asking>,
+}
+
+/// `GET team`, and each workspace where something waits: for the menu-bar panel, which shows no
+/// workspace and holds none.
+pub fn waiting(client: &Client) -> Result<Waiting, ApiError> {
+    let link = link(client)?;
+    let waits = link
+        .workspaces
+        .iter()
+        .filter(|row| row.needs > 0 && link.knows_guests());
+    // One that does not answer leaves its members out; the panel counts them all the same.
+    let theirs = waits.filter_map(|row| workspace(client, &row.id).ok());
+    Ok(Waiting {
+        asks: theirs.filter_map(|workspace| asking(&workspace)).collect(),
+        joins: link.joins,
+    })
+}
+
 /// `POST team`: turns the link on or off, or changes its port, address or the name of this
 /// computer.
 pub fn set_link(client: &Client, patch: &LinkPatch) -> Result<TeamLink, ApiError> {
@@ -43,9 +69,15 @@ pub fn reset_identity(client: &Client) -> Result<TeamLink, ApiError> {
 }
 
 /// `POST team/workspaces`: a workspace with the repositories of some projects of this computer,
-/// and with this computer as its admin.
-pub fn new_workspace(client: &Client, name: &str, your_name: &str, projects: &[String]) -> Result<Workspace, ApiError> {
-    let body = team::new_workspace_body(name, your_name, projects);
+/// and with this computer as its admin. `open`: whether agents of members may work here.
+pub fn new_workspace(
+    client: &Client,
+    name: &str,
+    your_name: &str,
+    projects: &[String],
+    open: Option<bool>,
+) -> Result<Workspace, ApiError> {
+    let body = team::new_workspace_body(name, your_name, projects, open);
     let answer: WorkspaceAnswer = post(client, team::WORKSPACES, &body)?;
     Ok(answer.workspace)
 }
@@ -89,6 +121,11 @@ pub fn close_invite(client: &Client, id: &str) -> Result<Done, ApiError> {
 /// `POST team/join`: asks the computer of the link to let this one in.
 pub fn join(client: &Client, link: &str, code: &str, name: &str) -> Result<JoinAnswer, ApiError> {
     post(client, team::JOIN, &team::join_body(link, code, name))
+}
+
+/// `POST team/joining/<id>/stop`: does not ask any longer, and forgets the request.
+pub fn stop_joining(client: &Client, joining: &str) -> Result<Done, ApiError> {
+    post(client, &team::stop_joining_path(joining), &team::nothing())
 }
 
 /// `POST team/joins/<id>`: lets somebody in, as a viewer or a participant.
@@ -164,11 +201,18 @@ pub fn overlap(client: &Client, id: &str, issue: &str) -> Result<Overlaps, ApiEr
 // ------------------------------------------------------------------------------------------
 
 /// `POST .../repos`: the repository of a project of this computer comes into the workspace.
-pub fn add_repo(client: &Client, id: &str, project: &str, name: Option<&str>) -> Result<Workspace, ApiError> {
+/// `open`: whether agents of members may work here.
+pub fn add_repo(
+    client: &Client,
+    id: &str,
+    project: &str,
+    name: Option<&str>,
+    open: Option<bool>,
+) -> Result<Workspace, ApiError> {
     post(
         client,
         &workspace::repos_path(id),
-        &workspace::add_repo_body(project, name),
+        &workspace::add_repo_body(project, name, open),
     )
 }
 
@@ -194,6 +238,21 @@ pub fn rename_repo(client: &Client, id: &str, repo: &str, name: &str) -> Result<
 /// `POST .../repos/<rid>`: out of the workspace, for everybody.
 pub fn remove_repo(client: &Client, id: &str, repo: &str) -> Result<Workspace, ApiError> {
     post(client, &workspace::repo_path(id, repo), &team::remove_body())
+}
+
+// ------------------------------------------------------------------------------------------
+// Agents of members on this computer
+// ------------------------------------------------------------------------------------------
+
+/// `POST .../core`: whether agents of members may work on this computer, in this workspace. Only
+/// after the owner's click: they read its code.
+pub fn set_core(client: &Client, id: &str, open: bool) -> Result<Workspace, ApiError> {
+    post(client, &workspace::core_path(id), &workspace::core_body(open))
+}
+
+/// `POST .../core/stop`: ends what the agent of a member does here now.
+pub fn stop_guest(client: &Client, id: &str, work: &str) -> Result<Workspace, ApiError> {
+    post(client, &workspace::core_stop_path(id), &workspace::core_stop_body(work))
 }
 
 // ------------------------------------------------------------------------------------------
@@ -240,27 +299,29 @@ pub fn reopen_branch(client: &Client, id: &str, branch: &str) -> Result<Workspac
 /// `POST .../branches/<lid>/copy`: a folder of this computer to work on the branch in.
 pub fn make_copy(client: &Client, id: &str, branch: &str, repo: &str) -> Result<CopyMade, ApiError> {
     let path = workspace::branch_step_path(id, branch, "copy");
-    post_long(client, &path, &workspace::repo_body(repo, false))
+    post_long(client, &path, &workspace::repo_body(repo, &Whose::Mine))
 }
 
-/// `POST .../branches/<lid>/remove_copy`: the own copy, or the one of the own agent, goes. The
-/// engine refuses it while something in it is nowhere else.
-pub fn remove_copy(client: &Client, id: &str, branch: &str, repo: &str, agent: bool) -> Result<Workspace, ApiError> {
+/// `POST .../branches/<lid>/remove_copy`: the own copy, that of the own agent, or the folder of a
+/// member's agent on this computer goes. The engine refuses it while something in it is nowhere
+/// else.
+pub fn remove_copy(client: &Client, id: &str, branch: &str, repo: &str, whose: &Whose) -> Result<Workspace, ApiError> {
     let path = workspace::branch_step_path(id, branch, "remove_copy");
-    post_long(client, &path, &workspace::repo_body(repo, agent))
+    post_long(client, &path, &workspace::repo_body(repo, whose))
 }
 
-/// `POST .../branches/<lid>/send`: what is new in the own copy goes into the branch.
-pub fn send_changes(client: &Client, id: &str, branch: &str, repo: &str, agent: bool) -> Result<Sent, ApiError> {
+/// `POST .../branches/<lid>/send`: what is new in the own copy, or in that of an agent, goes into
+/// the branch.
+pub fn send_changes(client: &Client, id: &str, branch: &str, repo: &str, whose: &Whose) -> Result<Sent, ApiError> {
     let path = workspace::branch_step_path(id, branch, "send");
-    post_long(client, &path, &workspace::repo_body(repo, agent))
+    post_long(client, &path, &workspace::repo_body(repo, whose))
 }
 
 /// `POST .../branches/<lid>/undo`: gives up what the own agent left unsent in its copy. It cannot
 /// be brought back: only after the person was asked.
 pub fn undo_changes(client: &Client, id: &str, branch: &str, repo: &str) -> Result<Workspace, ApiError> {
     let path = workspace::branch_step_path(id, branch, "undo");
-    post_long(client, &path, &workspace::repo_body(repo, true))
+    post_long(client, &path, &workspace::repo_body(repo, &Whose::MyAgent))
 }
 
 /// `POST .../branches/<lid>/settle`: `step` is `start`, `done` or `stop`; `chosen`: files without
@@ -295,7 +356,7 @@ pub fn open_pulls(
 /// `POST .../branches/<lid>/push`: new commits go to the pull request this computer opened.
 pub fn push_branch(client: &Client, id: &str, branch: &str, repo: &str) -> Result<Workspace, ApiError> {
     let path = workspace::branch_step_path(id, branch, "push");
-    post(client, &path, &workspace::repo_body(repo, false))
+    post(client, &path, &workspace::repo_body(repo, &Whose::Mine))
 }
 
 /// `GET .../diff`: the changed files of a branch, of somebody's copy or of another worktree in

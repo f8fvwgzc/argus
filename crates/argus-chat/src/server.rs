@@ -164,7 +164,7 @@ impl Server {
         terminal: Option<&Variables>,
         listener: Arc<dyn Listener>,
     ) -> std::io::Result<Arc<Server>> {
-        let mut child = start.command(terminal).spawn()?;
+        let mut child = argus_core::process::spawn(&mut start.command(terminal))?;
         let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
         let (input, lines) = channel();
         let server = Arc::new_cyclic(|me| Server {

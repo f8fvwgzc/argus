@@ -261,7 +261,7 @@ fn write_bundle(
         .stdin(Stdio::null())
         .stdout(Stdio::from(file.try_clone()?))
         .stderr(Stdio::piped());
-    let mut child = command.spawn().context("cannot run git")?;
+    let mut child = argus_core::process::spawn(&mut command).context("cannot run git")?;
     let stderr = Collected::of(child.stderr.take(), 64 * 1024);
     let deadline = Instant::now() + LONG;
     let written = || file.metadata().map_or(0, |meta| meta.len());

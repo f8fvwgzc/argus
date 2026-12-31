@@ -223,3 +223,61 @@ fn a_daemon_without_runs_ends_at_once() {
     assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
     assert!(took < Duration::from_millis(500), "{took:?}");
 }
+
+/// Look at the open sockets of the programs that `parent` starts, again and again, as `lsof` and
+/// some guards of a company's computers do.
+#[cfg(target_os = "macos")]
+fn look_at_children(parent: i32, until: Instant) {
+    // `struct socket_fdinfo` of <sys/proc_info.h> and more.
+    const ROOM: usize = 4096;
+    const PROC_PIDFDSOCKETINFO: i32 = 3;
+    const PROX_FDTYPE_SOCKET: u32 = 2;
+    let (mut children, mut about) = ([0i32; 64], [0u64; ROOM / 8]);
+    // SAFETY: every call writes at most as many bytes as it is told, to arrays that are live.
+    unsafe {
+        while Instant::now() < until {
+            let count = libc::proc_listchildpids(parent, children.as_mut_ptr().cast(), size_of_val(&children) as i32);
+            for child in children.iter().take(usize::try_from(count).unwrap_or(0)) {
+                let mut files: [libc::proc_fdinfo; 128] = std::mem::zeroed();
+                let size = size_of_val(&files) as i32;
+                let got = libc::proc_pidinfo(*child, libc::PROC_PIDLISTFDS, 0, files.as_mut_ptr().cast(), size);
+                let got = usize::try_from(got).unwrap_or(0) / size_of::<libc::proc_fdinfo>();
+                for file in files.iter().take(got).filter(|f| f.proc_fdtype == PROX_FDTYPE_SOCKET) {
+                    let room = about.as_mut_ptr().cast();
+                    libc::proc_pidfdinfo(*child, file.proc_fd, PROC_PIDFDSOCKETINFO, room, ROOM as i32);
+                }
+            }
+        }
+    }
+}
+
+/// macOS takes the sockets of a program when somebody looks at a child of it that is just being
+/// started. The daemon answered nobody any more after that, and SIGTERM did not end it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_program_that_looks_at_its_children_does_not_harm_the_daemon() {
+    let mut served = serve();
+    let daemon = i32::try_from(served.daemon.id()).unwrap();
+    let until = Instant::now() + Duration::from_secs(3);
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| look_at_children(daemon, until));
+        }
+        // Each of these has the daemon start programs. An answer can be lost, not the daemon.
+        let folder = served.bin.parent().unwrap().join("notes");
+        while Instant::now() < until {
+            let request = served.agent.post(format!("{}projects", served.api));
+            let request = request.header("Content-Type", "application/json");
+            let _ = request.send(json!({ "root": folder, "name": "notes" }).to_string());
+        }
+    });
+    // More than the times it tries again within a minute.
+    for _ in 0..30 {
+        served.get("status");
+        // A connection of its own each time.
+        served.agent = ureq::Agent::new_with_config(ureq::Agent::config_builder().proxy(None).build());
+    }
+    assert!(served.daemon.try_wait().unwrap().is_none(), "it goes on");
+    let (status, _) = served.end(libc::SIGTERM);
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
+}

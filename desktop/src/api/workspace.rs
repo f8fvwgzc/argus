@@ -67,6 +67,18 @@ pub mod copy {
     pub const FIXING: &str = "fixing";
 }
 
+/// How it is with the computer on which the agent of this one works: [`Elsewhere::state`].
+pub mod elsewhere {
+    /// The agent works there.
+    pub const OPEN: &str = "open";
+    /// Its person did not allow it, or did not decide yet.
+    pub const CLOSED: &str = "closed";
+    /// Its Argus cannot do that yet.
+    pub const OLD: &str = "old";
+    /// It is not online.
+    pub const AWAY: &str = "away";
+}
+
 /// The states of a branch.
 pub mod branch {
     pub const OPEN: &str = "open";
@@ -134,6 +146,53 @@ wire! {
         pub here: Vec<String>,
         /// This member may take it out of the workspace.
         pub can_remove: bool,
+        /// It is not connected here: the computer of another member on which the agent of this
+        /// one works on it. None: nobody has it connected, or the engine does not know it.
+        pub elsewhere: Option<Elsewhere>,
+    }
+
+    /// The computer of a member who has a repository that is not connected here. The code stays
+    /// there, and the agent of this computer works there.
+    pub struct Elsewhere {
+        /// The fingerprint of the member, and the name.
+        pub member: String,
+        pub name: String,
+        /// One of [`elsewhere`].
+        pub state: String,
+    }
+
+    /// Agents of other members on this computer: they have no copy of its repositories and work
+    /// here, when its person allows it.
+    pub struct Core {
+        /// Whether they may. None: its person did not decide, which is as good as no.
+        pub open: Option<bool>,
+        /// Whose agents wait for the decision. Only for the person who made the workspace, and
+        /// only until it is made.
+        pub asks: Vec<CoreAsk>,
+        /// Who works here now.
+        pub works: Vec<CoreWork>,
+    }
+
+    pub struct CoreAsk {
+        pub member: String,
+        pub name: String,
+    }
+
+    /// An agent of another member at work on this computer.
+    pub struct CoreWork {
+        pub id: String,
+        pub member: String,
+        pub name: String,
+        pub agent: String,
+        /// The id of the branch; none: it only reads.
+        pub branch: Option<String>,
+        /// The ids of the repositories.
+        pub repos: Vec<String>,
+        pub since: String,
+        /// How many files it changed.
+        pub files: i64,
+        /// It may change files.
+        pub write: bool,
     }
 
     /// A project of this computer that is a copy of a repository of the workspace.
@@ -187,6 +246,8 @@ wire! {
         pub agent_copy: Option<WorkCopy>,
         /// The copies of the others that are there now.
         pub others: Vec<OtherCopy>,
+        /// The folders in which agents work on the computer of another member, here or there.
+        pub guests: Vec<GuestCopy>,
         /// Changes that touch the same lines as the branch.
         pub conflicts: Vec<Conflict>,
         /// Changes that were not taken for another reason.
@@ -227,6 +288,29 @@ wire! {
         pub files: i64,
     }
 
+    /// The folder of an agent that works on the computer of another member.
+    pub struct GuestCopy {
+        /// Whose agent it is.
+        pub member: String,
+        pub name: String,
+        pub agent: String,
+        /// On whose computer.
+        pub on: String,
+        pub on_name: String,
+        /// One of [`copy`].
+        pub state: String,
+        pub files: i64,
+        /// An absolute path, only on that computer, as all that follows.
+        pub worktree: Option<String>,
+        /// The branch of git in it.
+        pub branch: Option<String>,
+        /// As in [`WorkCopy`].
+        pub stays: Vec<LeftOut>,
+        pub why: Option<String>,
+        pub marked: Vec<String>,
+        pub by: Option<String>,
+    }
+
     /// Changes of a member that touch the same lines as the branch.
     pub struct Conflict {
         /// Whose changes they are, and who fixes it.
@@ -238,6 +322,12 @@ wire! {
         pub mine: bool,
         /// The agent of that member fixes it.
         pub by_agent: bool,
+        /// The computer where that agent fixes it, when it is not the one of its member.
+        pub on: Option<String>,
+        pub on_name: Option<String>,
+        /// The member whose agent made these changes on this computer. It gave the conflict up,
+        /// and the person here has the folder.
+        pub from_name: Option<String>,
     }
 
     /// Changes of a member that the branch did not take.
@@ -246,6 +336,8 @@ wire! {
         pub name: String,
         pub agent: bool,
         pub why: String,
+        /// The member whose agent made these changes on this computer.
+        pub from_name: Option<String>,
     }
 
     /// The pull request of a branch in one repository.
@@ -309,6 +401,12 @@ wire! {
         pub waiting: Vec<Waiting>,
     }
 
+    /// A member, and nothing else about it.
+    pub struct Whom {
+        pub member: String,
+        pub name: String,
+    }
+
     /// The run of an agent that goes on now.
     pub struct TurnNow {
         pub id: String,
@@ -317,6 +415,8 @@ wire! {
         /// The id of the branch it works in.
         pub branch: Option<String>,
         pub repos: Vec<String>,
+        /// The member on whose computer it works. None: on this one.
+        pub there: Option<Whom>,
         pub started_at: String,
         pub asked_by: Vec<Who>,
     }
@@ -406,6 +506,8 @@ wire! {
         pub asked_by: Vec<Who>,
         /// The id of the branch it worked in.
         pub branch: Option<String>,
+        /// The member on whose computer it worked. None: on this one.
+        pub there: Option<Whom>,
         /// `"working" | "answered" | "worked" | "nothing" | "failed" | "stopped" | "cut"`.
         pub state: String,
         pub tokens: Option<i64>,
@@ -493,6 +595,13 @@ impl Changes {
     }
 }
 
+impl Repo {
+    /// It is not connected here, and the computer of a member has it.
+    pub fn is_there(&self) -> bool {
+        self.project_id.is_none() && self.elsewhere.is_some()
+    }
+}
+
 impl Branch {
     pub fn is_open(&self) -> bool {
         self.state != branch::CLOSED
@@ -557,6 +666,16 @@ pub fn repo_path(workspace: &str, repo: &str) -> String {
     format!("{}/{}", repos_path(workspace), encode_component(repo))
 }
 
+/// `POST team/workspaces/<w>/core`: whether agents of members may work on this computer.
+pub fn core_path(workspace: &str) -> String {
+    format!("{}/core", workspace_path(workspace))
+}
+
+/// `POST team/workspaces/<w>/core/stop`: ends what the agent of a member does here now.
+pub fn core_stop_path(workspace: &str) -> String {
+    format!("{}/stop", core_path(workspace))
+}
+
 /// `POST team/workspaces/<w>/branches`: makes a branch.
 pub fn branches_path(workspace: &str) -> String {
     format!("{}/branches", workspace_path(workspace))
@@ -617,6 +736,8 @@ pub enum Of {
     Member(String),
     /// The copy of another member's agent.
     AgentOf(String),
+    /// The folder of this member's agent on the computer of somebody else.
+    GuestOf(String),
 }
 
 impl Of {
@@ -628,6 +749,7 @@ impl Of {
             Self::MyAgent => "agent".into(),
             Self::Member(member) => member.clone(),
             Self::AgentOf(member) => format!("{member}:agent"),
+            Self::GuestOf(member) => format!("{member}:guest"),
         }
     }
 
@@ -636,9 +758,10 @@ impl Of {
             "line" | "" => Self::Together,
             "mine" => Self::Mine,
             "agent" => Self::MyAgent,
-            member => match member.strip_suffix(":agent") {
-                Some(member) => Self::AgentOf(member.into()),
-                None => Self::Member(member.into()),
+            member => match member.rsplit_once(':') {
+                Some((member, "agent")) => Self::AgentOf(member.into()),
+                Some((member, "guest")) => Self::GuestOf(member.into()),
+                _ => Self::Member(member.into()),
             },
         }
     }
@@ -691,10 +814,15 @@ pub fn diff_path(workspace: &str, repo: &str, at: &Where, of: &Of, file: Option<
 // ------------------------------------------------------------------------------------------
 
 /// Body of `POST .../repos`. The engine takes the name of the project when none is given.
-pub fn add_repo_body(project: &str, name: Option<&str>) -> Value {
+/// `open`: whether agents of members may work on this computer, which holds for the whole
+/// workspace; none: an engine that does not know it.
+pub fn add_repo_body(project: &str, name: Option<&str>, open: Option<bool>) -> Value {
     let mut body = Map::from_iter([("project_id".to_string(), Value::from(project))]);
     if let Some(name) = name {
         body.insert("name".into(), name.into());
+    }
+    if let Some(open) = open {
+        body.insert("open".into(), open.into());
     }
     Value::Object(body)
 }
@@ -707,6 +835,16 @@ pub fn connect_body(project: Option<&str>) -> Value {
 /// Body of `POST .../repos/<rid>`: another name.
 pub fn repo_name_body(name: &str) -> Value {
     json!({ "name": name })
+}
+
+/// Body of `POST .../core`.
+pub fn core_body(open: bool) -> Value {
+    json!({ "open": open })
+}
+
+/// Body of `POST .../core/stop`: which of [`Core::works`].
+pub fn core_stop_body(work: &str) -> Value {
+    json!({ "id": work })
 }
 
 /// Body of `POST .../branches`. `from`: a branch of this computer it starts from, for a
@@ -731,12 +869,23 @@ pub fn reopen_branch_body() -> Value {
     json!({ "reopen": true })
 }
 
+/// Whose folder on this computer is meant.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Whose {
+    #[default]
+    Mine,
+    MyAgent,
+    /// That of the agent of this member, which works here.
+    Guest(String),
+}
+
 /// Body of `.../copy` and `.../push`, and of `.../remove_copy`, `.../send` and `.../undo` for
-/// the own copy, or with `agent` for the copy of the own agent.
-pub fn repo_body(repo: &str, agent: bool) -> Value {
-    match agent {
-        true => json!({ "repo": repo, "agent": true }),
-        false => json!({ "repo": repo }),
+/// the own copy, that of the own agent, or that of the agent of a member.
+pub fn repo_body(repo: &str, whose: &Whose) -> Value {
+    match whose {
+        Whose::Mine => json!({ "repo": repo }),
+        Whose::MyAgent => json!({ "repo": repo, "agent": true }),
+        Whose::Guest(member) => json!({ "repo": repo, "whose": format!("guest:{member}") }),
     }
 }
 

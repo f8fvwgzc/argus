@@ -27,6 +27,9 @@
 //! | [`message_line`], [`ask_menus`] | what happens when the text in the box is sent, and the menus that write names into it |
 //! | [`agent_words`] | what the pages say about agents: the own one, those of the others, who was asked |
 //! | [`worktree_page`] | what a member who shows open changes has changed in one worktree |
+//! | [`core_words`] | what is said of agents that work on the computer of another member: may they, who works, where the own one works |
+//! | [`core_cards`] | the card that asks the maker of a workspace whether members' agents may work on this computer |
+//! | [`link_words`] | what is said while the computers do not find each other: another network, nobody there, a request to join nobody answers |
 //! | [`agent_form`], [`agent_card`] | what the own agent may do; how it stands and what it did, on the page of the people |
 //! | [`lines`] | the lines under the strip about agents and branches: paused, a conflict, files that were not sent |
 //! | [`ready_card`] | what is left to do on this computer after a workspace was made or joined |
@@ -44,7 +47,7 @@
 //! | [`pull`] | a pull request from a branch of the workspace |
 //! | [`link_page`] | [`LinkPage`]: Settings > Team link |
 //! | [`overlap`] | [`IssueOverlap`]: the files of an issue that a teammate changes too |
-//! | [`samples`], [`samples_work`] | the sample answers of the fixture switch |
+//! | [`samples`], [`samples_work`], [`samples_core`] | the sample answers of the fixture switch |
 
 mod agent_card;
 mod agent_form;
@@ -56,6 +59,8 @@ pub mod calls;
 pub mod changes;
 mod channel;
 pub mod chat_page;
+pub mod core_cards;
+pub mod core_words;
 pub mod data;
 pub mod dialogs;
 mod form_parts;
@@ -64,6 +69,7 @@ mod invite;
 mod join_form;
 mod lines;
 pub mod link_page;
+pub mod link_words;
 mod members;
 mod message_line;
 mod names;
@@ -78,6 +84,7 @@ mod ready_card;
 mod repo_form;
 pub mod repositories_page;
 pub mod samples;
+mod samples_core;
 mod samples_work;
 mod share;
 pub mod start_page;

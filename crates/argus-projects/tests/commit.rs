@@ -115,6 +115,7 @@ fn bat() -> Author {
         name: "Bat".into(),
         email: "bat@argus.invalid".into(),
         agent: false,
+        always: false,
     }
 }
 

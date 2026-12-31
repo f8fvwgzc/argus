@@ -76,6 +76,26 @@ pub(crate) fn plain_values(args: &Value) -> String {
     plain.collect::<Vec<_>>().join(" ")
 }
 
+/// A tool for files at another computer under the name the same step has in other
+/// conversations, and what it is about: the repository and the file. What is written into a
+/// file is never a part of the row.
+pub(crate) fn step_there(tool: &str, args: &Value) -> (String, String) {
+    let name = match tool {
+        "write_file" | "edit_file" | "delete_file" | "move_file" => "edit",
+        "search_text" => "search_code",
+        tool => tool,
+    };
+    let text = |key: &str| args[key].as_str().filter(|text| !text.is_empty());
+    let keys: &[&str] = match tool {
+        "search_text" => &["repo", "text", "folder"],
+        "move_file" => &["repo", "from", "to"],
+        "list_files" => &["repo", "folder", "match"],
+        _ => &["repo", "path"],
+    };
+    let words: Vec<&str> = keys.iter().filter_map(|key| text(key)).collect();
+    (name.to_string(), words.join(" "))
+}
+
 /// The texts in the content of a message or a tool's result.
 pub(crate) fn text_of(content: &Value) -> String {
     let parts = content.as_array().into_iter().flatten();

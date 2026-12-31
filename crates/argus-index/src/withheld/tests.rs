@@ -719,11 +719,12 @@ fn a_long_token_is_a_key_and_a_longer_run_is_not_read_to_its_end() {
     let code = |key: &str| format!("const token = \"{key}\";\n");
     assert_eq!(shown("web/a.ts", &code(&format!("sk-ant-{token}"))), code("…"));
     // In a longer run a key could begin at a thousand places. From each of them only so much is
-    // read as the longest key has, so the first that can be one is near its end.
+    // read as the longest key has, and after a few of them all that was read is left out.
     let part = "sk-ant-aB3dE5gH7k-";
     let found = shapes::known_keys(&part.repeat(1_000));
     let starts: Vec<usize> = found.iter().map(|key| key.start / part.len()).collect();
-    assert_eq!(starts, [111]);
+    assert_eq!(starts, [3, 893]);
+    assert_eq!(found[1].end, 1_000 * part.len() - 1);
 }
 
 #[test]
@@ -814,5 +815,61 @@ fn a_file_that_is_cut_off_shows_no_more_than_a_whole_one() {
             assert!(is_open || !head.contains("hunt"), "{path} up to {cut}: {head}");
         }
         assert!(!shown(path, text).contains("hunt"), "{path}");
+    }
+}
+
+/// Somebody can write a file so that it takes long to read. None may keep the engine busy.
+#[test]
+fn a_file_that_repeats_itself_is_read_in_a_moment() {
+    let long_key = "a".repeat(120_000);
+    let numbers = "1,".repeat(60_000);
+    let list = format!("{{\"{long_key}\": [{numbers}1]}}");
+    let brackets = format!("{{\"{long_key}\": {}", "[".repeat(100_000));
+    let repeated = |unit: &str| unit.repeat(256 * 1024 / unit.len());
+    let mut files = vec![("a.json", list), ("a.json", brackets)];
+    for (path, unit) in [
+        ("pom.xml", "password="),
+        ("pom.xml", "password:"),
+        ("pom.xml", "<password>"),
+        ("pom.xml", "password=xxxx="),
+        ("pom.xml", "://a:b@"),
+        ("pom.xml", "password='"),
+        ("a.ts", "eyJ."),
+        ("a.ts", "sk-A1b2-"),
+        ("a.ts", "-----BEGIN A KEY-----"),
+        ("a.sh", "mysql -pa "),
+        ("a.sh", "curl -u a:b "),
+        ("a.sh", "TOKEN=a "),
+        ("a.toml", "a=1,"),
+        ("a.toml", "password=a."),
+        ("values.yaml", "key:\n  - "),
+        ("values.yaml", "...\n"),
+        ("values.yaml", "---\n"),
+        ("values.yaml", "- "),
+        ("a.yaml", "a: |\n\n\n"),
+        (".env", "password="),
+        (".env", "${A:-"),
+        (".env", "A=\"\n"),
+    ] {
+        files.push((path, repeated(unit)));
+    }
+    for (path, text) in files {
+        let start = std::time::Instant::now();
+        let _ = withhold(path, &text);
+        let took = start.elapsed();
+        assert!(took.as_secs() < 20, "{path} {:?}: {took:?}", &text[..40]);
+    }
+}
+
+#[test]
+fn a_value_in_a_value_is_left_out_to_its_own_end() {
+    for (text, secret) in [
+        ("password=abc:token=\"x1y2 z3\"", "z3"),
+        ("password=\"a token='b1c2\" d3e4'", "d3e4"),
+        ("<add key=\"password\" token=a1b2>c3d4 e5f6</add>", "e5f6"),
+        ("password=password=password=hunter2", "hunter2"),
+    ] {
+        let out = shown("web.config", text);
+        assert!(!out.contains(secret), "{text}: {out}");
     }
 }

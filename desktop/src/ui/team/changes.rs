@@ -167,8 +167,16 @@ impl Known {
             return false;
         };
         place.asked = false;
+        let mut found = false;
         let answer = match answer {
-            Ok(answer) if answer.failed() => Err(answer.why.unwrap_or_default()),
+            Ok(answer) if answer.failed() => {
+                // What the engine still has from before: better than nothing on a page just opened.
+                if let Some(review) = answer.review.filter(|_| place.review.is_none()) {
+                    (place.review, place.stamp) = (Some(Arc::new(review)), answer.stamp);
+                    found = true;
+                }
+                Err(answer.why.unwrap_or_default())
+            }
             other => other,
         };
         let answer = match answer {
@@ -181,7 +189,7 @@ impl Known {
                     false => why,
                 });
                 (place.asking, place.due) = (false, now + FAILED);
-                return false;
+                return found;
             }
         };
         (place.asking, place.why) = (answer.is_asking(), None);
@@ -307,6 +315,9 @@ pub struct Said {
     pub nothing: (String, String),
     /// While another computer is asked: "Asking Saraa's computer…".
     pub asking: String,
+    /// In the place of an error, while the only computer that has them is away: a title and a
+    /// sentence.
+    pub away: Option<(String, String)>,
 }
 
 /// The lines of the open file: which are asked for, and which are shown.
@@ -552,7 +563,7 @@ impl ChangesView {
                     this.known.soon(repo);
                 }
                 this.pane.update(cx, |pane, cx| match answer {
-                    Ok(answer) if answer.failed() => {
+                    Ok(answer) if answer.failed() && answer.diff.is_none() => {
                         pane.set_diff_error(&file, plain_refusal(&answer.why.unwrap_or_default(), &[]), cx);
                     }
                     Ok(Changes { diff: Some(diff), .. }) => pane.set_diff(&file, &diff, cx),
@@ -613,7 +624,11 @@ impl Render for ChangesView {
                 .gap(theme::SM)
                 .children([220., 300., 180.].map(|width| Skeleton::new().w(px(width)).h(px(12.))))
                 .into_any_element(),
-            View::Failed(why) => sentence("The changes did not load", why.into(), Some(self.retry(cx)), &p),
+            View::Failed(why) => match self.said.away.clone() {
+                // It is asked again by itself.
+                Some((title, text)) => sentence(title, text.into(), None, &p),
+                None => sentence("The changes did not load", why.into(), Some(self.retry(cx)), &p),
+            },
             View::Files => {
                 let notes = self.notes(&p, cx);
                 let files = match self.known.not_known_yet(&self.said.asking) {
@@ -838,6 +853,36 @@ mod tests {
         asked(&mut known);
         known.take("r_web", ready("a", 1));
         assert!(!known.groups()[0].old);
+    }
+
+    #[test]
+    fn what_the_engine_still_has_is_shown_when_the_other_computer_is_away() {
+        let mut known = known(&["r_web"]);
+        asked(&mut known);
+        let failed = Changes {
+            why: Some("The connection to Saraa was lost.".into()),
+            ..ready("a", 1).unwrap()
+        };
+        let failed = |additions| {
+            Ok(Changes {
+                state: "failed".into(),
+                review: Some(review(additions)),
+                ..failed.clone()
+            })
+        };
+        assert!(known.take("r_web", failed(1)), "the page was empty before");
+        assert_eq!(known.view(), View::Files);
+        assert_eq!(known.groups()[0].review.files[0].additions, 1);
+        // The page says that it is not the newest, and since when is not claimed.
+        let why = Some("The connection to Saraa was lost.".to_string());
+        assert_eq!(known.late(), [("web".into(), why)]);
+        assert_eq!(known.at(), None);
+        // What the page has already is not older than that.
+        assert!(!known.take("r_web", failed(2)));
+        assert_eq!(known.groups()[0].review.files[0].additions, 1);
+        known.take("r_web", ready("b", 3));
+        assert_eq!(known.groups()[0].review.files[0].additions, 3);
+        assert_eq!(known.late(), []);
     }
 
     #[test]

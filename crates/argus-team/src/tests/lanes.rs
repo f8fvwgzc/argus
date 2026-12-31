@@ -7,6 +7,7 @@ use crate::proto::{AgentTold, ChangesAnswer, ChangesAsk, LaneFetch};
 use std::collections::BTreeSet;
 
 mod begins;
+mod guests;
 
 const API: &str = "p_api";
 

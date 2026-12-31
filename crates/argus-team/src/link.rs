@@ -12,6 +12,8 @@
 //!   away. When two connections to one member exist, the one dialled by the computer with
 //!   the lower fingerprint stays.
 //! - A member counts as connected only after its first frame arrived.
+//! - A host that does not answer a join is looked for during ten minutes, and the join says
+//!   what is found out about the reason (see `probe.rs`).
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -20,6 +22,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     panic::AssertUnwindSafe,
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst},
         mpsc as std_mpsc, Arc, Mutex, MutexGuard, PoisonError,
@@ -42,13 +45,14 @@ use rustls::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, oneshot, Notify};
 
 use crate::{
     config,
     identity::{self, hex, provider, random, Fingerprint, Identity},
     net::{self, Address},
     pair::{self, Invite, InviteLink, InviteState, JoinDecision, JoinRequest, Pairing, Terms},
+    probe::{self, Found, Who, Word},
     wire::{self, GuestAnswer, GuestAsk, Hello, WireError},
 };
 
@@ -73,12 +77,14 @@ const QUEUE_BYTES: usize = 16 * 1024 * 1024;
 /// Events the layer above has not read yet. Over this, members' frames wait in the network.
 const EVENT_BACKLOG: usize = 4096;
 /// Byte streams one member may have open towards this computer.
-const MEMBER_STREAMS: u32 = 4;
+const MEMBER_STREAMS: u32 = 8;
 const CHUNK: usize = 64 * 1024;
 const MAX_JOINS: usize = 16;
 const DIAL_ADDRESSES: usize = 4;
 /// How long the joiner keeps asking for the admin's answer.
 const JOIN_WAIT: Duration = pair::REQUEST_LIFE;
+/// What the check of a certificate says to one that is not the expected one.
+const NOT_PINNED: &str = "not the pinned device certificate";
 
 const CLOSE_OFF: u32 = 0;
 const CLOSE_NOT_KNOWN: u32 = 1;
@@ -116,8 +122,14 @@ pub struct Options {
     pub both_dial: Duration,
     /// How often the joiner asks the host whether the admin decided.
     pub join_poll: Duration,
+    /// How long a join looks for a host that does not answer. A person can turn on a switch
+    /// or allow something in a firewall in this time, on one computer or the other.
+    pub look_for: Duration,
     /// How long a byte stream may stand still before it is given up.
     pub stall: Duration,
+    /// Lab mode only: the file that says which addresses this computer has
+    /// ([`net::LAB_ADDRESSES_ENV`]).
+    pub addresses: Option<PathBuf>,
     /// Tests only: ignore loopback sources although lab mode is on.
     #[cfg(test)]
     pub(crate) deaf_to_loopback: bool,
@@ -133,7 +145,9 @@ impl Default for Options {
             dial_time: Duration::from_secs(4),
             both_dial: Duration::from_secs(5),
             join_poll: Duration::from_secs(3),
+            look_for: net::hurried(Duration::from_secs(600)),
             stall: Duration::from_secs(60),
+            addresses: net::lab_says(net::LAB_ADDRESSES_ENV).map(PathBuf::from),
             #[cfg(test)]
             deaf_to_loopback: false,
         }
@@ -147,6 +161,14 @@ impl Options {
             return false;
         }
         net::is_private_source(source, self.lab)
+    }
+
+    /// The addresses of this computer the link may bind to.
+    fn addresses(&self) -> Vec<Address> {
+        match &self.addresses {
+            Some(file) if self.lab => net::addresses_in(file),
+            _ => net::addresses(self.lab),
+        }
     }
 }
 
@@ -323,6 +345,9 @@ pub struct JoinStatus {
     /// Whether the host answered since the join was started. Until then this computer still
     /// looks for it; afterwards it is the admin who is waited for.
     pub reached: bool,
+    /// Why the host does not answer, as far as that can be found out: for the person. Only
+    /// while the join waits and the last try to reach the host failed.
+    pub hint: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -337,11 +362,20 @@ pub struct PeerStatus {
     pub since: SystemTime,
 }
 
+/// The last computer that is no member and reached this one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Knocked {
+    pub address: IpAddr,
+    pub at: SystemTime,
+}
+
 #[derive(Clone, Debug)]
 pub struct LinkStatus {
     /// True while the UDP port is bound and the link thread lives.
     pub listening: bool,
     pub bound: Option<SocketAddr>,
+    /// Since when it listens there.
+    pub since: Option<SystemTime>,
     /// Why the link is not listening although it should: a port that could not be opened,
     /// or the link thread's death.
     pub error: Option<String>,
@@ -349,6 +383,8 @@ pub struct LinkStatus {
     pub peers: Vec<PeerStatus>,
     /// Guests that are being heard right now.
     pub guests: usize,
+    /// In memory only: gone when Argus ends.
+    pub knocked: Option<Knocked>,
 }
 
 struct Peer {
@@ -392,13 +428,23 @@ struct Running {
     cmd: mpsc::UnboundedSender<Cmd>,
     thread: Option<thread::JoinHandle<()>>,
     bound: SocketAddr,
+    since: SystemTime,
     kick: Arc<Notify>,
 }
 
 struct JoinEntry {
     status: JoinStatus,
+    /// What was typed. Empty when it did its work: then the admin is waited for.
     code: String,
     name: String,
+    /// Wakes the task that asks for this join when the join is taken off the list.
+    over: Arc<Notify>,
+}
+
+impl JoinEntry {
+    fn waits(&self) -> bool {
+        self.status.state == JoinState::Waiting
+    }
 }
 
 struct State {
@@ -415,7 +461,13 @@ struct State {
     not_known_by: HashSet<Fingerprint>,
     guests: Vec<IpAddr>,
     unknown: Vec<IpAddr>,
+    knocked: Option<Knocked>,
+    /// Where a member was dialled last and another computer's Argus answered.
+    strangers: HashSet<SocketAddr>,
     joins: Vec<JoinEntry>,
+    /// The link thread ends because the link is bound somewhere else at once: the joins that
+    /// wait go on there.
+    joins_go_on: bool,
 }
 
 impl State {
@@ -423,6 +475,25 @@ impl State {
         self.workspaces
             .values()
             .any(|members| members.iter().any(|m| m.fingerprint == *fingerprint))
+    }
+
+    /// The join with this id, as long as it has no end yet.
+    fn waiting_join(&mut self, id: &str) -> Option<&mut JoinEntry> {
+        let mut all = self.joins.iter_mut();
+        all.find(|entry| entry.status.id == id && entry.waits())
+    }
+
+    /// Takes joins off the list, and their tasks end at once.
+    fn drop_joins(&mut self, gone: impl Fn(&JoinStatus) -> bool) -> bool {
+        let before = self.joins.len();
+        self.joins.retain(|entry| {
+            let gone = gone(&entry.status);
+            if gone {
+                entry.over.notify_one();
+            }
+            !gone
+        });
+        self.joins.len() != before
     }
 }
 
@@ -473,10 +544,35 @@ impl Shared {
     }
 
     /// The host of this join answered: the computer with the link's certificate is there.
-    fn reached(&self, id: &str) {
-        let mut guard = self.lock();
-        if let Some(entry) = guard.joins.iter_mut().find(|entry| entry.status.id == id) {
-            entry.status.reached = true;
+    /// False when nobody waits for that any more.
+    fn reached(&self, id: &str) -> bool {
+        let mut state = self.lock();
+        let Some(entry) = state.waiting_join(id) else {
+            return false;
+        };
+        (entry.status.reached, entry.status.hint) = (true, None);
+        true
+    }
+
+    /// Nobody answered this join: what is known of the reason.
+    fn hint(&self, id: &str, hint: Option<&str>) {
+        if let Some(entry) = self.lock().waiting_join(id) {
+            entry.status.hint = hint.map(str::to_string);
+        }
+    }
+
+    /// The link is off: a join that waits hears nothing more.
+    fn end_joins(&self, state: &mut State) {
+        for entry in state.joins.iter_mut().filter(|entry| entry.waits()) {
+            let failed = JoinState::Failed {
+                why: "The team link went off.".to_string(),
+            };
+            (entry.status.state, entry.status.hint) = (failed.clone(), None);
+            entry.code.clear();
+            self.out.emit(Event::JoinResult {
+                id: entry.status.id.clone(),
+                state: failed,
+            });
         }
     }
 
@@ -484,7 +580,7 @@ impl Shared {
         let mut guard = self.lock();
         if let Some(entry) = guard.joins.iter_mut().find(|entry| entry.status.id == id) {
             if entry.status.state != state {
-                entry.status.state = state.clone();
+                (entry.status.state, entry.status.hint) = (state.clone(), None);
                 entry.code.clear();
                 self.out.emit(Event::JoinResult {
                     id: id.to_string(),
@@ -512,7 +608,7 @@ enum Cmd {
 /// bound only between [`Link::start`] and [`Link::stop`].
 pub struct Link {
     shared: Arc<Shared>,
-    /// Start and stop one at a time.
+    /// Start, stop and rebind one at a time.
     life: Mutex<()>,
 }
 
@@ -540,7 +636,10 @@ impl Link {
                 not_known_by: HashSet::new(),
                 guests: Vec::new(),
                 unknown: Vec::new(),
+                knocked: None,
+                strangers: HashSet::new(),
                 joins: Vec::new(),
+                joins_go_on: false,
             }),
         });
         (
@@ -563,7 +662,7 @@ impl Link {
 
     /// The addresses of this computer the link may bind to.
     pub fn addresses(&self) -> Vec<Address> {
-        net::addresses(self.shared.options.lab)
+        self.shared.options.addresses()
     }
 
     /// Takes another identity (after a reset). Only while the link is off. Every allow
@@ -579,14 +678,20 @@ impl Link {
         state.pairing = Pairing::default();
         state.joins.clear();
         state.not_known_by.clear();
+        state.knocked = None;
         Ok(())
     }
 
     /// Binds the one UDP port on the one address and starts the link thread. Returns the
     /// bound address. The address must be a private one of this computer (or loopback in
-    /// lab mode), never "every address".
+    /// lab mode), never "every address". Every member is dialled at once.
     pub fn start(&self, bind: SocketAddr) -> Result<SocketAddr, LinkError> {
         let _life = lock(&self.life);
+        self.open(bind)
+    }
+
+    /// [`Link::start`], for a caller that holds `life`.
+    fn open(&self, bind: SocketAddr) -> Result<SocketAddr, LinkError> {
         let lab = self.shared.options.lab;
         if !net::may_bind(bind.ip(), lab) {
             let text =
@@ -640,11 +745,18 @@ impl Link {
         match outcome {
             Ok(bound) => {
                 state.error = None;
+                // What was found out from another address does not hold here.
+                state.strangers.clear();
+                for entry in state.joins.iter_mut().filter(|entry| entry.waits()) {
+                    entry.status.hint = None;
+                    let _ = cmd_tx.send(Cmd::Join(entry.status.id.clone()));
+                }
                 state.running = Some(Running {
                     id: run,
                     cmd: cmd_tx,
                     thread: Some(thread),
                     bound,
+                    since: SystemTime::now(),
                     kick,
                 });
                 Ok(bound)
@@ -659,18 +771,43 @@ impl Link {
         }
     }
 
+    /// Binds the link at another address or port. The connections end and are made again from
+    /// there. A join that waits goes on from there too: its person was perhaps told to choose
+    /// another address. When nothing can be bound there the link is off.
+    pub fn rebind(&self, bind: SocketAddr) -> Result<SocketAddr, LinkError> {
+        let _life = lock(&self.life);
+        self.halt(true);
+        let bound = self.open(bind);
+        if bound.is_err() {
+            self.shared.end_joins(&mut self.shared.lock());
+        }
+        bound
+    }
+
     /// Closes every connection and the port. Nothing is bound afterwards.
     pub fn stop(&self) {
         let _life = lock(&self.life);
-        let running = self.shared.lock().running.take();
+        self.halt(false);
+    }
+
+    /// [`Link::stop`], for a caller that holds `life`.
+    fn halt(&self, joins_go_on: bool) {
+        let running = {
+            let mut state = self.shared.lock();
+            let running = state.running.take();
+            state.joins_go_on = joins_go_on && running.is_some();
+            running
+        };
         if let Some(mut running) = running {
             let _ = running.cmd.send(Cmd::Stop);
             if let Some(thread) = running.thread.take() {
                 let _ = thread.join();
             }
         }
+        let mut state = self.shared.lock();
+        state.joins_go_on = false;
         // Off because the user said so: an older error no longer holds.
-        self.shared.lock().error = None;
+        state.error = None;
     }
 
     pub fn status(&self) -> LinkStatus {
@@ -698,10 +835,12 @@ impl Link {
         LinkStatus {
             listening: alive,
             bound: state.running.as_ref().filter(|_| alive).map(|r| r.bound),
+            since: state.running.as_ref().filter(|_| alive).map(|r| r.since),
             error,
             fingerprint: state.identity.fingerprint(),
             peers,
             guests: state.guests.len(),
+            knocked: state.knocked.clone(),
         }
     }
 
@@ -871,6 +1010,9 @@ impl Link {
 
     /// Starts to join the workspace of a pasted link. The link must be on. Returns the
     /// join's id; how it goes on comes as [`Event::JoinResult`] and through [`Link::joins`].
+    ///
+    /// An older join to the same workspace of the same host ends without a word and leaves
+    /// the list, unless it was let in: the person pasted the link again, or a newer one.
     pub fn join(&self, link: &InviteLink, code: &str, name: &str) -> Result<String, LinkError> {
         let refused = |text: &str| Err(LinkError::Refused(text.to_string()));
         if pair::read_code(code).is_none() {
@@ -890,8 +1032,12 @@ impl Link {
         if state.running.is_none() {
             return Err(LinkError::Off);
         }
+        let same = |old: &InviteLink| {
+            (old.fingerprint, old.workspace_id.as_str()) == (link.fingerprint, link.workspace_id.as_str())
+        };
+        state.drop_joins(|join| same(&join.link) && !matches!(join.state, JoinState::Joined { .. }));
         if state.joins.len() >= MAX_JOINS {
-            match state.joins.iter().position(|e| e.status.state != JoinState::Waiting) {
+            match state.joins.iter().position(|entry| !entry.waits()) {
                 Some(done) => drop(state.joins.remove(done)),
                 None => return Err(LinkError::Busy),
             }
@@ -904,9 +1050,11 @@ impl Link {
                 state: JoinState::Waiting,
                 started_at: SystemTime::now(),
                 reached: false,
+                hint: None,
             },
             code: code.to_string(),
             name,
+            over: Arc::new(Notify::new()),
         });
         let running = state.running.as_ref().ok_or(LinkError::Off)?;
         running.cmd.send(Cmd::Join(id.clone())).map_err(|_| LinkError::Off)?;
@@ -923,12 +1071,27 @@ impl Link {
             .collect()
     }
 
-    /// Drops a join from the list. One that still waits stops asking.
+    /// Drops a join from the list. One that still waits stops asking at once. One that was
+    /// let in stays: the host has this computer on its list by then. False when nothing was
+    /// dropped.
     pub fn forget_join(&self, id: &str) -> bool {
         let mut state = self.shared.lock();
-        let before = state.joins.len();
-        state.joins.retain(|entry| entry.status.id != id);
-        state.joins.len() != before
+        state.drop_joins(|join| join.id == id && !matches!(join.state, JoinState::Joined { .. }))
+    }
+
+    /// A join that was let in, and whose workspace the layer above could not take: it failed
+    /// after all, and a link that is pasted again takes its place.
+    pub(crate) fn fail_join(&self, id: &str, why: &str) {
+        let mut state = self.shared.lock();
+        if let Some(entry) = state.joins.iter_mut().find(|entry| entry.status.id == id) {
+            entry.status.state = JoinState::Failed { why: why.to_string() };
+        }
+    }
+
+    /// Whether the Argus of another computer answered at `address` when a member was looked
+    /// for there last.
+    pub(crate) fn is_stranger(&self, address: &SocketAddr) -> bool {
+        self.shared.lock().strangers.contains(address)
     }
 
     #[cfg(test)]
@@ -1011,18 +1174,8 @@ fn thread_main(
     state.guests.clear();
     state.unknown.clear();
     state.pairing.close_all();
-    for entry in &mut state.joins {
-        if entry.status.state == JoinState::Waiting {
-            let failed = JoinState::Failed {
-                why: "The team link went off.".to_string(),
-            };
-            entry.status.state = failed.clone();
-            entry.code.clear();
-            shared.out.emit(Event::JoinResult {
-                id: entry.status.id.clone(),
-                state: failed,
-            });
-        }
+    if !state.joins_go_on {
+        shared.end_joins(&mut state);
     }
     if state.running.as_ref().is_some_and(|running| running.id == run) {
         // Nobody asked for this end (`stop` takes `running` first): the thread ended by
@@ -1239,7 +1392,7 @@ impl ServerCertVerifier for Pinned {
         if Fingerprint::of(end_entity) == self.expected {
             Ok(ServerCertVerified::assertion())
         } else {
-            Err(rustls::Error::General("not the pinned device certificate".to_string()))
+            Err(rustls::Error::General(NOT_PINNED.to_string()))
         }
     }
 
@@ -1379,7 +1532,16 @@ async fn incoming_connection(ctx: Ctx, incoming: quinn::Incoming, ip: IpAddr, sl
         conn.close(code(CLOSE_NOT_KNOWN), b"");
         return;
     };
-    let member = ctx.shared.lock().allowed(&fingerprint);
+    let member = {
+        let mut state = ctx.shared.lock();
+        let member = state.allowed(&fingerprint);
+        if !member {
+            // Whatever becomes of it: the way from there to here is open.
+            let at = SystemTime::now();
+            state.knocked = Some(Knocked { address: ip, at });
+        }
+        member
+    };
     if member {
         member_arrives(ctx, conn, fingerprint, ip).await;
     } else {
@@ -1773,27 +1935,45 @@ async fn accept_streams(ctx: Ctx, peer: Arc<Peer>) {
     }
 }
 
+/// What a dial came to.
+enum Dialled {
+    /// The computer with the expected certificate answered.
+    Here(Connection),
+    /// An Argus is at this address, and it is another computer than the one that is meant.
+    Stranger(SocketAddr),
+    Nobody,
+}
+
 /// Dials the first of the addresses that answers with the expected certificate.
-async fn dial(ctx: &Ctx, targets: &[SocketAddr], expected: Fingerprint) -> Option<Connection> {
-    let config = client_config(&ctx.identity, expected, ctx.transport.clone()).ok()?;
+async fn dial(ctx: &Ctx, targets: &[SocketAddr], expected: Fingerprint) -> Dialled {
+    let Ok(config) = client_config(&ctx.identity, expected, ctx.transport.clone()) else {
+        return Dialled::Nobody;
+    };
     let usable = targets.iter().filter(|target| {
         target.port() != 0
             && **target != ctx.bound
             && target.is_ipv4() == ctx.bound.is_ipv4()
             && ctx.shared.options.hears(target.ip())
     });
+    // An address that was another computer's yesterday can be this one's own today.
+    let mut dialled = match targets.contains(&ctx.bound) {
+        true => Dialled::Stranger(ctx.bound),
+        false => Dialled::Nobody,
+    };
     for target in usable.take(DIAL_ADDRESSES) {
         let Ok(connecting) = ctx.endpoint.connect_with(config.clone(), *target, identity::CERT_NAME) else {
             continue;
         };
-        if let Ok(Ok(conn)) = tokio::time::timeout(ctx.shared.options.dial_time, connecting).await {
-            if peer_fingerprint(&conn) == Some(expected) {
-                return Some(conn);
+        match tokio::time::timeout(ctx.shared.options.dial_time, connecting).await {
+            Ok(Ok(conn)) if peer_fingerprint(&conn) == Some(expected) => return Dialled::Here(conn),
+            Ok(Ok(conn)) => conn.close(code(CLOSE_NOT_KNOWN), b""),
+            Ok(Err(ConnectionError::TransportError(error))) if error.reason.contains(NOT_PINNED) => {
+                dialled = Dialled::Stranger(*target);
             }
-            conn.close(code(CLOSE_NOT_KNOWN), b"");
+            _ => {}
         }
     }
-    None
+    dialled
 }
 
 /// Dials every member that has no connection: at once when the allow list changes, and
@@ -1841,7 +2021,15 @@ async fn dial_loop(ctx: Ctx, kick: Arc<Notify>) {
             };
             let ctx = ctx.clone();
             tokio::spawn(async move {
-                if let Some(conn) = dial(&ctx, &member.addresses, member.fingerprint).await {
+                let dialled = dial(&ctx, &member.addresses, member.fingerprint).await;
+                {
+                    let mut state = ctx.shared.lock();
+                    state.strangers.retain(|at| !member.addresses.contains(at));
+                    if let Dialled::Stranger(at) = dialled {
+                        state.strangers.insert(at);
+                    }
+                }
+                if let Dialled::Here(conn) = dialled {
                     member_connection(ctx, conn, member.fingerprint, true, None, Some(guard)).await;
                 }
             });
@@ -1853,52 +2041,63 @@ async fn dial_loop(ctx: Ctx, kick: Arc<Notify>) {
     }
 }
 
-/// The joiner's side of pairing: ask the host, then keep asking until the admin decided.
+/// The joiner's side of pairing: look for the host, ask it, then keep asking until the admin
+/// decided.
 async fn join_host(ctx: Ctx, id: String) {
     let shared = &ctx.shared;
     let entry = {
         let state = shared.lock();
-        state
-            .joins
-            .iter()
-            .find(|entry| entry.status.id == id)
-            .map(|entry| (entry.status.link.clone(), entry.code.clone(), entry.name.clone()))
+        let entry = state.joins.iter().find(|entry| entry.status.id == id);
+        entry.map(|entry| {
+            let typed = (entry.code.clone(), entry.name.clone());
+            (entry.status.link.clone(), typed, entry.over.clone())
+        })
     };
-    let Some((link, code_typed, name)) = entry else { return };
-    let targets: Vec<SocketAddr> = link
-        .addresses
-        .iter()
-        .map(|ip| SocketAddr::new(*ip, link.port))
-        .collect();
-    let invite = link.invite_id.hex();
-    let mut ask = GuestAsk::Join {
-        invite: invite.clone(),
-        code: code_typed,
-        name,
-        port: ctx.bound.port(),
+    let Some((link, (code_typed, name), over)) = entry else {
+        return;
     };
     let fail = |why: &str| shared.set_join(&id, JoinState::Failed { why: why.to_string() });
-    let give_up = Instant::now() + JOIN_WAIT;
-    let (mut waiting, mut misses, mut silences) = (false, 0u32, 0u32);
-    loop {
-        let still_wanted = shared
-            .lock()
-            .joins
-            .iter()
-            .any(|entry| entry.status.id == id && entry.status.state == JoinState::Waiting);
-        if !still_wanted {
+    let heard = link.addresses.iter().filter(|ip| shared.options.hears(**ip));
+    let targets: Vec<SocketAddr> = heard.map(|ip| SocketAddr::new(*ip, link.port)).collect();
+    let Some(first) = targets.first().copied() else {
+        return fail("This link points outside your network. Both computers must be on one Wi-Fi, LAN or VPN.");
+    };
+    let invite = link.invite_id.hex();
+    // Without its code the join was heard already, and only the link was bound again since.
+    let mut waiting = code_typed.is_empty();
+    let mut ask = match waiting {
+        true => GuestAsk::Ask { invite: invite.clone() },
+        false => GuestAsk::Join {
+            invite: invite.clone(),
+            code: code_typed,
+            name,
+            port: ctx.bound.port(),
+        },
+    };
+    let began = Instant::now();
+    let (mut silences, mut word) = (0u32, Word::default());
+    while shared.lock().waiting_join(&id).is_some() {
+        let Either::B(dialled) = race(over.notified(), dial(&ctx, &targets, link.fingerprint)).await else {
             return;
-        }
-        let answer = match dial(&ctx, &targets, link.fingerprint).await {
-            Some(conn) => {
-                shared.reached(&id);
+        };
+        let mut missed = (first, None);
+        let answer = match dialled {
+            Dialled::Here(conn) if shared.reached(&id) => {
+                word = Word::default();
                 Some(ask_host(&conn, &ask).await)
             }
-            None => None,
+            // Stopped, or pasted again, a moment ago. The code that was typed here may be a
+            // wrong one that the person has put right since: it is not sent any more.
+            Dialled::Here(conn) => return conn.close(code(CLOSE_DONE), b""),
+            Dialled::Stranger(at) => {
+                missed = (at, Some(Found::Stranger));
+                None
+            }
+            Dialled::Nobody => None,
         };
         match answer {
             Some(Some(GuestAnswer::Waiting)) => {
-                (misses, silences) = (0, 0);
+                silences = 0;
                 if !waiting {
                     waiting = true;
                     // The code did its work. From now on only the invite id is sent.
@@ -1939,18 +2138,47 @@ async fn join_host(ctx: Ctx, id: String) {
                 );
             }
             None => {
-                misses += 1;
-                if !waiting && misses >= 3 {
-                    return fail(
-                        "The host does not answer. Both computers must be on one network, and the host's team link must be on.",
-                    );
+                let (at, found) = missed;
+                if let Some((found, own)) = look_why(&ctx, at, found).await {
+                    word.heard(found, &own, at, Who::Host);
+                }
+                shared.hint(&id, word.text());
+                if !waiting && began.elapsed() >= shared.options.look_for {
+                    let time = how_long(shared.options.look_for);
+                    let why = format!("Nobody answered for {time}. {}", word.text().unwrap_or_default());
+                    return fail(why.trim());
                 }
             }
         }
-        if Instant::now() >= give_up {
+        if waiting && began.elapsed() >= JOIN_WAIT {
             return fail("The admin did not answer in time. Ask for another invite.");
         }
-        tokio::time::sleep(ctx.shared.options.join_poll).await;
+        let pause = tokio::time::sleep(shared.options.join_poll);
+        if let Either::A(()) = race(over.notified(), pause).await {
+            return;
+        }
+    }
+}
+
+/// Why nobody answered at `at`: one look on a thread of its own, unless that was `found` out
+/// already. With it comes the address of this computer it was seen from.
+async fn look_why(ctx: &Ctx, at: SocketAddr, found: Option<Found>) -> Option<(Found, Address)> {
+    let (tell, told) = oneshot::channel();
+    let (options, own) = (ctx.shared.options.clone(), ctx.bound.ip());
+    let thread = thread::Builder::new().name("argus-team-probe".to_string());
+    let looked = thread.spawn(move || {
+        let own = probe::own_address(own, &options.addresses());
+        let _ = tell.send((found.unwrap_or_else(|| probe::look(own.ip, at)), own));
+    });
+    looked.ok()?;
+    told.await.ok()
+}
+
+/// A time in words: whole minutes, or seconds when it is short.
+fn how_long(time: Duration) -> String {
+    match time.as_secs() {
+        seconds if seconds >= 120 => format!("{} minutes", seconds / 60),
+        seconds => format!("{seconds} seconds"),
     }
 }
 
@@ -2755,35 +2983,374 @@ mod tests {
         deliver(&guest, &host, json!({"t": "say", "text": "hello"}));
     }
 
+    /// The state of one join of `node`, as long as it is on the list.
+    fn join_of(node: &Node, id: &str) -> Option<JoinStatus> {
+        node.link.joins().into_iter().find(|join| join.id == id)
+    }
+
+    /// Something between a guest and a host that lets nothing through until it is opened, like
+    /// a firewall. A guest that asks there hears nothing.
+    struct Wall {
+        at: SocketAddr,
+        open: Arc<AtomicBool>,
+        over: Arc<AtomicBool>,
+        threads: Vec<thread::JoinHandle<()>>,
+    }
+
+    impl Wall {
+        fn before(host: &Node) -> Wall {
+            let socket = || {
+                let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                socket.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+                Arc::new(socket)
+            };
+            let (outside, inside) = (socket(), socket());
+            let (open, over) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            let guest: Arc<Mutex<Option<SocketAddr>>> = Arc::default();
+            let carry = |from: Arc<std::net::UdpSocket>, to: Arc<std::net::UdpSocket>, target: Option<SocketAddr>| {
+                let (open, over, guest) = (open.clone(), over.clone(), guest.clone());
+                thread::spawn(move || {
+                    let mut packet = [0u8; 2048];
+                    while !over.load(SeqCst) {
+                        let Ok((size, sender)) = from.recv_from(&mut packet) else {
+                            continue;
+                        };
+                        if target.is_some() {
+                            *lock(&guest) = Some(sender);
+                        }
+                        let target = target.or(*lock(&guest));
+                        if let Some(target) = target.filter(|_| open.load(SeqCst)) {
+                            let _ = to.send_to(&packet[..size], target);
+                        }
+                    }
+                })
+            };
+            let threads = vec![
+                carry(outside.clone(), inside.clone(), Some(host.at)),
+                carry(inside, outside.clone(), None),
+            ];
+            Wall {
+                at: outside.local_addr().unwrap(),
+                open,
+                over,
+                threads,
+            }
+        }
+
+        /// The link of `invite`, with the way through this wall.
+        fn link(&self, invite: &Invite) -> InviteLink {
+            InviteLink {
+                port: self.at.port(),
+                ..InviteLink::parse(&invite.link).unwrap()
+            }
+        }
+    }
+
+    impl Drop for Wall {
+        fn drop(&mut self) {
+            self.over.store(true, SeqCst);
+            for thread in self.threads.drain(..) {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// A guest that is told soon that nobody answers.
+    fn impatient() -> Options {
+        Options {
+            dial_time: Duration::from_millis(300),
+            ..fast()
+        }
+    }
+
     #[test]
     fn a_join_says_whether_the_host_was_reached() {
-        let host = node();
-        let guest = node_with(Options {
-            dial_time: Duration::from_millis(500),
-            ..fast()
-        });
+        let (host, guest) = (node(), node_with(impatient()));
         let invite = host.link.open_invite("w_1", "cart-demo").unwrap();
         let link = InviteLink::parse(&invite.link).unwrap();
-        let join = |id: &str| guest.link.joins().into_iter().find(|join| join.id == id).unwrap();
 
-        // A port where nobody answers.
+        // A port where nobody answers, in the link of another workspace.
         let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let nowhere = InviteLink {
+            workspace_id: "w_2".to_string(),
             port: silent.local_addr().unwrap().port(),
             ..link.clone()
         };
         let lost = guest.link.join(&nowhere, &invite.code, "Bat").unwrap();
-        assert!(!join(&lost).reached);
-        until("the join that finds nobody ends", || {
-            matches!(join(&lost).state, JoinState::Failed { .. })
-        });
-        assert!(!join(&lost).reached, "nobody answered");
+        let first = join_of(&guest, &lost).unwrap();
+        assert_eq!((first.reached, first.hint), (false, None), "nothing is known yet");
 
         let id = guest.link.join(&link, &invite.code, "Bat").unwrap();
         until("the host has the request", || !host.link.join_requests().is_empty());
-        until("the host was reached", || join(&id).reached);
-        assert_eq!(join(&id).state, JoinState::Waiting, "its admin is waited for");
-        assert!(!join(&lost).reached, "each join has its own");
+        until("the host was reached", || join_of(&guest, &id).unwrap().reached);
+        let asked = join_of(&guest, &id).unwrap();
+        assert_eq!(
+            (asked.state, asked.hint),
+            (JoinState::Waiting, None),
+            "its admin is waited for"
+        );
+        assert!(!join_of(&guest, &lost).unwrap().reached, "each join has its own");
+    }
+
+    #[test]
+    fn a_join_looks_for_its_host_until_the_way_is_open_and_says_why_nobody_answers() {
+        let (host, guest) = (node(), node_with(impatient()));
+        let invite = host.link.open_invite("w_1", "cart-demo").unwrap();
+        let wall = Wall::before(&host);
+        let id = guest.link.join(&wall.link(&invite), &invite.code, "Bat").unwrap();
+        until("it says why", || join_of(&guest, &id).unwrap().hint.is_some());
+        let hint = join_of(&guest, &id).unwrap().hint.unwrap();
+        assert!(
+            hint.starts_with("127.0.0.1 does not answer. Is Argus open there"),
+            "{hint}"
+        );
+        // More tries than it took to give up before. The host heard none of them.
+        thread::sleep(Duration::from_secs(4));
+        let still = join_of(&guest, &id).unwrap();
+        assert_eq!((still.state, still.reached), (JoinState::Waiting, false));
+        assert_eq!(host.link.status().knocked, None);
+
+        // Somebody lets Argus through there. Nothing is pasted again.
+        wall.open.store(true, SeqCst);
+        until("the host has the request", || !host.link.join_requests().is_empty());
+        until("the reason is gone", || {
+            let join = join_of(&guest, &id).unwrap();
+            (join.reached, join.hint) == (true, None)
+        });
+        let knocked = host.link.status().knocked.unwrap();
+        assert!(knocked.address.is_loopback() && knocked.at.elapsed().unwrap() < Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_join_that_finds_nobody_ends_when_its_time_is_over() {
+        let guest = node_with(Options {
+            look_for: Duration::from_secs(2),
+            ..impatient()
+        });
+        // A port nobody has: the system says so.
+        let port = {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.local_addr().unwrap().port()
+        };
+        let link = InviteLink {
+            workspace_id: "w_1".to_string(),
+            workspace_name: "cart-demo".to_string(),
+            addresses: vec!["127.0.0.1".parse().unwrap()],
+            port,
+            fingerprint: Identity::make().unwrap().fingerprint(),
+            invite_id: InviteId::fresh(),
+        };
+        let closed = format!(
+            "127.0.0.1 is there, but Argus does not listen on port {port}. Turn the team link on there: Settings, \
+             Team link."
+        );
+        let began = Instant::now();
+        let id = guest.link.join(&link, "ABC123", "Bat").unwrap();
+        until("it says why", || {
+            join_of(&guest, &id).unwrap().hint.as_deref() == Some(closed.as_str())
+        });
+        until("it ends", || join_of(&guest, &id).unwrap().state != JoinState::Waiting);
+        assert!(began.elapsed() >= Duration::from_secs(2));
+        let end = join_of(&guest, &id).unwrap();
+        let why = format!("Nobody answered for 2 seconds. {closed}");
+        assert_eq!(
+            (end.state, end.reached, end.hint),
+            (JoinState::Failed { why }, false, None)
+        );
+        assert_eq!(how_long(Duration::from_secs(600)), "10 minutes");
+    }
+
+    #[test]
+    fn a_join_that_is_stopped_asks_nobody_any_more() {
+        let (host, guest) = (node(), node_with(impatient()));
+        let invite = host.link.open_invite("w_1", "cart-demo").unwrap();
+        let wall = Wall::before(&host);
+        let id = guest.link.join(&wall.link(&invite), &invite.code, "Bat").unwrap();
+        until("it says why", || join_of(&guest, &id).unwrap().hint.is_some());
+        assert!(guest.link.forget_join(&id));
+        assert!(guest.link.joins().is_empty() && !guest.link.forget_join(&id));
+        wall.open.store(true, SeqCst);
+        host.quiet(Duration::from_millis(1_200), "the host must hear nothing", |_| true);
+        assert_eq!((host.link.status().knocked, host.link.join_requests().len()), (None, 0));
+        guest.quiet(Duration::from_millis(10), "no word about it", |event| {
+            matches!(event, Event::JoinResult { .. })
+        });
+    }
+
+    #[test]
+    fn a_link_that_is_pasted_again_takes_the_place_of_the_first() {
+        let (host, guest) = (node(), node_with(impatient()));
+        let invite = host.link.open_invite("w_1", "cart-demo").unwrap();
+        let wall = Wall::before(&host);
+        let link = wall.link(&invite);
+        let other = InviteLink {
+            workspace_id: "w_2".to_string(),
+            ..link.clone()
+        };
+        let beside = guest.link.join(&other, &invite.code, "Bat").unwrap();
+        // The first time with a mistake in the code.
+        let wrong = guest.link.join(&link, &other_code(&invite.code), "Bat").unwrap();
+        until("it says why", || join_of(&guest, &wrong).unwrap().hint.is_some());
+        let right = guest.link.join(&link, &invite.code, "Bat").unwrap();
+        let ids = |node: &Node| {
+            node.link
+                .joins()
+                .into_iter()
+                .map(|join| join.id)
+                .collect::<Vec<String>>()
+        };
+        assert_eq!(
+            ids(&guest),
+            [beside.clone(), right.clone()],
+            "one for each host and workspace"
+        );
+        assert!(guest.link.forget_join(&beside));
+
+        // The host never sees the code that was put right.
+        wall.open.store(true, SeqCst);
+        until("the host has the request", || !host.link.join_requests().is_empty());
+        until("the guest knows", || join_of(&guest, &right).unwrap().reached);
+        guest.quiet(Duration::from_millis(300), "nobody typed a wrong code", |event| {
+            matches!(
+                event,
+                Event::JoinResult {
+                    state: JoinState::Failed { .. },
+                    ..
+                }
+            )
+        });
+        assert_eq!(host.link.join_requests().len(), 1);
+
+        // One that was let in is no try any more: the workspace is on its way.
+        let request = host.link.join_requests().remove(0);
+        let admit = JoinDecision::Admit { data: json!({}) };
+        host.link.decide_join(&request.id, admit).unwrap();
+        until("it was let in", || {
+            join_of(&guest, &right).unwrap().state.word() == "joined"
+        });
+        assert!(!guest.link.forget_join(&right));
+        let once_more = guest.link.join(&link, &invite.code, "Bat").unwrap();
+        assert_eq!(ids(&guest), [right, once_more]);
+    }
+
+    #[test]
+    fn a_join_goes_on_when_the_link_is_bound_somewhere_else() {
+        let (host, guest) = (node(), node_with(impatient()));
+        let invite = host.link.open_invite("w_1", "cart-demo").unwrap();
+        let wall = Wall::before(&host);
+        let id = guest.link.join(&wall.link(&invite), &invite.code, "Bat").unwrap();
+        until("it says why", || join_of(&guest, &id).unwrap().hint.is_some());
+
+        // The person was told to choose another address, and did.
+        let other = guest.link.rebind("127.0.0.1:0".parse().unwrap()).unwrap();
+        assert_ne!(other, guest.at);
+        let moved = join_of(&guest, &id).unwrap();
+        assert_eq!((moved.state, moved.hint), (JoinState::Waiting, None));
+        wall.open.store(true, SeqCst);
+        until("the host has the request", || !host.link.join_requests().is_empty());
+        assert_eq!(host.link.join_requests()[0].port, other.port());
+
+        // Once more while the admin is waited for: the code is not needed any more.
+        until("the host was reached", || join_of(&guest, &id).unwrap().reached);
+        guest.link.rebind("127.0.0.1:0".parse().unwrap()).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(host.link.join_requests().len(), 1);
+        let request = host.link.join_requests().remove(0);
+        let admit = JoinDecision::Admit { data: json!({}) };
+        host.link.decide_join(&request.id, admit).unwrap();
+        until("it was let in", || {
+            join_of(&guest, &id).unwrap().state.word() == "joined"
+        });
+
+        // Where nothing can be bound the link is off, and what waited hears of it.
+        let link = InviteLink {
+            workspace_id: "w_2".to_string(),
+            ..wall.link(&invite)
+        };
+        let ends = guest.link.join(&link, "ABC123", "Bat").unwrap();
+        let nowhere = guest.link.rebind("10.255.254.253:45000".parse().unwrap());
+        assert!(matches!(nowhere, Err(LinkError::Bind(_))), "{nowhere:?}");
+        let why = "The team link went off.".to_string();
+        assert_eq!(join_of(&guest, &ends).unwrap().state, JoinState::Failed { why });
+        assert!(!guest.link.status().listening && guest.link.status().error.is_some());
+    }
+
+    #[test]
+    fn a_link_that_goes_off_ends_the_joins_that_wait() {
+        let (host, guest) = (node(), node_with(impatient()));
+        let invite = host.link.open_invite("w_1", "cart-demo").unwrap();
+        let wall = Wall::before(&host);
+        let id = guest.link.join(&wall.link(&invite), &invite.code, "Bat").unwrap();
+        until("it says why", || join_of(&guest, &id).unwrap().hint.is_some());
+        let began = Instant::now();
+        guest.link.stop();
+        assert!(began.elapsed() < Duration::from_secs(2), "nothing is waited for");
+        let end = join_of(&guest, &id).unwrap();
+        let why = "The team link went off.".to_string();
+        assert_eq!((end.state, end.hint), (JoinState::Failed { why }, None));
+        // On again: what ended does not begin by itself.
+        guest.link.start(guest.at).unwrap();
+        wall.open.store(true, SeqCst);
+        host.quiet(Duration::from_millis(1_000), "the host must hear nothing", |_| true);
+    }
+
+    #[test]
+    fn another_argus_at_an_address_is_told_from_nobody() {
+        let (host, guest) = (node(), node_with(impatient()));
+        // The address belonged to the computer that made the link. Now another one has it.
+        let gone = Identity::make().unwrap().fingerprint();
+        let link = InviteLink {
+            workspace_id: "w_1".to_string(),
+            workspace_name: "cart-demo".to_string(),
+            addresses: vec![host.at.ip()],
+            port: host.at.port(),
+            fingerprint: gone,
+            invite_id: InviteId::fresh(),
+        };
+        let id = guest.link.join(&link, "ABC123", "Bat").unwrap();
+        until("it says why", || join_of(&guest, &id).unwrap().hint.is_some());
+        let join = join_of(&guest, &id).unwrap();
+        let hint = join.hint.unwrap();
+        assert!(
+            hint.starts_with("Argus answers at 127.0.0.1, but that is not the computer"),
+            "{hint}"
+        );
+        assert_eq!((join.state, join.reached), (JoinState::Waiting, false));
+        assert_eq!(host.link.status().knocked, None, "it did not come in");
+
+        // The same for a member that is looked for there.
+        let at_host = |fingerprint: Fingerprint| Member {
+            fingerprint,
+            addresses: vec![host.at],
+        };
+        guest.link.set_workspace("w_1", vec![at_host(gone)]);
+        until("another computer is there", || guest.link.is_stranger(&host.at));
+        host.link.set_workspace("w_1", vec![guest.as_member()]);
+        guest.link.set_workspace("w_1", vec![at_host(host.me)]);
+        until("it is the member itself", || !guest.link.is_stranger(&host.at));
+    }
+
+    #[test]
+    fn a_link_that_is_bound_somewhere_else_dials_everybody_at_once() {
+        // Nobody would be dialled again inside the time of this test.
+        let slow = || Options {
+            redial: Duration::from_secs(300),
+            ..fast()
+        };
+        let (a, b) = (node_with(slow()), node_with(slow()));
+        connect(&a, &b);
+        let before = a.link.status().since.unwrap();
+        let at = a.link.rebind("127.0.0.1:0".parse().unwrap()).unwrap();
+        assert_eq!((a.link.status().bound, a.link.status().error), (Some(at), None));
+        assert!(a.link.status().since.unwrap() > before);
+        b.wait_gone(a.me);
+        a.wait_connected(b.me);
+        b.wait_connected(a.me);
+        assert_eq!(b.link.status().peers[0].address, at, "the new address is known there");
+        // A member is not one of those who knock.
+        assert_eq!((a.link.status().knocked, b.link.status().knocked), (None, None));
+        a.link.stop();
+        assert_eq!(a.link.status().since, None);
     }
 
     #[test]

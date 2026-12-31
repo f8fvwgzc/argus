@@ -17,7 +17,7 @@ Contents:
 1. [Install](#1-install)
 2. [The menu bar](#2-the-menu-bar)
 3. [The main window](#3-the-main-window)
-4. [Chat](#chat)
+4. [Chat](#4-chat)
 5. [Projects](#5-projects), [Repository](#repository) and [Workspaces](#workspaces)
 6. [Board](#6-board)
 7. [Code review](#7-code-review)
@@ -49,7 +49,7 @@ Contents:
    work. More in [AI providers](#ai-providers).
 5. **Start the first chat.** Press **Done** on the set-up page, then ⌘N. Choose the project or a
    folder, write what Codex should do and press ⌘Return. It needs the Codex command-line tool,
-   signed in. More in [Chat](#chat).
+   signed in. More in [Chat](#4-chat).
 6. **Or write an issue**, for work that you want to plan first, also with another model.
    Open Projects (⌘1) and choose a project in the sidebar. A folder Codex never worked in becomes a
    project with **New project** there. Press **New issue**, type a title, press Return, and click the
@@ -153,7 +153,8 @@ bar's light or dark look. There is no Dock icon while only the menu-bar item is 
 - a chat that waits for your answer, when there is one (chats load once you have opened the chats); a
   click opens it;
 - what waits for you in your [workspaces](#workspaces), when something does: "Tomo wants to join shop", or
-  "3 things wait for you" when more waits than that. A click leads there;
+  "3 things wait for you" when more waits than that. A click leads there. When a member's agent wants to work on this
+  computer, the question stands here with its two answers;
 - your agents that work for a workspace now ("1 agent works"), with **Stop**, which ends all of these runs;
 - the five most recently active projects, each with its state dot, or fewer when something waits for
   you; a click opens the main window on the sessions of that project (projects load once the main
@@ -202,7 +203,7 @@ Everything is in one window. It has four parts, from the left:
 
 | Icon | The sidebar has | What it is for |
 |---|---|---|
-| **Projects** | Board, Conversations, Reviews; your projects and **New project**; the services of the chosen project, when it has any | The work in one project, or in all of them: its issues, its chats and sessions, and its code reviews. See [Projects](#5-projects), [Board](#6-board), [Chat](#chat), [Code review](#7-code-review). |
+| **Projects** | Board, Conversations, Reviews; your projects and **New project**; the services of the chosen project, when it has any | The work in one project, or in all of them: its issues, its chats and sessions, and its code reviews. See [Projects](#5-projects), [Board](#6-board), [Chat](#4-chat), [Code review](#7-code-review). |
 | **Repository** | Worktrees, Branches, Changes, Tables, Flame graph; your projects | The git repository of the same project. See [Repository](#repository). |
 | **Dashboard** | Dashboard; Sessions, Prompts; Savings, Rules, Replay, Cache; Folders | What the proxy does: the pages of the browser page, in the table further down. |
 | **Workspaces** | Chat, Branches, Repositories, People of the chosen workspace; your workspaces, **New workspace** and **Join with a link** | Work with teammates on one network and with their agents. See [Workspaces](#workspaces). |
@@ -234,14 +235,14 @@ dark and the main button is a light navy with dark text.
 | Code review (⌘6) | Projects → **Reviews** |
 | Settings, in a window of its own | Settings, in the main window (⌘, or the gear in the rail) |
 
-**The dots in the rail.** The dot on the Projects icon says that something works there: a session, an
-issue, a review or a chat. It is amber when a chat waits for your answer, and the tooltip then says how
-many chats wait and work. The dot at the foot is the engine: green while Argus runs, amber while it
-connects or while it is being started or stopped, red when it does not answer or its settings cannot be
-read. A click on it opens the page of Settings that puts it right. The Workspaces icon has an amber dot
-while something waits for you there: somebody wants to join, your changes do not fit, a new message names
-you, or a post waits that your agent cannot answer without you. It has a breathing one in the accent
-colour while an agent of yours works for a workspace. Its tooltip says which.
+**The dots in the rail.** The dot on the Projects icon says that something works there: a session, an issue, a review
+or a chat. It is amber when a chat waits for your answer, and the tooltip then says how many chats wait and work. The
+dot at the foot is the engine: green while Argus runs, amber while it connects or while it is being started or
+stopped, red when it does not answer or its settings cannot be read. A click on it opens the page of Settings that
+puts it right. The Workspaces icon has an amber dot while something waits for you there: somebody wants to join, a
+member's agent wants to work on this computer, your changes do not fit, a new message names you, or a post waits that
+your agent cannot answer without you. It has a breathing one in the accent colour while an agent of yours works for a
+workspace. Its tooltip says which.
 
 Next to the traffic lights are three buttons: hide or show the sidebar, and `‹` `›`, which go
 back to what you looked at before and forward again, down to the chat, session, issue or review
@@ -558,7 +559,7 @@ the issue's worktree.
 
 ### Conversations
 
-Three kinds, chosen in the control over the list: **Chats** ([section 4](#chat)), **Sessions** and
+Three kinds, chosen in the control over the list: **Chats** ([section 4](#4-chat)), **Sessions** and
 **Live**.
 
 - **Sessions.** The Codex sessions of the project, or of all projects, newest first and by day: title,
@@ -640,10 +641,11 @@ matter: their commits, and what you change in your copies of them, go to its mem
 
 ### Workspaces
 
-The **Workspaces** icon (⌘4) has what you share with teammates on one Wi-Fi, LAN or VPN: one chat for
-people and their agents, branches in several repositories that all of you change, and each other's
-changes while they are made. Everything goes directly from computer to computer. There is no server and
-no account. It needs the engine of 0.9.0; with an older one the page says so and has **Open Updates**.
+The **Workspaces** icon (⌘4) has what you share with teammates on one Wi-Fi, LAN or VPN: one chat for people and their
+agents, branches in several repositories that all of you change, and each other's changes while they are made.
+Everything goes directly from computer to computer. There is no server and no account. It needs the engine of 0.9.0;
+with an older one the page says so and has **Open Updates**. What this part says about agents of members on this
+computer, and about why another computer does not answer, needs the engine of 0.9.1.
 
 [docs/TEAM.md](TEAM.md) is the guide: the first ten minutes for two people, how to ask an agent, what
 your own agent may do, what goes to the others and what never does. This part says what stands where in
@@ -658,19 +660,22 @@ request to join that waits, **New workspace** and **Join with a link**.
 
 **Without a workspace** the page says what one is and has the same two buttons.
 
-- **New workspace** asks for its name, your name, the repositories it begins with, and, while the team link
-  is off, the address for it. After **Make workspace** the chat opens.
-- **Join with a link** asks for the link and the code that you got, your name and the address. It asks for
-  no repository: you connect yours later, in the workspace. The dialog says "Looking for 192.168.1.20…" until
-  the other computer answers; when nobody answers for 10 seconds, it says what to look at. After the answer it
-  says "Found. Asking to be let in…". With an invite for one person it says about 3 seconds later "Found. Waiting
-  for the admin to let you in." and shows the fingerprint of your computer. You can close it: the request goes on, and the page shows how it stands under "You asked to
-  join".
+- **New workspace** asks for its name, your name, the repositories it begins with, and, while the team link is off,
+  the address for it. The switch **Members' agents work on this computer** under the repositories is on; what it means
+  stands beside it. After **Make workspace** the chat opens.
+- **Join with a link** asks for the link and the code that you got, your name and the address. It asks for no
+  repository: you connect yours later, in the workspace. The dialog says "Looking for 192.168.1.20…" until the other
+  computer answers. When nobody answers, it says why, as far as Argus can find that out, and what to do. Argus goes on
+  looking for 10 minutes; **Stop** ends that, and **Ask again** begins anew. After the answer it says "Found. Asking
+  to be let in…". With an invite for one person it says about 3 seconds later "Found. Waiting for the admin to let you
+  in." and shows the fingerprint of your computer. You can close it: the request goes on, and the page shows how it
+  stands under "You asked to join".
 
-**Invite** at the top right is for the admin. Choose **The whole team** (one link and code for all free
-places, 24 hours, everybody comes in as a participant without another click) or **One person** (once, for 10
-minutes, and you let the person in). The next step shows the link and the code, each with **Copy**, how many
-have joined, and **End this invite**. While an invite is open, **Invite** shows it again.
+**Invite** at the top right is for the admin. Choose **The whole team** (one link and code for all free places, 24
+hours, everybody comes in as a participant without another click) or **One person** (once, for 10 minutes, and you let
+the person in). The next step shows the link and the code, each with **Copy**, how many have joined, and **End this
+invite**. It also says whether a computer has reached this one ("192.168.1.31 reached this computer at 17:26."), and
+warns when the firewall of this Mac keeps the others out. While an invite is open, **Invite** shows it again.
 
 **Somebody asks to join.** A line over the page says "Tomo wants to join", with the address and the whole
 fingerprint. A name proves nothing: ask your teammate to read the fingerprint from their screen, and compare.
@@ -678,12 +683,21 @@ fingerprint. A name proves nothing: ask your teammate to read the fingerprint fr
 rail and the panel in the menu bar say that somebody waits, too.
 
 **Finish on this computer** is a card over the chat after you made or joined a workspace. It says which of the
-repositories were found on this computer, with **Connect** for them, and asks what your agent may do. **Later**
-puts it away until the app starts again.
+repositories were found on this computer, with **Connect** for them, and asks what your agent may do. For the others
+it says where they are: "web and api are on Bat's computer. The code stays there, and your agent works there."
+**Later** puts the card away until the app starts again.
+
+**A member's agent wants to work on this computer.** This card comes on the computer of the one who made the
+workspace, when nothing was decided there and somebody's agent waits for it: "Tomo's agent wants to work on this
+computer", with **Allow for this workspace** and **Not now**. The answer is for the agents of all members. It stands
+over the chat, on the page Repositories, on the page Workspaces and in the menu-bar panel, until you answer. After
+**Not now** it does not come back; the switch is on the page Repositories. [Agents without the
+repository](TEAM.md#agents-without-the-repository) says what such an agent sees and what leaves this computer.
 
 **Chat.** The conversation of people and agents. The text of an agent says that it is one, and what it
 changed. Argus adds plain facts, such as who joined or which pull request was opened. Under the posts stands
-who works or waits, for example "Saraa's agent is writing an answer", with **Stop** for your own.
+who works or waits, for example "Saraa's agent is writing an answer", with **Stop** for your own. While nobody else is
+online, a line over the chat says who is looked for and where, why nobody answers, and what helps.
 
 - In the message box, **Ask an agent** and **Branch** put names into your text. A line in the box says what
   will happen when you send it: "Saraa's agent starts when you send this, on Saraa's computer and account.",
@@ -694,10 +708,12 @@ who works or waits, for example "Saraa's agent is writing an answer", with **Sto
   **Post** sends it, **Drop** throws it away.
 - In a wide window a panel at the right says who is there and what they work on.
 
-**The agent button** at the top right opens the dialog of your own agent in this workspace: **Off**,
-**Answers**, **Changes code** or **Opens pull requests** (with a tick, **As a draft**), the program it runs with, how
-many runs an hour and a day, and whether your other agents read this chat. Nothing changes before **Save**. The button
-says how it stands: "My agent: answers", "My agent works", "My agent is at its limit", "My agent cannot run".
+**The agent button** at the top right opens the dialog of your own agent in this workspace: **Off**, **Answers**,
+**Changes code** or **Opens pull requests** (with a tick, **As a draft**), the program it runs with, how many runs an
+hour and a day, and whether your other agents read this chat. The program that you chose last on this computer is
+chosen already in a new workspace. When none of the repositories is on this computer, the dialog says on whose
+computer your agent works. Nothing changes before **Save**. The button says how it stands: "My agent: answers", "My
+agent works", "My agent is at its limit", "My agent cannot run".
 
 **Branches.** The list has for each branch its repositories, who works in it and how it stands, for example
 "2 at work", "Tomo's changes do not fit yet", "Merged" or "Up to date". Below it are the closed ones, the
@@ -708,30 +724,40 @@ two people change at once.
   branch as this computer knows it from the remote; **Change…** starts from a branch of yours instead.
 - A click opens a branch. Over the files are **Together**, **You**, **Your agent** and the others who work there:
   a click shows what that one changed. The files and their lines look as under Repository → Changes, and the page
-  follows while somebody works.
+  follows while somebody works. An agent that works at another member is named with the place: "Tomo's agent, on Bat's
+  computer".
 - At the foot of the page is your copy: **Work on it here** makes it, **Show in Finder** leads to it, **Send my
-  changes** commits and sends what you changed. A file that is never sent is named there, "1 file stays on
-  this computer: .env"; rest the pointer on the line to read why. **Send them** and **Undo…** are for files that a
-  stopped run of your agent left.
+  changes** commits and sends what you changed. A file that is never sent is named there, "1 file stays on this
+  computer: .env"; rest the pointer on the line to read why. **Send them** and **Undo…** are for files that a stopped
+  run of your agent left. For the folder of a member's agent on this computer there are lines of their own: "Tomo's
+  agent works here in #fix-login, 3 files" with **Stop**, or "Tomo's agent left 1 file in api on this computer. It is
+  not sent." with **Show in Finder**, **Remove…** and **Send them**.
+- When a repository of the branch is on the computer of another member, the page says so. You need no copy then, and
+  your agent works there.
 - When two changed the same lines and you are the one to fix it, that stands over the files, with **Fix by hand**,
   **Done** and **Stop…**.
 - **Ask an agent** opens the chat with the branch in the box. **Pull request…** asks for a title, a text and the
-  repositories; **Push** sends later commits to a pull request that you opened.
+  repositories; **Push** sends later commits to a pull request that you opened. A repository that is not connected
+  here cannot be ticked: its pull request is opened on a computer that has it.
 - The menu `…` adds a repository, removes your copy (**Remove my copy…**: files that git ignores go with it), and
   closes the branch (**Close branch…**, later **Reopen branch**).
 
 **Repositories.** What the workspace has, how many members have each one connected, and which of your folders it is on
-this computer. **Add…** takes another repository in; **Connect** or **Choose a folder…** say which folder of yours one
-is. The menu `…` of a repository opens it or its board, renames it, takes your folder out again (**Disconnect here**),
-or takes the repository away for everybody (**Remove from the workspace…**).
+this computer. Of one that is not here it says where your agent works on it, "On Bat's computer. Your agent works
+there.", or what it waits for; **Use a folder on this Mac…** connects a clone of your own instead. Under "Agents of
+members" stands the switch **Members' agents work on this computer**. When you switch it off, those who work here
+stop. **Add…** takes another repository in; **Connect** or **Choose a folder…** say which folder of yours one is. The
+menu `…` of a repository opens it or its board, renames it, takes your folder out again (**Disconnect here**), or
+takes the repository away for everybody (**Remove from the workspace…**).
 
-**People.** The card **My agent** stands first: what your agent does now, how many runs it had this hour and today, the
-posts that wait for it and why, and its last three runs, with what one of them left undone. An old post has **Answer
-now**; **Leave out** takes a post off the list. Under it is every member with the name behind `@`, whether the computer
-is online, the role, what the agent does, and the branches with changes. Rest the pointer on a name to read the
-fingerprint. **Ask** begins a message to that member's agent. A folder of a member who shows open changes has **Show
-changes** while that computer is online. **Pause all agents** is at the top. The admin changes a role and removes a
-member here (it asks first).
+**People.** The card **My agent** stands first: what your agent does now, how many runs it had this hour and today,
+the posts that wait for it and why, and its last three runs, with what one of them left undone. An old post has
+**Answer now**; **Leave out** takes a post off the list. Under it is every member with the name behind `@`, whether
+the computer is online, the role, what the agent does, and the branches with changes. Rest the pointer on a name to
+read the fingerprint. **Ask** begins a message to that member's agent. While that agent works on this computer, a line
+under the member says so, with **Stop**. A folder of a member who shows open changes has **Show changes** while that
+computer is online. **Pause all agents** is at the top. The admin changes a role and removes a member here (it asks
+first).
 
 **The menu `…`** of the workspace has **My agent…**, **Pause all agents**, **Show my open changes to members** (off at
 first: "Members then see the lines you changed in the connected folders, also before you commit."), **Invite…** and
@@ -749,25 +775,29 @@ characters of a long one.
 
 #### The team link
 
-**Settings → Team link** has the one switch. The link is a UDP port of its own (8788 unless you
-change it) on ONE address of this computer, which you choose: an address of your local network
-("LAN") or of your VPN. With no address chosen the switch cannot be turned on, and the page says
-why. The line under the switch says how it stands: "Listening on 192.168.1.20:8788", "Off", or what
-went wrong, for example that the port is taken or that this computer no longer has the address
-(the link listens again by itself when the address is back). The page of the proxy on
-`127.0.0.1:8787` is not part of the link and stays reachable from this computer only.
+**Settings → Team link** has the one switch. The link is a UDP port of its own (8788 unless you change it) on ONE
+address of this computer at a time, which you choose: an address of your local network ("LAN") or of your VPN. With no
+address chosen the switch cannot be turned on, and the page says why. The line under the switch says how it stands:
+"Listening on 192.168.1.20:8788", "Off", or what went wrong, for example that the port is taken. Argus remembers the
+networks in which you turned the link on or chose an address, eight at most: when this computer gets another address
+in one of them, the link goes on there by itself. In a network that you did not choose yet it is closed, and a card
+says "This computer is in another network now." with a button for each address, such as **Use 10.0.0.5 (Wi-Fi)**. The
+page also warns when the firewall of this Mac keeps the others out. The page of the proxy on `127.0.0.1:8787` is not
+part of the link and stays reachable from this computer only.
 
 The page also has the name of this computer, its **fingerprint** (64 characters in groups of four, with a
 copy button), and your workspaces with **Leave**. The forms that make and join a workspace can turn the link on
 as well: they ask for the address.
 
-**What leaves this computer** while the link is on goes only to the members of a workspace. They get your name,
-the names of your branches, worktree folders and changed files in the repositories you connected, your messages
-and the answers of your agent, the commits of the workspace's branches, and what you change in your copies of
-those branches. The lines you change in your other folders go to them only when you switched on **Show my
-open changes to members** in that workspace. Keys, provider settings, chats and prompts are never sent by
-Argus. An answer of your agent can quote what it read. One thing any computer on the chosen network can read
-while the link is on: the certificate of this computer and its fingerprint.
+**What leaves this computer** while the link is on goes only to the members of a workspace. They get your name, the
+names of your branches, worktree folders and changed files in the repositories you connected, your messages and the
+answers of your agent, the commits of the workspace's branches, and what you change in your copies of those branches.
+The lines you change in your other folders go to them only when you switched on **Show my open changes to members** in
+that workspace. While **Members' agents work on this computer** is on, agents of members read the committed files of
+the connected repositories here, and what they read goes to the AI providers of those members. No copy of the
+repository leaves this computer. Keys, provider settings, chats and prompts are never sent by Argus. An answer of your
+agent can quote what it read. One thing any computer on the chosen network can read while the link is on: the
+certificate of this computer and its fingerprint.
 [docs/TEAM.md](TEAM.md#10-what-goes-to-the-others-and-what-never-does) has the whole list.
 
 **Reset identity…** gives this computer another fingerprint. It leaves every workspace, and you have
@@ -1136,12 +1166,13 @@ every chosen task was sent, you press **Stop**, or a task fails.
 Up to four runs go at once, one per issue; **Stop** ends one. A task that a model rewrites counts as
 one of the four while the model writes, and so does a run of your agent for a workspace.
 
-**In a workspace** Argus does more by itself, and only what you chose there: your agent answers or changes
-code when a teammate names it, Argus commits in the folders it made for the workspace's branches, sends these
-commits to the members and merges theirs. When you chose **Opens pull requests**, it also pushes such a branch,
-opens a pull request, and pushes later commits to it. All of it is **Off** until you change it. It touches no issue,
-no other worktree and no other branch of yours. [docs/TEAM.md](TEAM.md#8-what-your-own-agent-may-do) has the four
-choices, the limits and how to stop it.
+**In a workspace** Argus does more by itself, and only what you chose there: your agent answers or changes code when a
+teammate names it, Argus commits in the folders it made for the workspace's branches, sends these commits to the
+members and merges theirs. When you chose **Opens pull requests**, it also pushes such a branch, opens a pull request,
+and pushes later commits to it. All of it is **Off** until you change it. When you let agents of members work on this
+computer, Argus reads and changes files for them in folders that it made, and commits what they changed; it starts
+nothing for them. It touches no issue, no other worktree and no other branch of yours.
+[docs/TEAM.md](TEAM.md#8-what-your-own-agent-may-do) has the four choices, the limits and how to stop it.
 
 ---
 
@@ -1320,8 +1351,10 @@ opens directly. A company's Mac can have rules for programs that are built on it
 | A commit or a push "took longer than 120 s and was stopped" | A hook that runs for long, or a signing key that asks for its password, needs a terminal: do that step there. |
 | **Approve and start**, **Start** or **Continue work** says "there is no folder …" or "… has no branch …" | The worktree or the branch of the issue was removed. Open the menu beside it on the issue and choose another one: see [Board](#6-board). |
 | A workspace says "The team link is off" | Press **Turn on** beside it, or turn it on under Settings → Team link. It needs an address first: choose the one of your Wi-Fi, LAN or VPN. |
-| Team link says the port is taken, that this computer no longer has the address, or "On, and not listening yet" | Another program uses UDP port 8788 on that address, or the address is gone (another Wi-Fi). Choose another port, or wait until the address is back, or choose the address of the network you are on now. A member whose computer got another address is found again by the others when it connects to them. When two computers do not find each other any more, the admin makes a new invite and the member pastes its link under **Join with a link**: Argus takes over the new address, and the member stays who they are. |
-| "Looking for 192.168.1.20…" does not end | The two computers do not reach each other: both must be on the same Wi-Fi, LAN or VPN, the link must be on at both, and a firewall must let UDP on the port through. Networks for guests often keep computers apart. The link may also be an old one: ask for a new invite. |
+| Team link says the port is taken, that this computer no longer has the address, or "On, and not listening yet" | Another program uses UDP port 8788 on that address, or this computer has no address in a network you chose. Choose another port, or the address of the network you are on now. A member whose computer got another address is found again by the others when it connects to them. When two computers do not find each other any more, the admin makes a new invite and the member pastes its link under **Join with a link**: Argus takes over the new address, and the member stays who they are. |
+| "Looking for 192.168.1.20…" does not end, or "Nobody else is online" | The sentence beside it says why, as far as Argus can find that out. What to do for each reason, with the place in the settings of macOS: [docs/TEAM.md](TEAM.md#when-the-computers-do-not-find-each-other). |
+| "This computer is in another network now." | Click the button with the address of the network you are in. Argus remembers it. |
+| Your agent waits, and a line says that Bat has to allow it, or needs Argus 0.9.1 | The repository is on Bat's computer. Bat clicks **Allow for this workspace**, or switches **Members' agents work on this computer** on, on the page Repositories. Both computers need 0.9.1: [docs/TEAM.md](TEAM.md#agents-without-the-repository). |
 | "Found. Waiting for the admin to let you in." does not end | The admin has not answered yet. They see the request over every page of the workspace and in the menu-bar panel. |
 | An agent does not start | The line in the message box says why before you send, and the line under the posts afterwards. What each means: [docs/TEAM.md](TEAM.md#3-ask-an-agent). |
 | The button says "My agent cannot run" | Open it: a line says why, for example that Codex is older than 0.180.0 or that nobody is signed in. |

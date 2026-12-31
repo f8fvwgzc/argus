@@ -1,0 +1,59 @@
+{
+  "now": "2026-12-29T10:45:00Z",
+  "on": true,
+  "port": 8788,
+  "address": "192.168.1.31",
+  "addresses": [
+    {
+      "ip": "192.168.1.31",
+      "name": "en0",
+      "kind": "lan"
+    }
+  ],
+  "suggested_name": "Tomo",
+  "device_name": "Mac of Tomo",
+  "fingerprint": "d09b5f37a2e84c16b3f70d9e15c8a42670e3b1f9d4a86c2507b9e1d38f4a6c52",
+  "listening": true,
+  "error": null,
+  "moved": null,
+  "warnings": [],
+  "knocked": null,
+  "workspaces": [
+    {
+      "id": "w_shop",
+      "name": "shop",
+      "project_id": "",
+      "role": "participant",
+      "members": 3,
+      "online": 3,
+      "last_seq": 4,
+      "repos": [
+        {
+          "id": "r_7c1e4a90b2d35f68",
+          "name": "web",
+          "kind": "frontend",
+          "project_id": null
+        },
+        {
+          "id": "r_2b9d6f03e8a14c57",
+          "name": "api",
+          "kind": "backend",
+          "project_id": null
+        }
+      ],
+      "branches": 1,
+      "conflicts": 0,
+      "joins": 0,
+      "named_seq": 0,
+      "needs": 0,
+      "free": 9,
+      "agent": {
+        "chosen": true,
+        "level": "changes",
+        "state": "working"
+      }
+    }
+  ],
+  "joins": [],
+  "joining": []
+}

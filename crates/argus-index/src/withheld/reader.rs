@@ -4,6 +4,7 @@
 
 use super::names::{self, Says};
 use super::{shapes, values, Form, Settings};
+use std::cell::Cell;
 use std::ops::Range;
 
 /// What the keys above a value say about it.
@@ -46,10 +47,19 @@ pub(super) struct Reader<'a> {
     /// How many files this one is in, see [`Reader::nested`].
     depth: usize,
     hidden: Vec<Range<usize>>,
+    /// Where the line was looked for last, and where it ends.
+    line: Cell<(usize, usize)>,
 }
 
 /// A file in a file in a file: deeper ones are not read and not shown.
 const MAX_DEPTH: usize = 3;
+/// So often a text is read again on the average, and so many bytes in any case. Each `=` in one
+/// long word begins a value that goes to the end of the word: somebody can write a file for which
+/// that never ends.
+const AGAIN: usize = 4;
+const AGAIN_LEAST: usize = 64 * 1024;
+/// Of a longer key with points in it only the end says something.
+const LONGEST_PATH: usize = 400;
 
 impl<'a> Reader<'a> {
     /// What of `text` is not shown, in no order. The ranges can overlap.
@@ -66,6 +76,7 @@ impl<'a> Reader<'a> {
             is_secret: false,
             depth,
             hidden,
+            line: Cell::new((1, 0)),
         };
         match settings.form {
             Form::Yaml => reader.yaml(),
@@ -91,7 +102,14 @@ impl<'a> Reader<'a> {
     }
 
     fn line_end(&self, at: usize) -> usize {
-        self.text[at..].find('\n').map_or(self.text.len(), |end| at + end)
+        // Many settings on one line ask for its end again and again.
+        let (from, end) = self.line.get();
+        if (from..=end).contains(&at) {
+            return end;
+        }
+        let end = self.text[at..].find('\n').map_or(self.text.len(), |end| at + end);
+        self.line.set((at, end));
+        end
     }
 
     /// The first character from `at` to `end` that is no blank.
@@ -281,7 +299,13 @@ impl<'a> Reader<'a> {
                 let is_name = words
                     .strip_suffix('=')
                     .is_some_and(|name| name.bytes().all(values::is_name_byte));
-                if let Some((name, _)) = references.defaults.iter().find(|(_, default)| *default == gap) {
+                let nth = references
+                    .defaults
+                    .partition_point(|(_, default)| default.start < gap.start);
+                let default = references.defaults[nth..]
+                    .iter()
+                    .take_while(|(_, of)| of.start == gap.start);
+                if let Some((name, _)) = default.into_iter().find(|(_, default)| *default == gap) {
                     let name = &self.of(&part)[name.clone()];
                     let is_shown = self.may_be_shown(words, name, Place::default());
                     if !is_shown || !self.may_be_shown(words, key, place) {
@@ -336,11 +360,26 @@ impl<'a> Reader<'a> {
     /// `"password": "..."`, `<password>...</password>`.
     fn assigned(&mut self, at: &Range<usize>, variables: &[Range<usize>]) {
         let text = self.of(at);
+        let most = text.len() * AGAIN + AGAIN_LEAST;
+        let mut read = 0;
+        // Everything in front of it is left out already. A word in it ends no later than it does.
+        let mut done = 0;
+        let is_word = |sign: usize| {
+            let next = text.as_bytes().get(sign + 1);
+            next.is_some_and(|b| !matches!(b, b'"' | b'\'' | b'\\' | b' ' | b'\t'))
+        };
+        let ends_at = |end: usize| {
+            let next = variables.partition_point(|variable| variable.end <= end);
+            variables.get(next).is_none_or(|variable| variable.start >= end)
+        };
         for (sign, byte) in text
             .bytes()
             .enumerate()
             .filter(|(_, b)| matches!(b, b'=' | b':' | b'>'))
         {
+            if sign + 1 < done && byte != b'>' && is_word(sign) {
+                continue;
+            }
             let Some(name) = name_before(text, sign).filter(|name| names::key(name) > Says::About) else {
                 continue;
             };
@@ -348,13 +387,24 @@ impl<'a> Reader<'a> {
                 continue;
             };
             let word = &text[value.clone()];
+            read += word.len();
+            if read > most {
+                self.hidden.push(at.start + value.start..at.start + value.end);
+                done = if ends_at(value.end) { value.end } else { done };
+                continue;
+            }
             // "Your token: a text of 20 letters" is a sentence.
-            let goes_on = text[value.end..].starts_with(' ') && text[value.end..].trim_start().len() > 1;
-            let is_sentence = byte == b':' && goes_on && values::is_wordy(word);
+            let goes_on = || text[value.end..].starts_with(' ') && text[value.end..].trim_start().len() > 1;
+            let is_sentence = byte == b':' && values::is_wordy(word) && goes_on();
             // `--- PASS: TestLogin`
             let is_result = byte == b':' && name.eq_ignore_ascii_case("pass");
             if !is_sentence && !is_result && !self.may_be_shown(word, name, Place::default()) {
                 self.leave_out(at.start + value.start..at.start + value.end, name, Place::default());
+                let is_whole =
+                    |last: &Range<usize>| last.start <= at.start + value.start && last.end >= at.start + value.end;
+                if self.hidden.last().is_some_and(is_whole) && ends_at(value.end) {
+                    done = value.end;
+                }
             }
         }
     }
@@ -610,6 +660,8 @@ impl<'a> Reader<'a> {
 
     /// The last part of a key with points in it, and where it stands: `spring.datasource.password`.
     fn path(&self, key: &'a str, place: Place<'a>) -> (&'a str, Place<'a>) {
+        // A list has one key for all its values, and it is read for each.
+        let key = names::end_of(key, LONGEST_PATH);
         let mut parts = Vec::new();
         let mut from = 0;
         let mut quote = None;
@@ -841,7 +893,9 @@ impl<'a> Reader<'a> {
     /// has its secrets below `data`, and tells its kind and its name.
     fn start_document(&mut self, from: usize, strict: bool) {
         let rest = &self.text[from..];
-        let document = &rest[..rest.find("\n---").unwrap_or(rest.len())];
+        let is_end = |at: &usize| rest[at + 1..].starts_with("---") || rest[at + 1..].starts_with("...");
+        let end = rest.match_indices('\n').map(|(at, _)| at).find(is_end);
+        let document = &rest[..end.unwrap_or(rest.len())];
         self.is_secret = is_secret_kind(document);
         self.settings.strict = strict && !document.lines().any(|line| line.starts_with("apiVersion:"));
     }

@@ -1,6 +1,7 @@
 //! The copies of this computer: folders in which a person or an agent works on a branch of the
-//! workspace, each with a local branch of its own. Two for a branch and repository at most, the
-//! person's and the agent's, and each is made when somebody begins to work there.
+//! workspace, each with a local branch of its own. For a branch and repository there is one for the
+//! person, one for the person's agent, and one for the agent of each member who works here as a
+//! guest ([`crate::core`]). Each is made when somebody begins to work there.
 //!
 //! A copy belongs to whoever works in it ([`Uses`]): while a turn runs there, or somebody
 //! sends or settles, nothing else moves it. A turn that did not end well is never sent. Its
@@ -8,11 +9,12 @@
 
 use super::mover::{lock, Mover, PASS};
 use super::world::our_words;
-use super::{sentence, CopyRec, NoWork, RepoHere, Sent, Work, WorkCopy, CLOSED};
+use super::{sentence, CopyRec, NoWork, RepoHere, Sent, Work, WorkCopy, CLOSED, TRIES};
 use crate::host::Host;
 use crate::records::LaneRec;
-use crate::rule::{self, place, CopyNow, Place, Whose};
+use crate::rule::{self, place, CopyNow, Guest, Place, Whose};
 use crate::team::{complain, Inner, Space};
+use crate::text::{clean_line, NAME_CHARS};
 use anyhow::{anyhow, bail, Result};
 use argus_projects::commit::{commit_all, Author, Committed, LeftOut};
 use argus_projects::lane::{self, Copy, Settling};
@@ -207,25 +209,28 @@ impl At {
 pub(crate) struct Stand {
     pub here: RepoHere,
     pub line: Option<String>,
-    /// Commits that wait for this member, the person's and the agent's part alike.
-    pub stuck: Vec<String>,
+    /// Commits that wait on this computer: the person's, the agent's and those of guests.
+    pub stuck: Vec<Waits>,
+    /// The agent of this computer's user settles what is its own.
     pub by_agent: bool,
+    /// The guests whose agents settle their own conflicts, and can do it now.
+    pub trying: Vec<Guest>,
     /// Why the branch cannot be brought up to date here.
     pub trouble: Option<String>,
 }
 
-pub(crate) fn whose(agent: bool) -> Whose {
-    match agent {
-        true => Whose::Agent,
-        false => Whose::Own,
-    }
+/// A commit that does not fit into the branch, and the guest whose copy it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Waits {
+    pub commit: String,
+    pub guest: Option<Guest>,
 }
 
-/// The same for the functions that ask git.
+/// What git's side makes. The copy of a guest has a function of its own there.
 fn of(whose: Whose) -> lane::Whose {
     match whose {
         Whose::Own => lane::Whose::Own,
-        Whose::Agent => lane::Whose::Agent,
+        Whose::Agent | Whose::Guest(_) => lane::Whose::Agent,
     }
 }
 
@@ -264,10 +269,25 @@ impl Inner {
         let now = space.lanes.now.get(&(at.rid.clone(), at.lid.clone()));
         let stuck = space.stuck_now(&at.rid, &at.lid).iter();
         let stuck = stuck.filter(|stuck| stuck.member == rule::short(&me) && stuck.why.is_none());
+        let guest = |commit: &str| {
+            let mut all = now.into_iter().flat_map(|now| &now.of_guests);
+            all.find(|of| of.commit == commit).map(|of| of.guest)
+        };
+        let stuck = stuck.map(|stuck| Waits {
+            commit: stuck.commit.clone(),
+            guest: guest(&stuck.commit),
+        });
+        let here = space.repo_here(&at.rid, &at.lid).cloned().unwrap_or_default();
+        let guests = here.copies().filter(|(_, rec)| rec.tries < TRIES);
+        let trying = guests.filter_map(|(whose, _)| whose.guest()).filter(|guest| {
+            let member = space.member_of(guest.id());
+            member.is_some_and(|member| space.settles_there(&member) && space.is_connected(&member))
+        });
         Ok(Stand {
-            here: space.repo_here(&at.rid, &at.lid).cloned().unwrap_or_default(),
+            trying: trying.collect(),
+            here,
             line: now.and_then(|now| now.row.line.clone()),
-            stuck: stuck.map(|stuck| stuck.commit.clone()).collect(),
+            stuck: stuck.collect(),
             by_agent: space.settles_itself(&space.me, &at.rid, &at.lid),
             trouble: now.and_then(|now| now.trouble.clone()),
         })
@@ -290,19 +310,27 @@ impl Inner {
         })
     }
 
-    /// Whose name a commit gets when git knows none on this computer.
-    pub(crate) fn author(&self, workspace: &str, agent: bool) -> Author {
+    /// Whose name a commit in the copy of `whose` gets when git knows none on this computer. One
+    /// of a guest always has the name of that member.
+    pub(crate) fn author(&self, workspace: &str, whose: Whose) -> Author {
         let st = self.state();
-        let name = st.spaces.get(workspace);
-        let name = name.map(|space| space.my_name(&st.config.device_name));
+        let space = st.spaces.get(workspace);
+        let name = space.map(|space| match whose.guest() {
+            None => space.my_name(&st.config.device_name),
+            Some(guest) => {
+                let member = space.member_of(guest.id());
+                clean_line(&member.map(|id| space.name_of(&id)).unwrap_or_default(), NAME_CHARS)
+            }
+        });
         let name = name
             .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| "Argus".to_string());
+            .unwrap_or_else(|| if whose.guest().is_some() { "Member" } else { "Argus" }.to_string());
         let short: String = name.chars().filter(char::is_ascii_alphanumeric).collect();
         Author {
             email: format!("{}@argus.invalid", short.to_lowercase()),
             name,
-            agent,
+            agent: whose.is_agents(),
+            always: whose.guest().is_some(),
         }
     }
 
@@ -323,11 +351,47 @@ impl Inner {
                 at.repo
             ),
         })?;
-        let made = lane::make_copy(&at.project, &self.data_dir, &at.name, of(whose), &line);
+        let guest = whose
+            .guest()
+            .map(|guest| (guest, self.guest_slug(&at.workspace, guest)));
+        let called = self.guest_name(at, whose);
+        let half = |copy: &Copy| CopyRec {
+            path: copy.path.clone(),
+            branch: copy.branch.clone(),
+            seen: Some(line.clone()),
+            root: Some(at.project.root.clone()),
+            making: true,
+            name: called.clone(),
+            ..CopyRec::default()
+        };
+        let made = match &guest {
+            None => lane::make_copy(&at.project, &self.data_dir, &at.name, of(whose), &line),
+            Some((guest, name)) => {
+                let left = stand.here.guests.get(guest.id()).filter(|copy| copy.making);
+                if let Some((left, began)) = left.and_then(|left| Some((left, left.seen.as_deref()?))) {
+                    lane::take_back_copy(&at.project, &left.copy(), began)?;
+                }
+                let keep = |copy: &Copy| self.note(host, at, |here| here.set_copy(whose, Some(half(copy))));
+                let made = lane::make_guest_copy(&at.project, &self.data_dir, &at.name, name, &line, &keep);
+                if made.is_err() {
+                    // Git took back what there was of it. What it could not is still known.
+                    self.note(host, at, |here| {
+                        if here.guests.get(guest.id()).is_some_and(|copy| !copy.path.exists()) {
+                            here.set_copy(whose, None);
+                        }
+                    })?;
+                }
+                made
+            }
+        };
         let Copy { path, branch } = made.map_err(|why| {
             // To git a branch is a file: beside `argus` there is no place for a folder of that name.
             let own = lane::heads_of(&at.project.root, &["argus".to_string()]).unwrap_or_default();
-            let end = if whose == Whose::Agent { "-agent" } else { "" };
+            let end = match (&guest, whose) {
+                (Some((_, name)), _) => format!("-{name}-agent"),
+                (None, Whose::Own) => String::new(),
+                (None, _) => "-agent".to_string(),
+            };
             match own.is_empty() {
                 true => why,
                 false => anyhow!(
@@ -341,18 +405,38 @@ impl Inner {
             path,
             branch,
             seen: Some(line),
+            root: guest.is_some().then(|| at.project.root.clone()),
+            name: called.clone(),
             ..CopyRec::default()
         };
         let made = rec.clone();
         // A folder nobody has noted would stay for ever.
-        if let Err(error) = self.note(host, at, |here| *here.copy_mut(whose) = Some(made)) {
+        if let Err(error) = self.note(host, at, |here| here.set_copy(whose, Some(made))) {
             let _ = lane::remove_copy(&at.project, &rec.copy(), None);
             return Err(error);
         }
         Ok((rec, true))
     }
 
-    // ------------------------------------------------------------------- turns of the agent
+    /// The name of the member whose agent works in the copy.
+    fn guest_name(&self, at: &At, whose: Whose) -> Option<String> {
+        let st = self.state();
+        let space = st.spaces.get(&at.workspace)?;
+        Some(space.name_of(&space.member_of(whose.guest()?.id())?))
+    }
+
+    /// What stands for a member in the names of the folder and the branch of its copy.
+    fn guest_slug(&self, workspace: &str, guest: Guest) -> String {
+        let st = self.state();
+        let space = st.spaces.get(workspace);
+        let member = space.and_then(|space| Some((space, space.member_of(guest.id())?)));
+        let name = member.map(|(space, member)| space.slug_of(&member));
+        let name = name.filter(|name| lane::is_slug(name));
+        // A name of digits alone, or one that nobody knows any more.
+        name.unwrap_or_else(|| format!("m{}", &guest.id()[..6]))
+    }
+
+    // ------------------------------------------------------------------- turns of an agent
 
     pub(crate) fn begin_work(
         self: &Arc<Self>,
@@ -360,6 +444,7 @@ impl Inner {
         workspace: &str,
         lid: &str,
         rids: &[String],
+        whose: Whose,
         write: bool,
     ) -> Result<Work, NoWork> {
         let failed = no_work;
@@ -383,6 +468,7 @@ impl Inner {
             cut: false,
             workspace: workspace.to_string(),
             lid: lid.to_string(),
+            whose,
             write,
             began: Vec::new(),
             held: Vec::new(),
@@ -392,7 +478,7 @@ impl Inner {
             places.push(self.at(host, workspace, lid, rid).map_err(failed)?);
         }
         for at in &places {
-            let held = (self.movers.uses).take(at.key(Whose::Agent), Use::Turn, Some(at.mover.clone()), FREE);
+            let held = (self.movers.uses).take(at.key(whose), Use::Turn, Some(at.mover.clone()), FREE);
             work.held.push(held.ok_or(NoWork::Busy)?);
             // With what the others sent until now.
             at.mover.settled(PASS);
@@ -400,16 +486,17 @@ impl Inner {
         }
         if write {
             for at in &places {
-                self.note_copy(&**host, at, Whose::Agent, |copy| copy.turn = true)
+                self.note_copy(&**host, at, whose, |copy| copy.turn = true)
                     .map_err(failed)?;
             }
         }
         Ok(work)
     }
 
-    fn begin_in(&self, host: &dyn Host, at: &At, write: bool, work: &mut Work) -> Result<(), NoWork> {
+    fn begin_in(self: &Arc<Self>, host: &dyn Host, at: &At, write: bool, work: &mut Work) -> Result<(), NoWork> {
         let failed = no_work;
-        let (mut rec, _) = self.copy_at(host, at, Whose::Agent).map_err(failed)?;
+        let whose = work.whose;
+        let (mut rec, _) = self.copy_at(host, at, whose).map_err(failed)?;
         let copy = rec.copy();
         if let Some(settle) = rec.settle.clone().filter(|_| rec.by_agent) {
             // Somebody else settled it while the turn for it was cut.
@@ -417,7 +504,7 @@ impl Inner {
             let has = |line: &str| lane::contains(&at.project.root, line, &settle.offered).unwrap_or(false);
             if line.as_deref().is_some_and(has) {
                 lane::settle_stop(&at.project, &copy, &settle).map_err(|_| NoWork::Held)?;
-                self.note_copy(host, at, Whose::Agent, |copy| {
+                self.note_copy(host, at, whose, |copy| {
                     copy.settle = None;
                     copy.turn = false;
                 })
@@ -428,9 +515,13 @@ impl Inner {
         // A file that is never sent waits for nobody, so it does not keep the agent from its work.
         let (seen, _) = lane::look_sorted(&at.project, &copy, lane::Whose::Agent).map_err(failed)?;
         if let Some(other) = seen.other_branch {
-            let folder = rec.path.display();
+            // A guest is not told where its folder lies.
+            let folder = match whose.guest() {
+                None => format!(" ({})", rec.path.display()),
+                Some(_) => String::new(),
+            };
             return Err(NoWork::Failed(format!(
-                "{other} is checked out in the agent's copy of #{} ({folder}), and not its own branch {}.",
+                "{other} is checked out in the agent's copy of #{}{folder}, and not its own branch {}.",
                 at.name, rec.branch
             )));
         }
@@ -440,7 +531,8 @@ impl Inner {
         // Where the work of this copy begins that the branch does not have.
         let mut from = None;
         if let Some(settle) = &rec.settle {
-            if !rec.by_agent {
+            // The agent of a guest that gave it up leaves it to the person who has the folder.
+            if !rec.by_agent || whose.guest().is_some() && rec.tries >= TRIES {
                 return Err(NoWork::Conflict);
             }
             // The turn that was to settle it was cut.
@@ -457,7 +549,7 @@ impl Inner {
             }
             work.cut |= rec.turn && (waits || from.is_some());
             if write && !stand.stuck.is_empty() {
-                conflict = self.begin_to_settle(host, at, &rec, &stand, waits)?;
+                conflict = self.begin_to_settle(host, at, whose, &rec, &stand, waits)?;
             }
             if conflict.is_none() {
                 if let Some(line) = &stand.line {
@@ -478,12 +570,13 @@ impl Inner {
         Ok(())
     }
 
-    /// The conflict that waits for this member, in the agent's copy. `None`: it is not one of
-    /// the agent's commits, and the turn goes on without it.
+    /// The conflict that waits for the agent of `whose`, in its copy. `None`: it is not one of
+    /// its commits, and the turn goes on without it.
     fn begin_to_settle(
-        &self,
+        self: &Arc<Self>,
         host: &dyn Host,
         at: &At,
+        whose: Whose,
         rec: &CopyRec,
         stand: &Stand,
         waits: bool,
@@ -494,12 +587,19 @@ impl Inner {
         let Some(line) = stand.line.as_deref() else {
             return Ok(None);
         };
-        if !stand.by_agent {
-            // It is for the person. When it is a commit of this copy the agent cannot go on.
+        let does = match whose.guest() {
+            None => stand.by_agent,
+            Some(guest) => stand.trying.contains(&guest),
+        };
+        let mine = stand.stuck.iter().filter(|stuck| does && stuck.guest == whose.guest());
+        let mine: Vec<&String> = mine.map(|stuck| &stuck.commit).collect();
+        if mine.is_empty() {
+            // It is for a person, or for the agent of another copy. When it is a commit of this
+            // copy the agent cannot go on.
             let its_own = stand
                 .stuck
                 .iter()
-                .any(|stuck| lane::contains(root, &head, stuck).unwrap_or(false));
+                .any(|stuck| lane::contains(root, &head, &stuck.commit).unwrap_or(false));
             return match its_own {
                 true => Err(NoWork::Conflict),
                 false => Ok(None),
@@ -509,31 +609,42 @@ impl Inner {
             return Ok(None);
         }
         let now = [CopyNow {
-            whose: Whose::Agent,
+            whose,
             head,
             settle: None,
             free: true,
             sends: true,
         }];
-        for stuck in &stand.stuck {
+        for stuck in mine {
             let mut contains = |newer: &str, older: &str| lane::contains(root, newer, older);
-            let found = place(&now, &[Whose::Agent], stuck, line, &mut contains).map_err(failed)?;
+            let found = place(&now, &[whose], stuck, line, &mut contains).map_err(failed)?;
             let Some(Place::Copy(_, offered)) = found else {
                 continue;
             };
-            return match self.settle_in(host, at, Whose::Agent, rec, line, &offered, true) {
+            return match self.settle_in(host, at, whose, rec, line, &offered, true) {
                 Ok(Ok(settling)) => Ok(Some(settling.files)),
                 // The next pass puts them together.
                 Ok(Err(why)) if why == lane::FIT => Ok(None),
                 Ok(Err(why)) => Err(NoWork::Failed(sentence(&why))),
                 Err(error) if error.to_string() == FOR_A_PERSON => {
-                    self.leave_conflict(host, &at.workspace, &at.lid, &at.rid);
+                    match whose.guest() {
+                        None => self.leave_conflict(host, &at.workspace, &at.lid, &at.rid),
+                        Some(guest) => note_failed(self.left_by_guest(host, at, guest)),
+                    }
                     Err(NoWork::Conflict)
                 }
                 Err(error) => Err(failed(error)),
             };
         }
         Ok(None)
+    }
+
+    /// The agent of `guest` does not settle its conflict any more. The next pass tells everybody
+    /// whose it is now.
+    pub(crate) fn left_by_guest(&self, host: &dyn Host, at: &At, guest: Guest) -> Result<()> {
+        self.note_copy(host, at, Whose::Guest(guest), |copy| copy.tries = TRIES)?;
+        at.mover.poke();
+        Ok(())
     }
 
     /// Put the line and the commit together in the copy, with git's marks. The inner error is
@@ -581,9 +692,9 @@ impl Inner {
                 let sent = at.and_then(|at| match ended_well {
                     true => {
                         let _held = self.hold_for_the_end(&at);
-                        self.send_turn(&**host, &at, began, message)
+                        self.send_turn(&**host, &at, work.whose, began, message)
                     }
-                    false => self.left_in(&**host, &at, began),
+                    false => self.left_in(&**host, &at, work.whose, began),
                 });
                 out.push(sent.unwrap_or_else(|error| Sent {
                     rid: copy.rid.clone(),
@@ -624,10 +735,10 @@ impl Inner {
         }
     }
 
-    /// What a turn that did not end well leaves in the agent's copy, files and commits alike.
+    /// What a turn that did not end well leaves in the copy of its agent, files and commits alike.
     /// Nothing of it is sent.
-    fn left_in(&self, host: &dyn Host, at: &At, began: &str) -> Result<Sent> {
-        let rec = self.stand(at)?.here.agent;
+    fn left_in(&self, host: &dyn Host, at: &At, whose: Whose, began: &str) -> Result<Sent> {
+        let rec = self.stand(at)?.here.copy(whose).cloned();
         let rec = rec.ok_or_else(|| anyhow!("The agent's copy is gone."))?;
         let (seen, _) = lane::look_sorted(&at.project, &rec.copy(), lane::Whose::Agent)?;
         let new = seen.paths.iter().filter(|path| !rec.left_out.contains(path)).count();
@@ -638,7 +749,7 @@ impl Inner {
         };
         if new + more == 0 && seen.head == began && rec.settle.is_none() {
             // Nothing, as of one that did not start. What somebody puts there now is not its work.
-            self.note_copy(host, at, Whose::Agent, |copy| copy.turn = false)?;
+            self.note_copy(host, at, whose, |copy| copy.turn = false)?;
         }
         Ok(Sent {
             rid: at.rid.clone(),
@@ -647,10 +758,14 @@ impl Inner {
         })
     }
 
-    /// Commit what a turn that ended well left in the agent's copy.
-    fn send_turn(&self, host: &dyn Host, at: &At, began: &str, message: &str) -> Result<Sent> {
+    /// Commit what a turn that ended well left in the copy of its agent.
+    fn send_turn(&self, host: &dyn Host, at: &At, whose: Whose, began: &str, message: &str) -> Result<Sent> {
         let stand = self.stand(at)?;
-        let rec = stand.here.agent.ok_or_else(|| anyhow!("The agent's copy is gone."))?;
+        let rec = stand
+            .here
+            .copy(whose)
+            .cloned()
+            .ok_or_else(|| anyhow!("The agent's copy is gone."))?;
         let mut sent = Sent {
             rid: at.rid.clone(),
             ..Sent::default()
@@ -659,7 +774,7 @@ impl Inner {
         if let Some(settling) = &rec.settle {
             let marked = lane::settle_left(&rec.copy(), settling)?;
             let settled = match marked.is_empty() {
-                true => self.settle_out(host, at, Whose::Agent, &rec, settling, &[], message)?,
+                true => self.settle_out(host, at, whose, &rec, settling, &[], message)?,
                 false => Err(marked),
             };
             match settled {
@@ -677,12 +792,15 @@ impl Inner {
                 }
                 Err(marked) => {
                     sent.marked = marked;
-                    self.note(host, at, |here| here.tries += 1)?;
+                    match whose.guest() {
+                        None => self.note(host, at, |here| here.tries += 1)?,
+                        Some(_) => self.note_copy(host, at, whose, |copy| copy.tries += 1)?,
+                    }
                     return Ok(sent);
                 }
             }
         } else {
-            let done = self.commit_in(at, &rec, message, true)?;
+            let done = self.commit_in(at, &rec, message, whose)?;
             left_out = done.left_out.iter().map(|left| left.path.clone()).collect();
             sent.left_out = done.left_out.into_iter().map(|left| (left.path, left.why)).collect();
             let head = lane::look(&at.project, &rec.copy())?.head;
@@ -694,7 +812,7 @@ impl Inner {
             }
         }
         let head = lane::look(&at.project, &rec.copy())?.head;
-        self.note_copy(host, at, Whose::Agent, |copy| {
+        self.note_copy(host, at, whose, |copy| {
             copy.turn = false;
             copy.seen = Some(head);
             copy.left_out = left_out;
@@ -702,8 +820,8 @@ impl Inner {
         Ok(sent)
     }
 
-    fn commit_in(&self, at: &At, rec: &CopyRec, message: &str, agent: bool) -> Result<Committed> {
-        let author = self.author(&at.workspace, agent);
+    fn commit_in(&self, at: &At, rec: &CopyRec, message: &str, whose: Whose) -> Result<Committed> {
+        let author = self.author(&at.workspace, whose);
         let message = match message.trim() {
             "" => format!("Changes in {}", at.name),
             message => message.to_string(),
@@ -733,6 +851,9 @@ impl Inner {
             .uses
             .take(at.key(whose), Use::Click, Some(at.mover.clone()), FREE);
         taken.ok_or_else(|| match self.movers.uses.of(&at.key(whose)) {
+            Some(Use::Turn) if whose.guest().is_some() => {
+                anyhow!("The agent of a member works in this copy now. Stop it, or wait until it is done.")
+            }
             Some(Use::Turn) => anyhow!("Your agent works in this copy now. Stop it, or wait until it is done."),
             _ => anyhow!("Argus works in this copy now. Try it again in a moment."),
         })
@@ -752,10 +873,11 @@ impl Inner {
         }
         // Also when somebody threw the folder away: its branch and git's note of it go as well.
         lane::remove_copy(&at.project, &rec.copy(), stand.line.as_deref())?;
-        self.note(&**host, at, |here| *here.copy_mut(whose) = None)?;
+        host.folder_gone(&rec.path);
+        self.note(&**host, at, |here| here.set_copy(whose, None))?;
         let mut st = self.state();
         if let Some(space) = st.spaces.get_mut(&at.workspace) {
-            let key = (at.rid.clone(), at.lid.clone(), whose == Whose::Agent);
+            let key = (at.rid.clone(), at.lid.clone(), whose);
             space.lanes.seen.remove(&key);
             self.tell_places(space, None, std::slice::from_ref(&at.rid));
         }
@@ -780,12 +902,12 @@ impl Inner {
             bail!("A conflict is being fixed in this copy. Finish or stop that first.");
         }
         let message = match (message.trim(), whose) {
-            ("", Whose::Own) => format!("Changes of {} in {}", self.author(&at.workspace, false).name, at.name),
-            ("", Whose::Agent) => String::new(),
+            ("", Whose::Own) => format!("Changes of {} in {}", self.author(&at.workspace, whose).name, at.name),
+            ("", _) => String::new(),
             (typed, _) => typed.to_string(),
         };
         // What an agent wrote is looked at more closely, also when the user sends it.
-        let done = self.commit_in(at, &rec, &message, whose == Whose::Agent)?;
+        let done = self.commit_in(at, &rec, &message, whose)?;
         let left_out: Vec<String> = done.left_out.iter().map(|left| left.path.clone()).collect();
         self.note_copy(&**host, at, whose, |copy| {
             copy.turn = false;
@@ -801,11 +923,11 @@ impl Inner {
         Ok(json!({"commit": done.commit, "files": done.files, "left_out": left_out}))
     }
 
-    /// `…/undo`: the files of the agent's copy that nobody sent go.
-    pub(crate) fn click_undo(self: &Arc<Self>, host: &Arc<dyn Host>, at: &At) -> Result<()> {
-        let _held = self.claim(at, Whose::Agent)?;
+    /// `…/undo`: the files of an agent's copy that nobody sent go.
+    pub(crate) fn click_undo(self: &Arc<Self>, host: &Arc<dyn Host>, at: &At, whose: Whose) -> Result<()> {
+        let _held = self.claim(at, whose)?;
         let stand = self.stand(at)?;
-        let Some(rec) = stand.here.agent else {
+        let Some(rec) = stand.here.copy(whose).cloned() else {
             bail!("The agent has no copy of this branch.");
         };
         let stay = match &rec.settle {
@@ -825,7 +947,7 @@ impl Inner {
                 stay
             }
         };
-        self.note_copy(&**host, at, Whose::Agent, |copy| {
+        self.note_copy(&**host, at, whose, |copy| {
             copy.settle = None;
             copy.turn = false;
             copy.left_out = stay;
@@ -959,7 +1081,7 @@ impl Inner {
             let Some(space) = st.spaces.get_mut(&key.workspace) else {
                 continue;
             };
-            let at = (key.rid.clone(), key.lid.clone(), key.whose == Whose::Agent);
+            let at = (key.rid.clone(), key.lid.clone(), key.whose);
             let is_lost = found.as_ref().is_some_and(|(_, head)| head.is_none());
             // A click can take it away in this moment. The next round sees what became of it.
             let now = space
@@ -974,10 +1096,7 @@ impl Inner {
                 .lanes
                 .now
                 .get(&(key.rid.clone(), key.lid.clone()))
-                .and_then(|now| match key.whose {
-                    Whose::Own => now.own.as_ref(),
-                    Whose::Agent => now.agent.as_ref(),
-                });
+                .and_then(|now| now.copies.get(&key.whose));
             // Somebody committed in the folder by hand, or the folder went.
             let moved = !is_lost && head.as_ref() != known.map(|known| &known.head);
             if moved {
@@ -1069,20 +1188,17 @@ impl Inner {
 }
 
 fn copies_of(workspace: &str, rid: &str, project: &str, lane: &LaneRec) -> Vec<(Key, String, CopyRec)> {
-    let mut out = Vec::new();
-    for whose in [Whose::Own, Whose::Agent] {
-        let rec = lane.here.repos.get(rid).and_then(|here| here.copy(whose));
-        out.extend(rec.map(|rec| {
-            let key = Key {
-                workspace: workspace.to_string(),
-                lid: lane.told.lid.clone(),
-                rid: rid.to_string(),
-                whose,
-            };
-            (key, project.to_string(), rec.clone())
-        }));
-    }
-    out
+    let here = lane.here.repos.get(rid).into_iter().flat_map(RepoHere::copies);
+    let one = |(whose, rec): (Whose, &CopyRec)| {
+        let key = Key {
+            workspace: workspace.to_string(),
+            lid: lane.told.lid.clone(),
+            rid: rid.to_string(),
+            whose,
+        };
+        (key, project.to_string(), rec.clone())
+    };
+    here.map(one).collect()
 }
 
 /// The folder of a copy of this branch, for what somebody asks to see.

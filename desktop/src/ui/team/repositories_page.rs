@@ -9,31 +9,47 @@
 //!  │ 🗀 api  backend                    Found: shop-api   [Connect]   … │
 //!  │ 🗀 docs                      Here in 2 folders   [Connect ▾]     … │
 //!  │ 🗀 deployment      Not on this computer  [Choose a folder…]      … │
+//!  │ 🗀 mobile                             Use a folder on this Mac…  … │
+//!  │   On Bat's computer. Your agent works there. · 2 of 10 members …   │
+//!  └────────────────────────────────────────────────────────────────────┘
+//!  Agents of members
+//!  ┌────────────────────────────────────────────────────────────────────┐
+//!  │ Members' agents work on this computer                         [on] │
+//!  │ They read the code of the repositories that are connected here …   │
 //!  └────────────────────────────────────────────────────────────────────┘
 //! ```
 //!
 //! A repository has one name for everybody; its folder is that of each computer and is told to
 //! nobody. A folder is connected by the person only, and never guessed among several. What the
 //! engine refuses stands under the row it is about.
+//!
+//! A repository that is not here is on the computer of another member, and the own agent works
+//! there: its row says on whose, and whether that computer lets the agent in. A folder of this
+//! computer is the second choice then. The switch under the list is the other side of it: it is
+//! there while a repository is connected here, and one for the whole workspace. While its maker
+//! did not decide and an agent waits, the card (`core_cards.rs`) stands over the list.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    AnyElement, App, Context, Entity, FontWeight, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
     Subscription, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::{Disableable as _, h_flex, v_flex};
 
-use super::data::TeamData;
-use super::dialogs::{Ask, refused};
-use super::form_parts::choose_folder;
+use super::agent_words::person;
+use super::core_cards;
+use super::core_words;
+use super::data::{TeamData, core_key};
+use super::dialogs::{self, Ask, refused};
+use super::form_parts::{choose_folder, core_switch};
 use super::ready_card::looking_for;
 use super::{calls, page};
 use crate::api::projects::Project;
 use crate::api::team::Workspace;
-use crate::api::workspace::{Candidate, Repo};
+use crate::api::workspace::{Candidate, Elsewhere, Repo};
 use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::ui::overlay::{ButtonHeights as _, Question};
@@ -47,6 +63,8 @@ const REMOVE_TEXT: &str = "Its branches are closed for everybody. Nothing is del
 const DISCONNECT_LINE: &str = "Members no longer see your branches there. Nothing is deleted.";
 /// Stands in the list while there is no repository.
 const NOTHING: &str = "This workspace has no repository yet.";
+/// The second choice for a repository that is on the computer of another member.
+const FOLDER_HERE: &str = "Use a folder on this Mac…";
 
 /// Where a repository of the workspace is on this computer.
 #[derive(Debug, Clone, PartialEq)]
@@ -60,6 +78,8 @@ pub enum Here {
     Several(Vec<Candidate>),
     /// Argus has not looked at every project of this computer yet; the name of the repository.
     Looking(String),
+    /// It is on the computer of another member, and the own agent works there.
+    There(Elsewhere),
     Nowhere,
 }
 
@@ -68,6 +88,7 @@ pub fn here(repo: &Repo, project: Option<&Project>) -> Here {
     match (&repo.project_id, repo.candidates.as_slice()) {
         (Some(_), _) if project.is_some_and(|project| project.missing) => Here::Missing,
         (Some(_), _) => Here::Connected,
+        (None, []) if repo.elsewhere.is_some() => Here::There(repo.elsewhere.clone().unwrap_or_default()),
         (None, []) if repo.looking => Here::Looking(repo.name.clone()),
         (None, []) => Here::Nowhere,
         (None, [one]) => Here::Found(one.clone()),
@@ -76,9 +97,11 @@ pub fn here(repo: &Repo, project: Option<&Project>) -> Here {
 }
 
 impl Here {
-    /// What stands before the button of the row.
+    /// What stands before the button of the row. Where it is instead of here is a sentence, and
+    /// stands under the name.
     fn words(&self) -> String {
         match self {
+            Self::There(_) => String::new(),
             Self::Connected => "Connected".into(),
             Self::Missing => "Folder missing".into(),
             Self::Found(one) => format!("Found: {}", one.name),
@@ -101,6 +124,19 @@ impl Here {
 pub fn facts(workspace: &Workspace) -> String {
     let all = workspace.repos.len();
     let here = workspace.repos.iter().filter(|repo| repo.project_id.is_some()).count();
+    let mut there = workspace.repos.iter().map(|repo| repo.elsewhere.as_ref());
+    // All of them are at one member: "none is connected here" would sound like something to do.
+    let one = there.next().flatten().filter(|first| {
+        let same = |there: Option<&Elsewhere>| there.is_some_and(|there| there.member == first.member);
+        here == 0 && there.all(same)
+    });
+    if let Some(one) = one {
+        let name = person(&one.name);
+        return match all {
+            1 => format!("It is on {name}'s computer"),
+            all => format!("All {all} are on {name}'s computer"),
+        };
+    }
     match (here, all) {
         (_, 0) => "No repository yet".into(),
         (0, _) => "None is connected here".into(),
@@ -253,6 +289,13 @@ impl RepositoriesPage {
                     })
                     .into_any_element()
             }
+            Here::There(_) => {
+                let key = key.clone();
+                button(FOLDER_HERE)
+                    .ghost()
+                    .on_click(cx.listener(move |this, _, window, cx| this.choose(key.clone(), window, cx)))
+                    .into_any_element()
+            }
             // The person can say where it is before Argus found it.
             Here::Looking(_) | Here::Nowhere => {
                 let key = key.clone();
@@ -364,14 +407,26 @@ impl RepositoriesPage {
             }))
             .child(page::word(who, p));
         let why = self.refusals.get(&key);
+        let acts = workspace.takes_part();
+        // A folder that was found here does not say where the agent works until it is connected.
+        let there = repo.elsewhere.as_ref().filter(|_| repo.project_id.is_none());
+        let there = there.map(|there| {
+            div()
+                .w_full()
+                .pl(inset)
+                .text_size(theme::CAPTION)
+                .text_color(p.ink)
+                .child(core_words::place(there, acts))
+        });
         let left = v_flex()
             .w_full()
             .min_w_0()
             .gap(px(2.))
             .child(head)
+            .children(there)
             .child(div().w_full().min_w_0().pl(inset).child(line))
             .children(why.map(|why| div().w_full().pl(inset).child(refused(why.clone(), p))));
-        let acts = workspace.takes_part();
+        let words = here.words();
         let right = h_flex()
             .h(theme::BUTTON_SMALL)
             .gap(theme::SM)
@@ -379,10 +434,34 @@ impl RepositoriesPage {
                 here.dot()
                     .map(|dot| widgets::state_dot(SharedString::from(format!("team-repo-dot-{}", repo.id)), dot, p)),
             )
-            .child(page::word(here.words(), p))
+            .children((!words.is_empty()).then(|| page::word(words, p)))
             .children(acts.then(|| self.connect(&here, &key, cx)).flatten())
             .children(acts.then(|| self.menu(workspace, repo, &key, p, cx)));
         page::list_line(left, Some(right.into_any_element())).into_any_element()
+    }
+
+    /// Whether agents of members may work on this computer: one switch for the workspace.
+    fn guests(&self, workspace: &Workspace, p: &Palette, cx: &App) -> Option<AnyElement> {
+        let core = workspace.core.as_ref().filter(|_| workspace.takes_part())?;
+        let (data, id) = (self.data.clone(), workspace.id.clone());
+        let busy = self.data.read(cx).is_busy(&core_key(&id));
+        let switch = core_switch(
+            "team-repos-core",
+            core.open == Some(true),
+            core_words::MEANS_HERE,
+            busy,
+            p,
+            move |on, _, cx| data.update(cx, |data, cx| data.set_core(&id, *on, cx)),
+        );
+        let ends = core_words::ends_now(&core.works).map(|ends| dialogs::plain(ends, p));
+        let line = v_flex().w_full().gap(theme::SM).child(switch).children(ends);
+        let row = div()
+            .w_full()
+            .px(theme::LG)
+            .py(theme::MD)
+            .child(line)
+            .into_any_element();
+        Some(page::group(Some("Agents of members".into()), vec![row], "", p))
     }
 }
 
@@ -459,7 +538,11 @@ impl Render for RepositoriesPage {
             "Repositories",
             facts(&workspace),
             actions,
-            vec![page::group(None, rows, NOTHING, &p)],
+            core_cards::cards(&self.data, Some(&workspace.id), &p, cx)
+                .into_iter()
+                .chain([page::group(None, rows, NOTHING, &p)])
+                .chain(self.guests(&workspace, &p, cx))
+                .collect(),
             &p,
         )
     }
@@ -527,6 +610,38 @@ mod tests {
             ..repo("shared-lib", None, &["lib"])
         };
         assert_eq!(here(&found, None).words(), "Found: lib");
+    }
+
+    #[test]
+    fn a_repository_at_another_member_is_not_missing_here() {
+        let there = |name: &str, folders: &[&str], at: &str| Repo {
+            elsewhere: Some(Elsewhere {
+                member: at.to_lowercase(),
+                name: at.into(),
+                state: "open".into(),
+            }),
+            ..repo(name, None, folders)
+        };
+        let bat = here(&there("web", &[], "Bat"), None);
+        assert!(matches!(&bat, Here::There(at) if at.name == "Bat"));
+        assert_eq!((bat.words().as_str(), bat.dot()), ("", None));
+        // It is looked for all the same: nothing waits for that.
+        let looked_for = Repo {
+            looking: true,
+            ..there("web", &[], "Bat")
+        };
+        assert_eq!(here(&looked_for, None), bat);
+        // A folder of this computer was found: one click connects it.
+        assert_eq!(here(&there("web", &["web"], "Bat"), None).words(), "Found: web");
+        assert_eq!(facts(&shop(vec![there("web", &[], "Bat")])), "It is on Bat's computer");
+        assert_eq!(
+            facts(&shop(vec![there("web", &[], "Bat"), there("api", &[], "Bat")])),
+            "All 2 are on Bat's computer"
+        );
+        let two = shop(vec![there("web", &[], "Bat"), there("api", &[], "Saraa")]);
+        assert_eq!(facts(&two), "None is connected here");
+        let some = shop(vec![there("web", &[], "Bat"), repo("api", Some("p1"), &[])]);
+        assert_eq!(facts(&some), "1 of 2 is connected here");
     }
 
     #[test]

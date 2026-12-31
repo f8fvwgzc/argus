@@ -19,7 +19,8 @@ use serde_json::{Map, Value, json};
 use super::client::encode_component;
 use super::models::wire;
 use super::workspace::{
-    AgentRow, Branch, BranchMention, MemberAgent, Mention, MyAgent, Paused, PullRef, Repo, RepoRow, WorkRef, agent,
+    AgentRow, Branch, BranchMention, Core, MemberAgent, Mention, MyAgent, Paused, PullRef, Repo, RepoRow, WorkRef,
+    agent,
 };
 
 /// A member who invites, admits and removes. One for each workspace.
@@ -105,6 +106,26 @@ wire! {
         /// The first name of the person, to begin a form with. An engine that knows no branches
         /// of a workspace does not send it: [`TeamLink::is_older`].
         pub suggested_name: Option<String>,
+        /// This computer is in a network nobody chose here yet: the link waits for a yes.
+        pub moved: Option<Moved>,
+        /// What keeps the others from reaching this computer, in finished sentences. An engine
+        /// that does not look at it leaves it out.
+        pub warnings: Option<Vec<String>>,
+        /// The last computer that is no member and reached this one.
+        pub knocked: Option<Knocked>,
+    }
+
+    /// `moved`: the address of the link is gone, and this computer has others now.
+    pub struct Moved {
+        /// The address it had.
+        pub was: String,
+        pub now: Vec<Address>,
+    }
+
+    /// `knocked`.
+    pub struct Knocked {
+        pub address: String,
+        pub at: String,
     }
 
     /// An address of this computer.
@@ -143,7 +164,8 @@ wire! {
         pub joins: i64,
         /// The number of the newest post that names this member.
         pub named_seq: i64,
-        /// How many things wait for this member: conflicts, and posts its agent cannot answer.
+        /// How many things wait for this member: conflicts, posts its agent cannot answer, and
+        /// agents of members that ask to work on this computer.
         pub needs: i64,
         /// How many more members it can have.
         pub free: Option<i64>,
@@ -177,6 +199,10 @@ wire! {
         /// Whether the host answered since the request was made. An engine that does not say it
         /// leaves it out: then nobody knows whether the host is there.
         pub reached: Option<bool>,
+        /// Why the host does not answer and what helps, in one or two finished sentences.
+        pub hint: Option<String>,
+        /// It can be ended here. An engine that cannot do that leaves it out.
+        pub can_stop: bool,
     }
 
     /// `GET team/workspaces/<id>`.
@@ -216,6 +242,31 @@ wire! {
         pub agents_paused: Option<Paused>,
         /// The other members see what this one changes in its own worktrees too.
         pub show_open: bool,
+        /// How many things wait for this member, as in the list of the workspaces.
+        pub needs: i64,
+        /// Agents of other members on this computer: whether they may work here, who asks, and
+        /// who works now. None: no repository of the workspace is connected here, or the engine
+        /// does not know it ([`TeamLink::knows_guests`]).
+        pub core: Option<Core>,
+        /// The link listens, and nobody else is there for a while.
+        pub lost: Option<Lost>,
+    }
+
+    /// `workspace.lost`.
+    pub struct Lost {
+        pub since: String,
+        /// The members this computer looks for, and where.
+        pub looks_for: Vec<LooksFor>,
+        /// This computer is the admin's: it can send an invite.
+        pub admin: bool,
+        /// Why nobody answers, in one or two finished sentences, when the engine knows it.
+        pub hint: Option<String>,
+    }
+
+    /// `lost.looks_for[]`.
+    pub struct LooksFor {
+        pub name: String,
+        pub address: String,
     }
 
     /// `workspace.invite`.
@@ -470,8 +521,8 @@ wire! {
         /// How many computers wait for the admin of this one to let them into a workspace. An
         /// engine that does not count them leaves it out.
         pub joins: i64,
-        /// How many things wait for the person: conflicts, and workspaces where posts wait and
-        /// the own agent cannot run.
+        /// How many things wait for the person: conflicts, workspaces where posts wait and the
+        /// own agent cannot run, and workspaces where agents of members ask to work here.
         pub needs: i64,
         /// How many runs for workspaces go on here now.
         pub working: i64,
@@ -513,6 +564,12 @@ impl TeamLink {
     /// agents: it is older than this app.
     pub fn is_older(&self) -> bool {
         self.suggested_name.is_none()
+    }
+
+    /// The engine lets agents of members work on this computer when its person allows it. The
+    /// first one that does also says what keeps the others from reaching this computer.
+    pub fn knows_guests(&self) -> bool {
+        self.warnings.is_some()
     }
 }
 
@@ -647,6 +704,12 @@ pub fn join_request_path(id: &str) -> String {
     format!("team/joins/{}", encode_component(id))
 }
 
+/// `POST team/joining/<id>/stop`: ends a request of this computer to join, and takes it off the
+/// list.
+pub fn stop_joining_path(id: &str) -> String {
+    format!("team/joining/{}/stop", encode_component(id))
+}
+
 /// `POST team/workspaces/<id>/members/<fingerprint>`: another role, or out.
 pub fn member_path(id: &str, member: &str) -> String {
     format!("{}/members/{}", workspace_path(id), encode_component(member))
@@ -746,9 +809,14 @@ pub fn nothing() -> Value {
 }
 
 /// Body of `POST team/workspaces`: its name, the name of the person in it, and the projects of
-/// this computer whose repositories it begins with, the first one before the others.
-pub fn new_workspace_body(name: &str, your_name: &str, projects: &[String]) -> Value {
-    json!({ "name": name, "your_name": your_name, "project_ids": projects })
+/// this computer whose repositories it begins with, the first one before the others. `open`:
+/// whether agents of members may work on this computer; none: an engine that does not know it.
+pub fn new_workspace_body(name: &str, your_name: &str, projects: &[String], open: Option<bool>) -> Value {
+    let mut body = json!({ "name": name, "your_name": your_name, "project_ids": projects });
+    if let Some(open) = open {
+        body["open"] = open.into();
+    }
+    body
 }
 
 /// Body of `POST team/workspaces/<id>/invite`.
@@ -976,8 +1044,14 @@ mod tests {
             json!({ "on": false, "port": 8790, "address": "192.168.1.20", "device_name": "Mac of Bat" })
         );
         assert_eq!(
-            new_workspace_body("shop", "Bat", &["p1".into(), "p2".into()]),
-            json!({ "name": "shop", "your_name": "Bat", "project_ids": ["p1", "p2"] })
+            new_workspace_body("shop", "Bat", &["p1".into(), "p2".into()], None),
+            json!({ "name": "shop", "your_name": "Bat", "project_ids": ["p1", "p2"] }),
+            "an engine that knows no such choice gets what it knows"
+        );
+        assert_eq!(
+            new_workspace_body("shop", "Bat", &["p1".into()], Some(false)),
+            json!({ "name": "shop", "your_name": "Bat", "project_ids": ["p1"], "open": false }),
+            "a no is said too: else the engine would ask for it later"
         );
         assert_eq!(InviteTerms::default().body(), json!({}));
         let team = InviteTerms {
@@ -1123,6 +1197,38 @@ mod tests {
         assert!(link.workspaces[0].removed && !link.workspaces[1].removed && !link.workspaces[1].closed);
         assert_eq!(link.joining[0].project_id.as_deref(), Some("p2"));
         assert_eq!(link.joining[1].project_id, None);
+    }
+
+    #[test]
+    fn a_link_says_where_it_is_and_why_nobody_answers() {
+        let link: TeamLink = from_value(&json!({
+            "on": true,
+            "moved": { "was": "192.168.1.24", "now": [{ "ip": "10.0.0.5", "name": "Wi-Fi", "kind": "lan" }] },
+            "warnings": ["The firewall of this Mac does not let Argus in, so the others get no answer."],
+            "knocked": { "address": "192.168.1.20", "at": "2026-12-31T10:00:00Z" },
+            "joining": [{ "id": "g_1", "state": "waiting", "reached": false, "can_stop": true,
+                          "hint": "No computer answers at 192.168.1.20." }],
+        }));
+        let moved = link.moved.as_ref().unwrap();
+        assert_eq!(
+            (moved.was.as_str(), moved.now[0].name.as_str()),
+            ("192.168.1.24", "Wi-Fi")
+        );
+        assert_eq!(link.warnings.as_ref().unwrap().len(), 1);
+        assert_eq!(link.knocked.as_ref().unwrap().address, "192.168.1.20");
+        let joining = &link.joining[0];
+        assert_eq!(
+            (joining.can_stop, joining.hint.as_deref()),
+            (true, Some("No computer answers at 192.168.1.20."))
+        );
+        assert_eq!(stop_joining_path("g/1"), "team/joining/g%2F1/stop");
+        // An engine that looks at none of it: nothing is said, and "no warning" is not said either.
+        let before: TeamLink = from_value(&json!({ "on": true, "joining": [{ "id": "g_1", "state": "waiting" }] }));
+        assert!(before.moved.is_none() && before.warnings.is_none() && before.knocked.is_none());
+        assert!(before.joining[0].hint.is_none() && !before.joining[0].can_stop);
+        let quiet: TeamLink = from_value(&json!({ "on": true, "moved": null, "warnings": [], "knocked": null }));
+        assert_eq!(quiet.warnings.as_deref(), Some(&[][..]));
+        assert!(quiet.knows_guests() && !before.knows_guests());
     }
 
     #[test]

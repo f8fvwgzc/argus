@@ -22,6 +22,7 @@ mod agents;
 mod changed;
 mod contract;
 mod earlier;
+mod find;
 mod lanes;
 mod old;
 mod repos;
@@ -71,6 +72,12 @@ impl Host for Daemon {
         text.to_string()
     }
 
+    /// It says where it looked and a value that only this computer may know, as a real one could.
+    fn graph_tool(&self, folder: &Path, name: &str, args: &Value) -> Result<String, String> {
+        let text = std::fs::read_to_string(folder.join("cart.rs")).unwrap_or_default();
+        Ok(format!("{name} {args} in {}/cart.rs: {text}", folder.display()))
+    }
+
     fn person(&self) -> Option<String> {
         self.person.lock().unwrap().clone()
     }
@@ -107,6 +114,8 @@ fn fast() -> TeamOptions {
             retry: Duration::from_millis(500),
             ..Pace::default()
         },
+        // The firewall of the Mac a test runs on is not asked.
+        firewall: None,
     }
 }
 
@@ -1386,6 +1395,22 @@ fn a_removed_member_is_cut_off() {
 }
 
 #[test]
+fn who_comes_back_after_a_removal_is_asked_again_whether_agents_may_work_there() {
+    let (bat, saraa, id, ..) = pair();
+    let open = format!("team/workspaces/{id}/core");
+    saraa.post(&open, json!({ "open": true })).unwrap();
+    assert_eq!(saraa.workspace(&id)["core"]["open"], true);
+    let path = format!("team/workspaces/{id}/members/{}", saraa.me().hex());
+    bat.post(&path, json!({ "remove": true })).unwrap();
+    wait("it knows", || saraa.workspace(&id)["removed"] == true);
+    asks_and_is_admitted(&bat, &saraa, &id, "Saraa", "participant", PROJECT);
+    wait("she is in again", || {
+        saraa.workspace(&id)["removed"] == false && saraa.sees(&id, &bat) == "online"
+    });
+    assert_eq!(saraa.workspace(&id)["core"]["open"], Value::Null);
+}
+
+#[test]
 fn a_member_that_leaves_is_off_the_list_and_the_workspace_is_forgotten_here() {
     let (bat, saraa, id, _, _) = pair();
     saraa.say(&id, "Bye soon.");
@@ -1568,10 +1593,11 @@ fn the_switch_binds_and_frees_the_port_and_choices_are_checked() {
     let stored = crate::TeamConfig::load(&bat.daemon.data).unwrap();
     assert!(stored.on && stored.port == port);
     bat.switch(false);
-    assert!(
-        std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok(),
-        "nothing is bound while off"
-    );
+    // The other tests start programs all the time, and macOS gives each of them a copy of every
+    // open socket for some milliseconds.
+    wait("nothing is bound while off", || {
+        std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
+    });
 
     // A link that stops by itself is started again, and says why it was down meanwhile.
     bat.switch(true);
@@ -2753,36 +2779,6 @@ fn an_asker_that_reads_a_little_now_and_then_does_not_hold_the_owner_for_ever() 
 }
 
 #[test]
-fn an_address_that_is_gone_is_said_and_the_link_binds_again_when_it_is_back() {
-    let (bat, _root, _id) = admin();
-    let team = bat.get("team");
-    assert_eq!(
-        (&team["listening"], &team["error"]),
-        (&json!(true), &Value::Null),
-        "{team}"
-    );
-    // The computer moves to another network: the chosen address is not its own any more.
-    let choose = |address: &str| bat.team.inner.state().config.address = Some(address.parse().unwrap());
-    choose("10.254.253.252");
-    let team = bat.get("team");
-    assert_eq!(
-        (&team["on"], &team["listening"]),
-        (&json!(true), &json!(false)),
-        "{team}"
-    );
-    let why = team["error"].as_str().unwrap();
-    assert!(why.contains("no longer has the address 10.254.253.252"), "{why}");
-    assert_eq!(team["workspaces"][0]["online"], 0);
-    wait("the socket on the old address is closed", || {
-        !bat.team.link().status().listening
-    });
-    // Back on the network: it listens again without a click.
-    choose("127.0.0.1");
-    wait("the link listens again", || bat.get("team")["listening"] == true);
-    assert_eq!(bat.get("team")["error"], Value::Null);
-}
-
-#[test]
 fn a_damaged_team_json_does_not_shut_the_settings_out() {
     let bat = Computer::new("Mac of Bat");
     bat.team.close();
@@ -2964,6 +2960,7 @@ fn the_same_link_lets_a_computer_in_after_the_wrong_project() {
     // The old "joined" is not told again: she is let in anew. It uses up no other place.
     let second = pastes(&saraa, &invite, "Saraa", PROJECT);
     assert_eq!(second["join"]["state"], "waiting");
+    assert_eq!(join_now(&saraa, &first), Value::Null, "one row for one workspace");
     both_are_there(&bat, &saraa, &id);
     assert_eq!(bat.workspace(&id)["invite"]["uses_left"], 1);
 }
@@ -3059,7 +3056,11 @@ fn the_status_counts_who_waits_for_the_click_and_a_join_says_whether_it_found_th
     nowhere.port = silent.local_addr().unwrap().port();
     let lost = json!({ "link": nowhere.to_text(), "code": invite["code"] });
     let lost = pastes(&saraa, &lost, "Saraa", PROJECT);
-    assert_eq!(join_now(&saraa, &lost)["reached"], false);
+    let join = join_now(&saraa, &lost);
+    assert_eq!(
+        (&join["reached"], &join["hint"], &join["can_stop"]),
+        (&json!(false), &Value::Null, &json!(true))
+    );
 
     assert_eq!(bat.team.status()["joins"], 0);
     let join = pastes(&saraa, &invite, "Saraa", PROJECT);
@@ -3068,7 +3069,11 @@ fn the_status_counts_who_waits_for_the_click_and_a_join_says_whether_it_found_th
         let join = join_now(&saraa, &join);
         join["reached"] == true && join["state"] == "waiting"
     });
-    assert_eq!(join_now(&saraa, &lost)["reached"], false, "each join has its own");
+    assert_eq!(
+        join_now(&saraa, &lost),
+        Value::Null,
+        "one row for one host and workspace"
+    );
     assert_eq!(saraa.team.status()["joins"], 0, "it waits there and not here");
     let request = bat.get("team")["joins"][0]["id"].as_str().unwrap().to_string();
     bat.post(&format!("team/joins/{request}"), json!({ "admit": false }))

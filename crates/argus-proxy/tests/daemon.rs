@@ -1,7 +1,7 @@
 //! The daemon between a client and a stand-in provider, over real sockets.
 use argus_core::UsageRecord;
 use argus_proxy::responses::inspect;
-use argus_proxy::server::{bind, Config, Daemon, Settings};
+use argus_proxy::server::{serve as serve_here, Config, Daemon, Serving, Settings};
 use argus_store::{GraphStore, Store};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -116,39 +116,23 @@ impl Drop for Slot {
 /// A daemon serving on its own port until dropped. Dropped, it stops
 /// listening and waits until nothing else holds the daemon, so its databases
 /// are closed.
-struct Serving {
-    server: Arc<tiny_http::Server>,
-    thread: Option<std::thread::JoinHandle<()>>,
+struct Served {
+    serving: Serving,
     addr: std::net::SocketAddr,
     daemon: Arc<Daemon>,
 }
 
-impl Serving {
-    fn start(daemon: Arc<Daemon>) -> Serving {
-        let (server, addr) = bind(&daemon).unwrap();
-        let server = Arc::new(server);
-        let (listening, serving) = (server.clone(), daemon.clone());
-        let thread = std::thread::spawn(move || {
-            for request in listening.incoming_requests() {
-                let daemon = serving.clone();
-                std::thread::spawn(move || daemon.handle(request));
-            }
-        });
-        Serving {
-            server,
-            thread: Some(thread),
-            addr,
-            daemon,
-        }
+impl Served {
+    fn start(daemon: Arc<Daemon>) -> Served {
+        let serving = serve_here(&daemon).unwrap();
+        let addr = serving.address;
+        Served { serving, addr, daemon }
     }
 }
 
-impl Drop for Serving {
+impl Drop for Served {
     fn drop(&mut self) {
-        self.server.unblock();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        self.serving.end();
         let deadline = Instant::now() + Duration::from_secs(60);
         while Arc::strong_count(&self.daemon) > 1 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
@@ -162,7 +146,7 @@ struct Running {
     agent: ureq::Agent,
     repo: PathBuf,
     // Dropped in this order: the daemon, its folder, then its slot.
-    serving: Serving,
+    serving: Served,
     dir: tempfile::TempDir,
     _slot: Slot,
 }
@@ -209,7 +193,7 @@ fn start_tuned(
     let mut cfg = config(dir.path(), &repo, provider_port);
     tune(&mut cfg);
     let daemon = Daemon::open(cfg).unwrap();
-    let serving = Serving::start(daemon);
+    let serving = Served::start(daemon);
     let agent = ureq::Agent::new_with_config(ureq::Agent::config_builder().http_status_as_error(false).build());
     Running {
         base: format!("http://{}", serving.addr),
@@ -1412,7 +1396,7 @@ fn an_enhanced_request_keeps_its_bytes_after_a_restart() {
     cfg.untouched_copies = true;
     let _slot = Slot::take();
     let start = || {
-        let serving = Serving::start(Daemon::open(cfg.clone()).unwrap());
+        let serving = Served::start(Daemon::open(cfg.clone()).unwrap());
         let agent = ureq::Agent::new_with_config(ureq::Agent::config_builder().http_status_as_error(false).build());
         let base = format!("http://{}", serving.addr);
         (serving, agent, base)
@@ -1741,7 +1725,7 @@ fn an_unreachable_provider_is_an_error_the_client_can_read() {
     let mut cfg = Config::new(dir.path().join("data"));
     cfg.port = 0;
     cfg.upstream_api = "http://127.0.0.1:9/v1".to_string();
-    let serving = Serving::start(Daemon::open(cfg).unwrap());
+    let serving = Served::start(Daemon::open(cfg).unwrap());
     let addr = serving.addr;
     let agent = ureq::Agent::new_with_config(ureq::Agent::config_builder().http_status_as_error(false).build());
     let response = agent.post(format!("http://{addr}/v1/responses")).send("{}").unwrap();
@@ -2353,11 +2337,11 @@ fn a_conversation_continues_its_counters_after_a_restart() {
     let _slot = Slot::take();
     // The first daemon serves one request and stops.
     {
-        let first = Serving::start(Daemon::open(cfg.clone()).unwrap());
+        let first = Served::start(Daemon::open(cfg.clone()).unwrap());
         send(first.addr, &body);
     }
     // A new daemon on the same data folder: the stored record goes on.
-    let second = Serving::start(Daemon::open(cfg).unwrap());
+    let second = Served::start(Daemon::open(cfg).unwrap());
     let addr = second.addr;
     body["input"].as_array_mut().unwrap().push(user("thanks"));
     send(addr, &body);
@@ -2766,7 +2750,7 @@ fn a_restart_does_not_count_old_items_again() {
     }
     let _slot = Slot::take();
     let before = {
-        let first = Serving::start(Daemon::open(cfg.clone()).unwrap());
+        let first = Served::start(Daemon::open(cfg.clone()).unwrap());
         send_to(&agent, first.addr, &body);
         body["input"].as_array_mut().unwrap().push(user("thanks"));
         send_to(&agent, first.addr, &body);
@@ -2774,7 +2758,7 @@ fn a_restart_does_not_count_old_items_again() {
     };
     assert_eq!(before, (1, 1));
     for again in ["thanks again", "and again"] {
-        let next = Serving::start(Daemon::open(cfg.clone()).unwrap());
+        let next = Served::start(Daemon::open(cfg.clone()).unwrap());
         body["input"].as_array_mut().unwrap().push(user(again));
         send_to(&agent, next.addr, &body);
         assert_eq!(
@@ -2797,7 +2781,7 @@ fn a_restart_keeps_old_items_bytes_whatever_the_settings_say_now() {
     let mut body = request_body(Path::new("/somewhere/else"), "conv-rs", "run the tests");
     let _slot = Slot::take();
     {
-        let first = Serving::start(Daemon::open(cfg.clone()).unwrap());
+        let first = Served::start(Daemon::open(cfg.clone()).unwrap());
         send_to(&agent, first.addr, &body);
         // Only new items follow the new mode.
         let r = agent
@@ -2809,7 +2793,7 @@ fn a_restart_keeps_old_items_bytes_whatever_the_settings_say_now() {
         body["input"].as_array_mut().unwrap().push(user("thanks"));
         send_to(&agent, first.addr, &body);
     }
-    let second = Serving::start(Daemon::open(cfg).unwrap());
+    let second = Served::start(Daemon::open(cfg).unwrap());
     body["input"].as_array_mut().unwrap().push(user("thanks again"));
     send_to(&agent, second.addr, &body);
     let sent: Vec<Value> = received
@@ -2926,7 +2910,7 @@ fn unreadable_settings_stay_in_the_file_until_saved_from_the_page() {
     let agent = plain_agent();
     let _slot = Slot::take();
     {
-        let _first = Serving::start(Daemon::open(cfg.clone()).unwrap());
+        let _first = Served::start(Daemon::open(cfg.clone()).unwrap());
     }
     let kept: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(
@@ -2934,7 +2918,7 @@ fn unreadable_settings_stay_in_the_file_until_saved_from_the_page() {
         "the user's settings are not replaced by the defaults"
     );
     assert_eq!(kept["repos"], json!([repo.to_string_lossy()]));
-    let second = Serving::start(Daemon::open(cfg).unwrap());
+    let second = Served::start(Daemon::open(cfg).unwrap());
     let status = status_of(&agent, second.addr);
     assert!(!status["settings_error"].is_null(), "the user is still told");
     // Saving from the page ends it.
@@ -3440,7 +3424,7 @@ fn past_background_threads_are_left_out_of_before_and_after() {
     let mut cfg = config(dir.path(), &work.canonicalize().unwrap().join("shop"), port);
     cfg.codex_home = Some(home);
     let _slot = Slot::take();
-    let s = Serving::start(Daemon::open(cfg).unwrap());
+    let s = Served::start(Daemon::open(cfg).unwrap());
     let agent = plain_agent();
     let imported: Value = serde_json::from_slice(
         &agent
@@ -3500,7 +3484,7 @@ fn compressed_rollouts_are_imported_and_a_corrupt_one_is_counted_as_unreadable()
     let mut cfg = config(dir.path(), &work.canonicalize().unwrap().join("shop"), port);
     cfg.codex_home = Some(home);
     let _slot = Slot::take();
-    let s = Serving::start(Daemon::open(cfg).unwrap());
+    let s = Served::start(Daemon::open(cfg).unwrap());
     let imported: Value = serde_json::from_slice(
         &plain_agent()
             .post(format!("http://{}/argus/api/import-history", s.addr))
@@ -3562,7 +3546,7 @@ fn copied_and_edited_sessions_are_imported_with_what_they_used() {
     let mut cfg = config(dir.path(), &work.canonicalize().unwrap().join("shop"), port);
     cfg.codex_home = Some(home);
     let _slot = Slot::take();
-    let s = Serving::start(Daemon::open(cfg).unwrap());
+    let s = Served::start(Daemon::open(cfg).unwrap());
     let agent = plain_agent();
     let import = || -> Value {
         let url = format!("http://{}/argus/api/import-history", s.addr);
@@ -3641,7 +3625,7 @@ fn a_background_session_from_before_its_label_leaves_the_holdout_arm() {
     // Served by a daemon that did not tell background requests apart: a
     // held-out session without a label and without a pack.
     {
-        let first = Serving::start(Daemon::open(cfg.clone()).unwrap());
+        let first = Served::start(Daemon::open(cfg.clone()).unwrap());
         let settings = json!({ "holdout_share": 1.0 }).to_string();
         let response = agent
             .post(format!("http://{}/argus/api/settings", first.addr))
@@ -3654,7 +3638,7 @@ fn a_background_session_from_before_its_label_leaves_the_holdout_arm() {
         assert_eq!(session_row(&status, "old-guard")["mode"], "proxy-holdout");
     }
     // After the restart its next request is the reviewer's.
-    let second = Serving::start(Daemon::open(cfg).unwrap());
+    let second = Served::start(Daemon::open(cfg).unwrap());
     body["input"].as_array_mut().unwrap().push(user("and this one"));
     body["model"] = json!("codex-auto-review");
     send_to(&agent, second.addr, &body);
@@ -4049,7 +4033,7 @@ fn an_applied_effort_holds_after_a_restart() {
 
     let _slot = Slot::take();
     {
-        let first = Serving::start(Daemon::open(cfg.clone()).unwrap());
+        let first = Served::start(Daemon::open(cfg.clone()).unwrap());
         let post = |path: &str, v: &Value| {
             let response = agent
                 .post(format!("http://{}{path}", first.addr))
@@ -4074,7 +4058,7 @@ fn an_applied_effort_holds_after_a_restart() {
         serde_json::from_str(&std::fs::read_to_string(dir.path().join("data/daemon.json")).unwrap()).unwrap();
     state["settings"]["router_apply"] = json!("off");
     std::fs::write(dir.path().join("data/daemon.json"), state.to_string()).unwrap();
-    let second = Serving::start(Daemon::open(cfg).unwrap());
+    let second = Served::start(Daemon::open(cfg).unwrap());
     body["input"].as_array_mut().unwrap().push(user("ok, do it"));
     send_to(&agent, second.addr, &body);
     assert_eq!(effort_of_last(), "low", "the same effort for the whole conversation");
@@ -4238,7 +4222,7 @@ fn an_applied_effort_holds_after_a_restart_before_any_usage() {
     };
     let _slot = Slot::take();
     {
-        let first = Serving::start(Daemon::open(cfg.clone()).unwrap());
+        let first = Served::start(Daemon::open(cfg.clone()).unwrap());
         let post = |path: &str, v: &Value| {
             let response = agent
                 .post(format!("http://{}{path}", first.addr))
@@ -4261,7 +4245,7 @@ fn an_applied_effort_holds_after_a_restart_before_any_usage() {
         serde_json::from_str(&std::fs::read_to_string(dir.path().join("data/daemon.json")).unwrap()).unwrap();
     state["settings"]["router_apply"] = json!("off");
     std::fs::write(dir.path().join("data/daemon.json"), state.to_string()).unwrap();
-    let second = Serving::start(Daemon::open(cfg).unwrap());
+    let second = Served::start(Daemon::open(cfg).unwrap());
     body["input"].as_array_mut().unwrap().push(user("ok, do it"));
     send_to(&agent, second.addr, &body);
     assert_eq!(effort_of_last(), "low", "the same effort for the whole conversation");
@@ -4422,7 +4406,7 @@ fn a_restored_session_of_the_reviewers_prompt_with_packs_becomes_background_and_
     // A version that did not tell the reviewer's requests apart gave its
     // conversation a pack.
     let first = {
-        let first = Serving::start(Daemon::open(cfg.clone()).unwrap());
+        let first = Served::start(Daemon::open(cfg.clone()).unwrap());
         let response = agent
             .post(format!("http://{}/argus/api/repos", first.addr))
             .header("content-type", "application/json")
@@ -4460,7 +4444,7 @@ fn a_restored_session_of_the_reviewers_prompt_with_packs_becomes_background_and_
         rec.task = kept(&format!("{}\n\nThe transcript.", argus_usage::GUARDIAN_PROMPT));
         store.put_usage(&rec).unwrap();
     }
-    let second = Serving::start(Daemon::open(cfg).unwrap());
+    let second = Served::start(Daemon::open(cfg).unwrap());
     let deadline = Instant::now() + Duration::from_secs(60);
     while status_of(&agent, second.addr)["repos"][0]["state"] != "ready" {
         assert!(Instant::now() < deadline, "repository not ready");
@@ -4546,7 +4530,7 @@ fn the_next_request_while_the_folder_is_indexed_again(task: Option<&str>) -> (Ve
         sent["input"].as_array().unwrap().clone()
     };
     {
-        let first = Serving::start(Daemon::open(cfg.clone()).unwrap());
+        let first = Served::start(Daemon::open(cfg.clone()).unwrap());
         let response = agent
             .post(format!("http://{}/argus/api/repos", first.addr))
             .header("content-type", "application/json")
@@ -4576,7 +4560,7 @@ fn the_next_request_while_the_folder_is_indexed_again(task: Option<&str>) -> (Ve
         store.put_usage(&rec).unwrap();
     }
     // The folder is in daemon.json: the restarted daemon indexes it again.
-    let second = Serving::start(Daemon::open(cfg).unwrap());
+    let second = Served::start(Daemon::open(cfg).unwrap());
     assert_eq!(
         status_of(&agent, second.addr)["repos"][0]["state"],
         "indexing",
@@ -5332,7 +5316,7 @@ fn folders_inside_codex_home_are_codexs_own_except_its_worktrees() {
     let mut cfg = config(dir.path(), &work.join("shop"), port);
     cfg.codex_home = Some(home);
     let _slot = Slot::take();
-    let s = Serving::start(Daemon::open(cfg).unwrap());
+    let s = Served::start(Daemon::open(cfg).unwrap());
     let post = |path: &Path| {
         let request = ureq::http::Request::builder()
             .method("POST")
@@ -5379,7 +5363,7 @@ fn a_saved_codex_memory_folder_is_left_out_when_the_daemon_starts() {
     let mut cfg = config(dir.path(), &work.join("shop"), port);
     cfg.codex_home = Some(home);
     let _slot = Slot::take();
-    let s = Serving::start(Daemon::open(cfg).unwrap());
+    let s = Served::start(Daemon::open(cfg).unwrap());
     let status = status_of(&plain_agent(), s.addr);
     let roots: Vec<&str> = status["repos"]
         .as_array()
@@ -5872,7 +5856,7 @@ fn the_configuration_column_names_only_keys_codex_reads() {
     let mut cfg = config(dir.path(), &work.canonicalize().unwrap().join("shop"), port);
     cfg.codex_home = Some(home);
     let _slot = Slot::take();
-    let s = Serving::start(Daemon::open(cfg).unwrap());
+    let s = Served::start(Daemon::open(cfg).unwrap());
     let agent = plain_agent();
     let function = |name: &str| json!({ "type": "function", "name": name, "description": "d", "parameters": { "type": "object" } });
     let namespace = |name: &str, tools: &[&str]| json!({ "type": "namespace", "name": name, "description": "d", "tools": tools.iter().map(|t| function(t)).collect::<Vec<_>>() });
@@ -6014,7 +5998,7 @@ fn what_argus_wrap_shortened_is_counted_once_and_stays_after_a_restart() {
     let _slot = Slot::take();
     // What a conversation starts with counts as another one's. A rule shortens it.
     let by_rules = {
-        let first = Serving::start(Daemon::open(cfg.clone()).unwrap());
+        let first = Served::start(Daemon::open(cfg.clone()).unwrap());
         send_to(&agent, first.addr, &body);
         let saved = status_of(&agent, first.addr)["saved"].clone();
         saved["tokens_before"].as_i64().unwrap() - saved["tokens_after"].as_i64().unwrap()
@@ -6051,7 +6035,7 @@ fn what_argus_wrap_shortened_is_counted_once_and_stays_after_a_restart() {
     let removed = 6_567 + (10_000 - printed);
     let wanted = json!({ "commands": 3, "tokens_before": shown + removed, "tokens_after": shown, "opened": 1 });
     for (at, again) in ["thanks", "thanks again", "and again"].into_iter().enumerate() {
-        let next = Serving::start(Daemon::open(cfg.clone()).unwrap());
+        let next = Served::start(Daemon::open(cfg.clone()).unwrap());
         send_to(&agent, next.addr, &body);
         body["input"].as_array_mut().unwrap().push(user(again));
         send_to(&agent, next.addr, &body);
@@ -6082,7 +6066,7 @@ fn what_argus_wrap_kept_out_of_held_out_conversations_is_in_the_total_too() {
     cfg.codex_home = Some(dir.path().join("codex"));
     let agent = plain_agent();
     let _slot = Slot::take();
-    let s = Serving::start(Daemon::open(cfg).unwrap());
+    let s = Served::start(Daemon::open(cfg).unwrap());
     let response = agent
         .post(format!("http://{}/argus/api/settings", s.addr))
         .header("content-type", "application/json")
@@ -6226,7 +6210,7 @@ fn the_compaction_estimate_endpoint_is_a_get_that_changes_nothing_and_is_cached_
     let mut cfg = config(dir.path(), &work.canonicalize().unwrap().join("shop"), port);
     cfg.codex_home = Some(home.clone());
     let _slot = Slot::take();
-    let s = Serving::start(Daemon::open(cfg).unwrap());
+    let s = Served::start(Daemon::open(cfg).unwrap());
     let agent = plain_agent();
     let get = || -> Value {
         serde_json::from_slice(
@@ -6289,7 +6273,7 @@ fn the_trim_estimate_endpoint_is_a_get_that_lists_the_policies_and_writes_nothin
     let mut cfg = config(dir.path(), &work.canonicalize().unwrap().join("shop"), port);
     cfg.codex_home = Some(home.clone());
     let _slot = Slot::take();
-    let s = Serving::start(Daemon::open(cfg).unwrap());
+    let s = Served::start(Daemon::open(cfg).unwrap());
     let agent = plain_agent();
     let v: Value = serde_json::from_slice(
         &agent
@@ -6823,7 +6807,7 @@ impl Running {
         } = self;
         drop(serving);
         between(&Store::open(&cfg.data_dir.join("usage.lbug")).unwrap());
-        let serving = Serving::start(Daemon::open(cfg.clone()).unwrap());
+        let serving = Served::start(Daemon::open(cfg.clone()).unwrap());
         Running {
             base: format!("http://{}", serving.addr),
             received,

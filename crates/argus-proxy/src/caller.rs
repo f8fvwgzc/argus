@@ -30,7 +30,7 @@
 //! of the user. And a program can have launchd or another app start one for it, with
 //! `launchctl` or `open`: that one comes from there.
 
-use argus_core::process::output;
+use argus_core::process::output_alone;
 use std::net::SocketAddr;
 use std::process::Command;
 use std::time::Duration;
@@ -112,7 +112,7 @@ fn programs(peer: &SocketAddr) -> Vec<(u32, String)> {
     // `-b`: a network drive that does not answer must not hold it up.
     lsof.args(["-nPb", "-w", &format!("-iTCP:{}", peer.port()), "-Fpcn"]);
     // It ends with 1 when it finds nothing.
-    let listed = output(lsof, LIMIT).map(|out| out.stdout).unwrap_or_default();
+    let listed = output_alone(lsof, LIMIT).map(|out| out.stdout).unwrap_or_default();
     with_end(&listed, peer)
 }
 

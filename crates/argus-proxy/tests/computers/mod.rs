@@ -4,7 +4,7 @@
 
 #![allow(dead_code)] // No test needs all of it.
 
-use argus_proxy::server::{bind, Config, Daemon};
+use argus_proxy::server::{serve as serve_here, Config, Daemon, Serving};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -50,8 +50,8 @@ pub fn programs(scripts: &[(&str, &str)]) -> &'static Path {
 }
 
 pub fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
+    let mut git = Command::new("git");
+    git.arg("-C")
         .arg(dir)
         .args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -60,8 +60,13 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
         .env("GIT_AUTHOR_EMAIL", "dev@example.com")
         .env("GIT_COMMITTER_NAME", "Dev")
         .env("GIT_COMMITTER_EMAIL", "dev@example.com")
-        .output()
-        .unwrap();
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // As the daemon starts its programs: not while it looks at open files, which would cost
+    // this process a connection.
+    let git = argus_core::process::spawn(&mut git).unwrap();
+    let out = git.wait_with_output().unwrap();
     let error = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "git {args:?}: {error}");
     String::from_utf8_lossy(&out.stdout).trim().to_string()
@@ -113,8 +118,7 @@ pub struct Computer {
     pub repo: PathBuf,
     pub data: PathBuf,
     pub daemon: Arc<Daemon>,
-    pub server: Arc<tiny_http::Server>,
-    pub thread: Option<std::thread::JoinHandle<()>>,
+    pub serving: Serving,
     pub base: String,
     pub agent: ureq::Agent,
 }
@@ -123,10 +127,7 @@ impl Drop for Computer {
     fn drop(&mut self) {
         // The link is closed with the runs: its port is free for the next test.
         self.daemon.end_runs();
-        self.server.unblock();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.serving.end();
     }
 }
 
@@ -173,7 +174,13 @@ impl Computer {
     }
 
     pub fn get(&self, path: &str) -> Value {
-        let answer = self.agent.get(format!("{}{path}", self.base)).call();
+        let ask = || self.agent.get(format!("{}{path}", self.base)).call();
+        // macOS can take the connection while another program looks at open files (see
+        // `argus_core::process::spawn`). To read a second time does no harm.
+        let answer = ask().or_else(|e| match e {
+            ureq::Error::Io(_) => ask(),
+            other => Err(other),
+        });
         let (status, body) = read(answer.unwrap_or_else(|e| panic!("GET {path} at {}: {e}", self.base)));
         assert_eq!(status, 200, "GET {path}: {body}");
         body
@@ -257,15 +264,8 @@ impl Unserved {
         cfg.upstream_api = "http://127.0.0.1:9/v1".to_string();
         cfg.team = fast();
         let daemon = Daemon::open(cfg).unwrap();
-        let (server, addr) = bind(&daemon).unwrap();
-        let server = Arc::new(server);
-        let (listening, serving) = (server.clone(), daemon.clone());
-        let thread = std::thread::spawn(move || {
-            for request in listening.incoming_requests() {
-                let daemon = serving.clone();
-                std::thread::spawn(move || daemon.handle(request));
-            }
-        });
+        let serving = serve_here(&daemon).unwrap();
+        let addr = serving.address;
         let config = ureq::Agent::config_builder().http_status_as_error(false);
         let config = config.timeout_global(Some(Duration::from_secs(60))).build();
         Computer {
@@ -274,8 +274,7 @@ impl Unserved {
             root: self.root,
             repo: self.repo,
             daemon,
-            server,
-            thread: Some(thread),
+            serving,
             base: format!("http://{addr}/argus/api/"),
             agent: ureq::Agent::new_with_config(config),
         }
@@ -285,10 +284,7 @@ impl Unserved {
 /// End a computer's daemon and give back the folder it lived in.
 pub fn close(mut computer: Computer) -> tempfile::TempDir {
     computer.daemon.end_runs();
-    computer.server.unblock();
-    if let Some(thread) = computer.thread.take() {
-        let _ = thread.join();
-    }
+    computer.serving.end();
     let dir = std::mem::replace(&mut computer._dir, tempfile::tempdir().unwrap());
     // The database is let go when nothing holds the daemon any more.
     let daemon = computer.daemon.clone();
@@ -338,6 +334,16 @@ pub fn two_in_a_workspace(role: &str) -> (Computer, Computer, String) {
 /// The same with a computer that is there, whose user is called `bat_is`.
 pub fn joined(bat: Computer, bat_is: &str, role: &str) -> (Computer, Computer, String) {
     let saraa = Computer::new(Some(&bat.repo));
+    let id = join(&bat, &saraa, bat_is, role, &saraa.project());
+    (bat, saraa, id)
+}
+
+/// Saraa's computer joins without a project: it has no repository of the workspace.
+pub fn joined_without_code(bat: &Computer, saraa: &Computer) -> String {
+    join(bat, saraa, "Mac of Bat", "participant", "")
+}
+
+fn join(bat: &Computer, saraa: &Computer, bat_is: &str, role: &str, project: &str) -> String {
     bat.link_on(bat_is);
     saraa.link_on("Mac of Saraa");
 
@@ -363,7 +369,7 @@ pub fn joined(bat: Computer, bat_is: &str, role: &str) -> (Computer, Computer, S
 
     let asked = saraa.post(
         "team/join",
-        json!({ "link": link, "code": code, "name": "Saraa", "project_id": saraa.project() }),
+        json!({ "link": link, "code": code, "name": "Saraa", "project_id": project }),
     );
     assert_eq!(asked["join"]["state"], "waiting", "{asked}");
     // Nobody is a member before the admin's click.
@@ -394,5 +400,5 @@ pub fn joined(bat: Computer, bat_is: &str, role: &str) -> (Computer, Computer, S
         let ours = member(&saraa.get(&space), &bat.me());
         (theirs["state"] == "online" && ours["state"] == "online").then_some(())
     });
-    (bat, saraa, id)
+    id
 }

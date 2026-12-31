@@ -99,7 +99,7 @@ pub(crate) fn start(
     let terminal = codex.then(terminal::variables).flatten();
     let counted = start.thread.as_deref().map(|thread| host.counted(thread));
     let (mut child, sender, messages) = slot.launch(&task.dir, || {
-        let child = start.command(terminal.as_ref()).spawn();
+        let child = argus_core::process::spawn(&mut start.command(terminal.as_ref()));
         let child = child.with_context(|| format!("{name} could not be started"))?;
         let (sender, messages) = channel();
         Ok(((child, sender.clone(), messages), Stopper::Process(sender)))
@@ -375,7 +375,7 @@ pub(crate) fn start_apart(start: Start, variables: &Variables) -> Result<(Quiet,
 
 fn launch(start: Start, terminal: Option<&Variables>, passes_on: bool) -> Result<(Quiet, Sender<Message>)> {
     let name = start.pick.provider.name();
-    let child = start.command(terminal).spawn();
+    let child = argus_core::process::spawn(&mut start.command(terminal));
     let mut child = child.with_context(|| format!("{name} could not be started"))?;
     let (sender, messages) = channel();
     if let Some(mut stdin) = child.stdin.take() {

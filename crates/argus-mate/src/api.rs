@@ -90,6 +90,7 @@ impl Mate {
         let newest = newest.map_or(0, |space| space.last_seq);
         let view = host.view(workspace);
         let mut unsaid = Vec::new();
+        let picks = body.get("use").is_some();
         let stops = self.with(workspace, |life| {
             let rights = changed(&life.rights, body)?;
             if let Some(view) = view {
@@ -125,7 +126,10 @@ impl Mate {
         if stops {
             self.inner.stop(host, Some(workspace));
         }
-        self.inner.save_rights(host, workspace)?;
+        if picks {
+            self.inner.picked(workspace);
+        }
+        self.inner.save_rights(host, workspace, picks)?;
         match unsaid.is_empty() {
             true => Ok(()),
             false => self.inner.save(host, workspace, &unsaid),
@@ -219,6 +223,7 @@ impl Mate {
                 "kind": turn.kind.id(),
                 "branch": turn.branch,
                 "repos": turn.repos,
+                "there": turn.there,
                 "started_at": rfc3339(turn.at),
                 "asked_by": turn.asked_by,
             })
@@ -269,6 +274,7 @@ fn turn_json(turn: &Turn, now: i64) -> Value {
     out.insert("seconds".into(), json!((turn.ended.unwrap_or(now) - turn.at).max(0)));
     out.insert("asked_by".into(), json!(turn.asked_by));
     out.insert("branch".into(), json!(turn.branch));
+    out.insert("there".into(), json!(turn.there));
     out.insert("state".into(), json!(turn.state.id()));
     out.insert("tokens".into(), json!(turn.tokens));
     out.insert("files".into(), json!(turn.files));
@@ -312,7 +318,20 @@ fn changed(rights: &Rights, body: &Value) -> Result<Rights> {
 }
 
 impl crate::mate::Inner {
-    fn save_rights(&self, host: &dyn Host, workspace: &str) -> Result<()> {
+    /// The user chose a program in this workspace: it holds from now on wherever nothing was
+    /// chosen yet.
+    fn picked(&self, workspace: &str) {
+        let mut known = self.known();
+        let Some(life) = known.lives.get(workspace) else { return };
+        let pick = life.rights.pick.clone();
+        for life in known.lives.values_mut().filter(|life| !life.rights.chosen) {
+            life.rights.pick.clone_from(&pick);
+        }
+        known.last = Some(pick);
+    }
+
+    /// `picks`: the program is part of the choice.
+    fn save_rights(&self, host: &dyn Host, workspace: &str, picks: bool) -> Result<()> {
         let _one = self.write();
         let now = host.now();
         let records = {
@@ -320,10 +339,14 @@ impl crate::mate::Inner {
             let Some(life) = known.lives.get(workspace) else {
                 return Ok(());
             };
-            [
+            let mut records = vec![
                 records::of_rights(&life.owner, &life.rights, now)?,
                 records::of_talk(&life.owner, &life.talk, now)?,
-            ]
+            ];
+            if let Some(last) = known.last.as_ref().filter(|_| picks) {
+                records.push(records::of_last(last, now)?);
+            }
+            records
         };
         host.store().put_records(&records)
     }

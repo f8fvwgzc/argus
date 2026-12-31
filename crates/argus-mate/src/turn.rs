@@ -8,7 +8,7 @@ use crate::answer::{self, Known as Folder};
 use crate::ending::{self, Ending, Wish};
 use crate::host::{
     BlockAsk, Copied, End, Host, Level, NoWork, NotReady, Place, Post, PostRefs, PullAsk, Ran, Ready, Repo, Run, Sent,
-    View, Work, WorkRef,
+    ThereAsk, View, Work, WorkRef, WorkThere,
 };
 use crate::mate::{posts_after, Inner, AGAIN};
 use crate::prompt::{self, Who};
@@ -99,6 +99,14 @@ impl Drop for Copies<'_> {
             self.host.end_work(self.turn, "", false);
         }
     }
+}
+
+/// Where the code of a turn is.
+#[derive(Clone, Copy)]
+enum Ground<'a> {
+    /// In the folders of this computer: no copies for a turn without a branch.
+    Here(Option<&'a Work>),
+    There(&'a WorkThere),
 }
 
 /// What the program was given and what it gave.
@@ -195,14 +203,15 @@ impl Inner {
     /// that `settles` a conflict has none: its branch waits.
     fn wait(&self, host: &dyn Host, workspace: &str, id: &str, settles: Option<&str>, code: Code, why: Option<String>) {
         // What only the user can clear away is not looked at every few seconds.
-        let wait = if code.is_lasting() { 3 * AGAIN } else { AGAIN };
+        let is_of_user = code.is_lasting() && !code.is_of_core();
+        let wait = if is_of_user { 3 * AGAIN } else { AGAIN };
         let later = host.now() + wait;
         if let Some(branch) = settles {
             let mut known = self.known();
             if let Some(life) = known.lives.get_mut(workspace) {
                 let (at, tries) = life.settle_later.entry(branch.to_string()).or_default();
                 *at = later;
-                *tries += u32::from(code != Code::Next);
+                *tries += u32::from(code != Code::Next && !code.is_of_core());
                 // Something is in the way in the agent's folder. It is for the user then: else
                 // everybody would wait for an agent that waits itself.
                 if *tries >= SETTLE_TRIES {
@@ -303,12 +312,13 @@ impl Inner {
         let _ = self.save(host, workspace, &[ended]);
         self.post(host, workspace, id);
         if let Some(changes) = done.early {
-            let branch = {
+            let (branch, there) = {
                 let mut known = self.known();
-                let life = known.lives.get_mut(workspace);
-                life.and_then(|life| life.turn(id).and_then(|turn| turn.branch.clone()))
+                let turn = known.lives.get_mut(workspace).and_then(|life| life.turn(id));
+                let of = |turn: &mut Turn| (turn.branch.clone(), turn.there.as_ref().map(|at| at.member.clone()));
+                turn.map(of).unwrap_or_default()
             };
-            host.ended_early(workspace, branch.as_deref(), changes);
+            host.ended_early(workspace, branch.as_deref(), changes, there.as_deref());
         }
     }
 
@@ -453,8 +463,10 @@ fn go_on(talk: &mut Talk, turn: &str, posts: Vec<Waiting>, branch: &str, repos: 
             ..waiting
         });
     }
-    // Claude Code finds a conversation only in the folder where it began.
-    if talk.threads.get("").is_some_and(|thread| thread.program == "codex") {
+    // Claude Code finds a conversation only in the folder where it began. Turns at another
+    // computer have the same one, whatever their branch is.
+    let moves = |thread: &Thread| thread.program == "codex" || !thread.there.is_empty();
+    if talk.threads.get("").is_some_and(moves) {
         if let Some(thread) = talk.threads.remove("") {
             talk.threads.insert(branch.to_string(), thread);
         }
@@ -471,9 +483,12 @@ impl Doing<'_> {
             Some(Ok(ready.clone())),
             self.host.now(),
         );
+        if self.turn.there.is_some() {
+            return self.go_there(&ready);
+        }
         let id = self.turn.id.clone();
         let Some(branch) = self.turn.branch.clone() else {
-            let told = self.ask(&ready, None)?;
+            let told = self.ask(&ready, Ground::Here(None))?;
             return Ok(self.answered(told));
         };
         let begun = self
@@ -481,18 +496,7 @@ impl Doing<'_> {
             .begin_work(&id, self.workspace, &branch, &self.turn.repos, self.turn.kind.writes());
         let work = match begun {
             Ok(work) => work,
-            Err(NoWork::Failed(why)) => {
-                return Ok(Done {
-                    state: State::Failed,
-                    why: Some(why),
-                    early: Some(false),
-                    ..Done::default()
-                })
-            }
-            Err(NoWork::Busy) => return Err(self.not_now(Code::Next)),
-            Err(NoWork::Held) => return Err(self.not_now(Code::Held)),
-            Err(NoWork::Conflict) => return Err(self.not_now(Code::Conflict)),
-            Err(NoWork::Closed) => return Err(self.not_now(Code::Closed)),
+            Err(no) => return self.no_work(no),
         };
         let copies = Copies {
             host: self.host,
@@ -501,23 +505,12 @@ impl Doing<'_> {
         };
         // A conflict that came a moment ago goes first, in a turn of its own. And one that
         // somebody settled a moment ago needs none.
-        let has_conflict = work.copies.iter().any(|copy| !copy.conflict.is_empty());
-        let fits = match self.turn.kind {
-            Kind::Talk => true,
-            Kind::Work => !has_conflict,
-            Kind::Settle => has_conflict,
-        };
-        if !fits {
-            // A conflict that is not in its folder any more is no failed try: whoever puts the
-            // branch together says in a moment that the changes fit.
-            let code = if has_conflict { Code::Conflict } else { Code::Next };
-            return Err(self.not_now(code));
-        }
+        self.fits(work.copies.iter().any(|copy| !copy.conflict.is_empty()))?;
         let paths = work.copies.iter().map(|copy| copy.path.clone()).collect();
         self.inner.works_in(&id, paths);
-        let told = self.ask(&ready, Some(&work))?;
+        let told = self.ask(&ready, Ground::Here(Some(&work)))?;
         match self.turn.kind.writes() {
-            true => Ok(self.worked(told, &work, copies)),
+            true => Ok(self.worked(told, Some(&work), copies)),
             false => {
                 copies.end("", false);
                 Ok(self.answered(told))
@@ -525,14 +518,96 @@ impl Doing<'_> {
         }
     }
 
+    /// The same at the member who has the repositories. There is work to begin and to end also
+    /// where no branch is: without it no tool answers.
+    fn go_there(&self, ready: &Ready) -> Result<Done, Not> {
+        let writes = self.turn.kind.writes();
+        let ask = ThereAsk {
+            branch: self.turn.branch.clone(),
+            repos: self.turn.repos.clone(),
+            write: writes,
+            seconds: self.turn.kind.seconds(),
+        };
+        let work = match self.host.begin_there(&self.turn.id, self.workspace, &ask) {
+            Ok(work) => work,
+            Err(no) => return self.no_work(no),
+        };
+        let copies = Copies {
+            host: self.host,
+            turn: &self.turn.id,
+            ended: false,
+        };
+        self.fits(work.places.iter().any(|place| !place.conflict.is_empty()))?;
+        let told = self.ask(ready, Ground::There(&work))?;
+        if writes {
+            return Ok(self.worked(told, None, copies));
+        }
+        copies.end("", false);
+        Ok(self.answered(told))
+    }
+
+    /// Whether what is in its folders is for a turn of this kind.
+    fn fits(&self, has_conflict: bool) -> Result<(), Not> {
+        let fits = match self.turn.kind {
+            Kind::Talk => true,
+            Kind::Work => !has_conflict,
+            Kind::Settle => has_conflict,
+        };
+        // A conflict that is not in its folder any more is no failed try: whoever puts the
+        // branch together says in a moment that the changes fit.
+        let code = if has_conflict { Code::Conflict } else { Code::Next };
+        fits.then_some(()).ok_or_else(|| self.not_now(code))
+    }
+
+    /// The folders of the turn cannot be had: its posts wait again, or it is over.
+    fn no_work(&self, no: NoWork) -> Result<Done, Not> {
+        let code = match no {
+            NoWork::Busy => Code::Next,
+            NoWork::Held => Code::Held,
+            NoWork::Conflict => Code::Conflict,
+            NoWork::Closed => Code::Closed,
+            NoWork::NotOpen => Code::CoreClosed,
+            NoWork::Away => Code::CoreAway,
+            NoWork::Old => Code::CoreOld,
+            NoWork::Failed(why) => {
+                return Ok(Done {
+                    state: State::Failed,
+                    why: Some(why),
+                    early: Some(false),
+                    ..Done::default()
+                })
+            }
+            NoWork::Stopped => {
+                return Ok(Done {
+                    state: State::Stopped,
+                    why: Some(words::core_stopped(self.core())),
+                    early: Some(false),
+                    ..Done::default()
+                })
+            }
+        };
+        Err(self.not_now(code))
+    }
+
+    /// The name of the member at whose computer it works; empty for this one.
+    fn core(&self) -> &str {
+        self.turn.there.as_ref().map_or("", |core| core.name.as_str())
+    }
+
     /// The copies cannot be had now: the posts wait again.
     fn not_now(&self, code: Code) -> Not {
         let branch = self.turn.branch.as_deref().and_then(|id| self.view.branch(id));
         let name = branch.map_or("", |branch| branch.name.as_str());
+        let (is_there, core) = (self.turn.there.is_some(), self.core());
         let why = match code {
+            Code::Held if is_there => words::core_held(name, core),
             Code::Held => words::held(name),
             Code::Conflict => words::conflict(name),
             Code::Closed => words::CLOSED.to_string(),
+            Code::CoreClosed => words::core_closed(core),
+            Code::CoreAway => words::core_away(core),
+            Code::CoreOld => words::core_old(core),
+            _ if is_there => words::core_busy(core),
             _ => words::NO_PLACE.to_string(),
         };
         Not::Now { code, why: Some(why) }
@@ -566,14 +641,10 @@ impl Doing<'_> {
             project.map_or_else(String::new, |project| self.host.graph(project, &question))
         };
         let in_branch = self.turn.repos.first().and_then(|id| self.view.repo(id));
-        let words: Vec<String> = question
-            .split(|c: char| !(c.is_alphanumeric() || "-_.".contains(c)))
-            .map(|word| word.trim_matches('.').to_lowercase())
-            .collect();
         let named = || {
-            here.iter()
-                .copied()
-                .find(|repo| words.contains(&repo.name.to_lowercase()))
+            queue::named(&self.view, &question)
+                .into_iter()
+                .find(|repo| repo.is_here())
         };
         if let Some(repo) = in_branch.or_else(named) {
             return (Some(repo), ask(repo));
@@ -588,8 +659,16 @@ impl Doing<'_> {
         most.map_or((None, String::new()), |(repo, text)| (Some(repo), text))
     }
 
-    /// The empty folder of the turns that only read: the program runs there, and not in a
-    /// folder of the user's.
+    /// The repository a turn at another computer looks into first: the one the posts name, else
+    /// the first.
+    fn looks_into(&self) -> Option<&Repo> {
+        let its = |repo: &&Repo| self.turn.repos.contains(&repo.id);
+        let named = queue::named(&self.view, &self.question()).into_iter().find(its);
+        named.or_else(|| self.turn.repos.first().and_then(|id| self.view.repo(id)))
+    }
+
+    /// The empty folder of the turns that change nothing on this computer: the program runs
+    /// there, and not in a folder of the user's.
     fn empty_folder(&self) -> std::io::Result<PathBuf> {
         let name: String = self
             .workspace
@@ -608,7 +687,7 @@ impl Doing<'_> {
     }
 
     /// Run the program: once, or again with a new conversation when the old one is gone.
-    fn ask(&self, ready: &Ready, work: Option<&Work>) -> Result<Told, Not> {
+    fn ask(&self, ready: &Ready, ground: Ground) -> Result<Told, Not> {
         let failed = |why: &str| Told {
             ran: Ran {
                 end: End::NotStarted,
@@ -619,7 +698,12 @@ impl Doing<'_> {
             repo: None,
         };
         let kind = self.turn.kind;
+        let (work, there) = match ground {
+            Ground::Here(work) => (work, None),
+            Ground::There(work) => (None, Some(work)),
+        };
         let copies: &[Copied] = work.map_or(&[], |work| &work.copies);
+        let places = there.map_or(&[][..], |work| &work.places);
         let copied: Vec<Place> = copies
             .iter()
             .map(|copy| Place {
@@ -628,7 +712,9 @@ impl Doing<'_> {
             })
             .collect();
         let of_copy = |repo: &&Repo| !copies.iter().any(|copy| copy.repo == repo.id);
-        let others = self.view.repos.iter().filter(|repo| repo.is_here()).filter(of_copy);
+        // A turn at another computer has nothing of this one.
+        let is_read = |repo: &&Repo| there.is_none() && repo.is_here();
+        let others = self.view.repos.iter().filter(is_read).filter(of_copy);
         let mut read: Vec<Place> = others.filter_map(Self::place).collect();
         let write = match kind.writes() {
             true => copied,
@@ -637,30 +723,31 @@ impl Doing<'_> {
                 Vec::new()
             }
         };
+        let writes_here = kind.writes() && there.is_none();
         let folder = match copies.first() {
-            Some(copy) if kind.writes() => copy.path.clone(),
-            None if kind.writes() => return Ok(failed("The folder of the branch could not be made.")),
+            Some(copy) if writes_here => copy.path.clone(),
+            None if writes_here => return Ok(failed("The folder of the branch could not be made.")),
             _ => match self.empty_folder() {
                 Ok(folder) => folder,
                 Err(_) => return Ok(failed("The folder for its run could not be made.")),
             },
         };
         let (repo, graph) = match kind {
+            _ if there.is_some() => (self.looks_into(), String::new()),
             Kind::Settle => (self.turn.repos.first().and_then(|id| self.view.repo(id)), String::new()),
             _ => self.knows(copies),
         };
         let text_kind = match kind {
             Kind::Talk => prompt::Kind::Talk,
             Kind::Work => prompt::Kind::Work {
-                moved: copies.iter().any(|copy| copy.moved),
-                cut: work.is_some_and(|work| work.cut),
+                moved: copies.iter().any(|copy| copy.moved) || places.iter().any(|place| place.moved),
+                cut: work.is_some_and(|work| work.cut) || there.is_some_and(|work| work.cut),
             },
             Kind::Settle => prompt::Kind::Settle,
         };
-        let settle = copies.iter().flat_map(|copy| {
-            let files = copy.conflict.iter();
-            files.map(|file| (copy.repo.clone(), file.clone()))
-        });
+        let conflicts = copies.iter().map(|copy| (&copy.repo, &copy.conflict));
+        let conflicts = conflicts.chain(places.iter().map(|place| (&place.repo, &place.conflict)));
+        let settle = conflicts.flat_map(|(repo, files)| files.iter().map(|file| (repo.clone(), file.clone())));
         let mut ask = BlockAsk {
             workspace: self.workspace.to_string(),
             since: None,
@@ -669,13 +756,18 @@ impl Doing<'_> {
             read,
             write,
             settle: settle.collect(),
+            there: there.map_or_else(Vec::new, |work| {
+                let places = work.places.iter();
+                places.map(|place| (work.name.clone(), place.clone())).collect()
+            }),
         };
+        let core = self.turn.there.as_ref().map_or("", |core| core.member.as_str());
         let who = Who {
             agent: &self.view.agent,
             user: &self.view.user,
         };
         let branch = self.turn.branch.as_deref();
-        let mut thread = queue::thread(&self.talk, branch, &ready.program, self.host.now());
+        let mut thread = queue::thread(&self.talk, branch, core, &ready.program, self.host.now());
         loop {
             let first = match kind {
                 Kind::Talk => !thread.as_ref().is_some_and(|thread| thread.talked),
@@ -686,7 +778,17 @@ impl Doing<'_> {
             let Some(block) = self.host.block(&ask) else {
                 return Ok(failed("The workspace could not be read."));
             };
-            let text = prompt::text(text_kind, first, self.rights.level, self.rights.draft, who);
+            // Of several posts the newest that asks others too: one place is enough to be told.
+            let others = self.posts.iter().rev().find_map(|post| queue::place(&self.view, post));
+            let text = prompt::text(
+                text_kind,
+                there.is_some(),
+                first,
+                self.rights.level,
+                self.rights.draft,
+                who,
+                others,
+            );
             // The last moment at which nothing was sent to anybody.
             if self.inner.is_stopped(&self.turn.id) {
                 let mut told = failed("");
@@ -704,9 +806,10 @@ impl Doing<'_> {
                 workspace: self.workspace.to_string(),
                 pick: self.rights.pick.clone(),
                 folder: folder.clone(),
-                graph: repo.and_then(|repo| repo.root.clone()),
+                graph: repo.and_then(|repo| repo.root.clone()).filter(|_| there.is_none()),
                 read: paths(&ask.read),
                 write: paths(&ask.write),
+                there: there.is_some(),
                 thread: thread.as_ref().map(|thread| thread.id.clone()),
                 prompt: prompt::whole(&text, &graph, &block.text),
                 seconds: kind.seconds(),
@@ -739,6 +842,7 @@ impl Doing<'_> {
                 worked: before.worked || kind == Kind::Work,
                 ended: self.host.now(),
                 seq: block.seq,
+                there: core.to_string(),
             });
             return Ok(Told {
                 ran,
@@ -765,7 +869,11 @@ impl Doing<'_> {
             End::Stopped => (State::Stopped, words::no_answer(ran.why.as_deref().unwrap_or(""))),
             End::TimedOut => {
                 let minutes = self.turn.kind.seconds() / 60;
-                (State::Failed, words::too_long(minutes, changes))
+                let too_long = match self.turn.there {
+                    Some(_) => words::too_long_there,
+                    None => words::too_long,
+                };
+                (State::Failed, too_long(minutes, changes))
             }
             _ => (State::Failed, words::no_answer(ran.why.as_deref().unwrap_or(""))),
         };
@@ -877,31 +985,25 @@ impl Doing<'_> {
             let said = words::NOT_IN_DEFAULT.to_string();
             return Err((said, Some(words::default_branch(name))));
         }
-        let here = |id: &str| self.view.repo(id).filter(|repo| repo.is_here());
-        let mut away: Vec<String> = Vec::new();
-        let ids: Vec<String> = match (repos, open) {
-            (Some(names), _) => {
-                let mut ids = Vec::new();
-                for name in names {
-                    let repo = self.view.repos.iter().find(|repo| same(&repo.name, name));
-                    match repo.filter(|repo| repo.is_here()) {
-                        Some(repo) => ids.push(repo.id.clone()),
-                        None => away.push(name.clone()),
-                    }
-                }
-                ids
-            }
-            (None, Some(open)) => open.repos.iter().filter(|id| here(id).is_some()).cloned().collect(),
+        let of_name = |name: &String| self.view.repos.iter().find(|repo| same(&repo.name, name));
+        let asked: Vec<String> = match (repos, open) {
+            (Some(names), _) => names.iter().filter_map(of_name).map(|repo| repo.id.clone()).collect(),
+            (None, Some(open)) => open.repos.clone(),
             (None, None) => looked_into.into_iter().map(str::to_string).collect(),
         };
+        // Those that are here, or those at one other computer: a run has only one place.
+        let (ids, _) = queue::grounds(&self.view, &asked);
+        let is_left_out = |name: &&String| of_name(name).is_none_or(|repo| !ids.contains(&repo.id));
+        let away: Vec<String> = repos.unwrap_or(&[]).iter().filter(is_left_out).cloned().collect();
         if ids.is_empty() {
             let said = match away.is_empty() {
                 true => words::NO_REPOSITORY_THERE.to_string(),
                 false => words::away(&self.view.user, &away),
             };
-            let why = match away.is_empty() {
-                true => words::NO_REPOSITORY.to_string(),
-                false => words::not_connected(&away),
+            let why = match (queue::why_not_there(&self.view, &asked), away.is_empty()) {
+                (Some((_, why)), _) => why,
+                (None, true) => words::NO_REPOSITORY.to_string(),
+                (None, false) => words::not_connected(&away),
             };
             return Err((said, Some(why)));
         }
@@ -918,7 +1020,7 @@ impl Doing<'_> {
     }
 
     /// The end of a turn that could change files.
-    fn worked(&self, told: Told, work: &Work, copies: Copies) -> Done {
+    fn worked(&self, told: Told, work: Option<&Work>, copies: Copies) -> Done {
         let level = self.level_now();
         let answer = told.ran.answer.clone().filter(|_| told.ran.end == End::Answered);
         let answer = answer.filter(|_| level != Level::Off && !self.inner.is_stopped(&self.turn.id));
@@ -927,7 +1029,7 @@ impl Doing<'_> {
             let changes = left.iter().any(|sent| sent.files > 0);
             return self.without_answer(&told, changes);
         };
-        let (text, ending) = self.read(&answer, Some(work));
+        let (text, ending) = self.read(&answer, work);
         // The user can have taken the right to change code back while it ran.
         let well = level >= Level::Changes;
         let sent = copies.end(&self.message(text.as_deref()), well);
@@ -977,7 +1079,8 @@ impl Doing<'_> {
         if text.is_none() {
             why.push(words::HOLDS_KEY.to_string());
         }
-        if let (Some(Wish::Pull { title }), Kind::Work) = (&ending.wish, self.turn.kind) {
+        let is_there = self.turn.there.is_some();
+        if let (Some(Wish::Pull { title }), Kind::Work, false) = (&ending.wish, self.turn.kind, is_there) {
             self.pull(level, title, text.as_deref(), &mut done, &mut why);
         }
         done.why = Some(why.join(" ")).filter(|why| !why.is_empty());
@@ -998,6 +1101,7 @@ impl Doing<'_> {
         // The line that asks for it stands in the chat, so it says there too that there is none.
         let none = matches!(ending.wish, Some(Wish::Pull { .. })) && pulls.is_empty();
         let said = said.map(|said| match none {
+            true if is_there => format!("{said}\n\n{}", words::NO_PULL_THERE),
             true => format!("{said}\n\n{}", words::none_opened(&self.view.user)),
             false => said,
         });
@@ -1055,8 +1159,10 @@ impl Doing<'_> {
             why.push(words::NO_PULLS.to_string());
             return;
         }
+        // What an earlier turn changed at another computer cannot be pushed from this one.
+        let is_here = |id: &&String| self.view.repo(id).is_some_and(|repo| repo.is_here());
         let repos = match done.changed.is_empty() {
-            true => self.before.clone(),
+            true => self.before.iter().filter(is_here).cloned().collect(),
             false => done.changed.clone(),
         };
         let withhold = |text: &str| self.host.withhold(text);

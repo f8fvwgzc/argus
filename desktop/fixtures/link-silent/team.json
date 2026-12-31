@@ -1,0 +1,58 @@
+{
+  "now": "2026-12-29T10:45:00Z",
+  "on": true,
+  "port": 8788,
+  "address": "192.168.1.27",
+  "addresses": [
+    {
+      "ip": "192.168.1.27",
+      "name": "en0",
+      "kind": "lan"
+    }
+  ],
+  "suggested_name": "Bat",
+  "device_name": "Mac of Bat",
+  "fingerprint": "5d17c0be94a2386f71e5d3084bc9a6f2e80d47b1365c92fa0e8b7d4163c5f29a",
+  "listening": true,
+  "error": null,
+  "moved": null,
+  "warnings": [],
+  "knocked": null,
+  "workspaces": [],
+  "joins": [],
+  "joining": [
+    {
+      "id": "g_5",
+      "workspace_name": "docs",
+      "project_id": "",
+      "host": "192.168.1.44:8788",
+      "state": "refused",
+      "reached": true,
+      "why": null,
+      "hint": null,
+      "can_stop": false
+    },
+    {
+      "id": "g_6",
+      "workspace_name": "pay-demo",
+      "project_id": "",
+      "host": "192.168.1.31:8788",
+      "state": "waiting",
+      "reached": true,
+      "why": null,
+      "hint": null,
+      "can_stop": true
+    },
+    {
+      "id": "g_7",
+      "workspace_name": "cart-demo",
+      "project_id": "",
+      "host": "192.168.1.20:8788",
+      "state": "waiting",
+      "reached": false,
+      "why": null,
+      "hint": "192.168.1.20 does not answer. Look at that computer: macOS may ask there whether Argus may use the network. Click Allow. Is Argus open there, and is the invite still open? A firewall on that computer can stop it too. It also works the other way round: make the workspace on this computer and invite that one.",
+      "can_stop": true
+    }
+  ]
+}

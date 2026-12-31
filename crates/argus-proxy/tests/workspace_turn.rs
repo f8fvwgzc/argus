@@ -2,7 +2,7 @@
 //! its request goes to the model as it was written, its graph tools know every folder of the
 //! turn, and the memory of this computer stays closed to it.
 
-use argus_proxy::server::{bind, Config, Daemon};
+use argus_proxy::server::{serve as serve_here, Config, Daemon, Serving};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -12,7 +12,7 @@ struct Desk {
     _dir: tempfile::TempDir,
     root: PathBuf,
     daemon: Arc<Daemon>,
-    server: Arc<tiny_http::Server>,
+    serving: Serving,
     address: String,
     /// What the provider was sent.
     received: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -22,7 +22,7 @@ struct Desk {
 impl Drop for Desk {
     fn drop(&mut self) {
         self.daemon.end_runs();
-        self.server.unblock();
+        self.serving.end();
     }
 }
 
@@ -60,22 +60,15 @@ impl Desk {
         cfg.upstream_api = upstream;
         cfg.workspaces = vec![root.join("work")];
         let daemon = Daemon::open(cfg).unwrap();
-        let (server, address) = bind(&daemon).unwrap();
-        let server = Arc::new(server);
-        let (serving, listening) = (daemon.clone(), server.clone());
-        std::thread::spawn(move || {
-            for request in listening.incoming_requests() {
-                let daemon = serving.clone();
-                std::thread::spawn(move || daemon.handle(request));
-            }
-        });
+        let serving = serve_here(&daemon).unwrap();
+        let address = serving.address;
         let config = ureq::Agent::config_builder().http_status_as_error(false);
         let config = config.timeout_global(Some(Duration::from_secs(60))).build();
         let desk = Desk {
             _dir: dir,
             root,
             daemon,
-            server,
+            serving,
             address: format!("http://{address}"),
             received,
             agent: ureq::Agent::new_with_config(config),

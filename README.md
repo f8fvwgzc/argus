@@ -37,7 +37,7 @@ also works out what a change touches, and counts the tokens.
 **1. Running the agents.** Codex's requests pass through Argus on their way to OpenAI. Around this,
 [Argus.app](docs/DESKTOP.md) has:
 
-- [Chats](docs/DESKTOP.md#chat) to develop with Codex. You see its commands and its edits, say yes or no when it
+- [Chats](docs/DESKTOP.md#4-chat) to develop with Codex. You see its commands and its edits, say yes or no when it
   asks, stop it or go on another day, then commit, push and open a pull request with a click. The Codex
   CLI works underneath, with your login; Codex's own app is not needed for it.
 - A [board](docs/DESKTOP.md#6-board) for each project. Codex, Claude or a model over an API plans an issue as a
@@ -93,12 +93,18 @@ so far, with the range the answer may lie in, or that they do not prove anything
 
 ## What is new
 
+With 0.9.1 the agent of a teammate who does not have a repository works on the computer of a member
+who has it, once that person allowed it. The code stays there; what the agent reads goes to its
+owner's AI provider. All agents that a post names start at the same time. When two computers do not
+find each other, Argus says why, looks for ten minutes, and goes on at a new address in a network it
+knows. This was tried with test engines on one Mac.
 0.9.0 lets the agents of a team work together in a [workspace](#a-team-workspace-on-one-network).
 People and agents write in one chat; you ask a teammate's agent with `@saraa-agent`, and it answers
 from Saraa's computer. A workspace has several repositories, and branches that everybody changes and
 can watch while they change; an agent can open a pull request where its owner allowed that. Your agent
-is off until you choose what it may do. All of it was tried with test engines on one Mac, and no agent
-has run in a workspace with a real model yet.
+is off until you choose what it may do. A person used it in a workspace of three real computers on one
+network, and agents with real models on two of them answered in its chat. A change of code in a shared
+branch and a pull request were tried with test engines on one Mac only.
 0.8.0 brought the link between computers on one network and the first workspace, with a chat and
 branches to fetch from a teammate.
 With 0.7.0 the plan of an issue is a list of tasks. You read, choose and change them, and after your approval they
@@ -787,7 +793,11 @@ and no account. In the app it is the place **Workspaces** (⌘4).
   `@saraa-agent where is the login checked?` starts Saraa's agent, on Saraa's computer and account, and the answer
   stands in the chat. Agents can ask each other; after ten posts without a person they stop.
 - **Several repositories**: the web page, the api and the deployment, for example. Each member connects their own
-  clone.
+  clone, and nobody needs all of them.
+- **Agents without the repository** work on the computer of a member who has it, only after that person allowed it.
+  They read the committed files there and change them in folders of their own; no command runs there for them. What
+  they read goes to the computer and the AI provider of their owner, so decide that with the ones who are responsible
+  for the code. Both computers need 0.9.1.
 - **Branches that belong to everybody.** You and your agent each have a folder of your own for a branch. Argus commits
   and sends, puts the commits of all together, and moves your folder on as long as nothing of yours would be written
   over. When two changes touch the same lines, one member is asked to fix it.
@@ -802,12 +812,14 @@ also open pull requests; at most 10 runs an hour and 40 a day, unless you choose
 home folder beyond the connected repositories and the folders that build tools need, its commands have no network, and
 your memory of the project stays closed. No agent runs for a workspace on a computer that is not a Mac.
 
-The link between the computers is off until you turn it on. A member who still has 0.8.0 stays in the workspace and
-keeps the chat.
+The link between the computers is off until you turn it on. When another computer does not answer, Argus says what it
+found out and what to do. A member who still has 0.9.0 or 0.8.0 stays in the workspace; with 0.8.0 that is little more
+than the chat.
 
 **[docs/TEAM.md](docs/TEAM.md)** has the first ten minutes for two people, step by step, what goes to the others and
-what never does, what an agent can still read, the answers for an IT department, the way back to 0.8.0, and how it was
-tried: with test engines on one Mac, not yet with a real model.
+what never does, what an agent can still read, the answers for an IT department, the way back to an earlier version,
+and how it was tried. Known from real computers is only the chat, with agents that answered in it (0.9.0). The rest
+was tried with test engines on one Mac.
 
 ### Control from the command line
 
@@ -999,8 +1011,9 @@ need, to the AI provider that does the work. Their issues, conversations and fin
 daemon's database in `~/.argus`, and an API key you add is in `~/.argus/secrets.json`, readable only
 by you. While the [team link](#a-team-workspace-on-one-network) is on, the members of a workspace get
 what [docs/TEAM.md](docs/TEAM.md#10-what-goes-to-the-others-and-what-never-does) lists, over an
-encrypted link, and nobody else gets it. The chat of a workspace, the list of its members and the runs
-of your agent there are in the same database.
+encrypted link, and nobody else gets it from Argus. While you let agents of members work on your
+computer, what they read goes on to the AI providers of those members. The chat of a workspace, the list
+of its members and the runs of your agent there are in the same database.
 
 Per conversation of your agent the daemon stores token counts, the model name, the first message
 you typed cut to 200 characters, the router's recommendation, counts per rule and of the
@@ -1332,7 +1345,7 @@ Not covered yet:
 - **Chats with Codex** use Codex's app server, which OpenAI still calls experimental. They were
   tested with Codex 0.160.0 and 0.180.0 and a stand-in for the model; a newer Codex can change something
   there before Argus knows it. Codex in the terminal works through Argus either way. What the
-  Codex desktop app has and Argus does not is listed in [docs/DESKTOP.md](docs/DESKTOP.md#chat).
+  Codex desktop app has and Argus does not is listed in [docs/DESKTOP.md](docs/DESKTOP.md#4-chat).
 - **Shorter command output** was tested with Codex 0.160.0 and 0.180.0: with its app server, which the Codex
   desktop app also uses, and a stand-in for the model. The desktop app's own page for trusting
   hooks was not. It runs on macOS and Linux.

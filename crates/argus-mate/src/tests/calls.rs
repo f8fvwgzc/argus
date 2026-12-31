@@ -58,7 +58,7 @@ fn the_agent_is_shown_as_the_app_expects_it() {
         "chosen": true, "level": "changes", "program": "codex", "label": "Codex", "use": null, "draft": true,
         "per_hour": 10, "per_day": 40, "state": "working", "why": null, "until": null, "hour": 1, "today": 1,
         "turn": {
-            "id": agent["turn"]["id"], "kind": "work", "branch": LOGIN, "repos": ["r_web", "r_api"],
+            "id": agent["turn"]["id"], "kind": "work", "branch": LOGIN, "repos": ["r_web", "r_api"], "there": null,
             "started_at": "2026-12-30T14:00:00Z",
             "asked_by": [{"member": "m_saraa", "name": "Saraa", "agent": false}],
         },
@@ -105,7 +105,8 @@ fn the_runs_are_listed_the_newest_first_with_what_they_did() {
         json!({
             "id": id, "kind": "talk", "at": "2026-12-30T14:00:00Z", "seconds": 14,
             "asked_by": [{"member": "m_saraa", "name": "Saraa", "agent": false}],
-            "branch": null, "state": "answered", "tokens": 1050, "files": 0, "post": "p_bat_2", "why": null,
+            "branch": null, "there": null, "state": "answered", "tokens": 1050, "files": 0, "post": "p_bat_2",
+            "why": null,
         })
     );
     assert_eq!((&turns[0]["branch"], &turns[0]["files"]), (&json!(LOGIN), &json!(2)));

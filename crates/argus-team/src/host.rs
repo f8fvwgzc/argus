@@ -4,6 +4,7 @@
 use argus_projects::ProjectInfo;
 use argus_store::GraphStore;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 /// The most changed file names one worktree tells the others.
@@ -38,6 +39,15 @@ pub trait Host: Send + Sync + 'static {
     /// asked for every text of a file that is shown to a teammate, outside every lock of this
     /// crate. There is no default: one that is forgotten would show them.
     fn mask(&self, path: &str, text: &str) -> String;
+    /// The answer of the graph tool `name` about the repository in `folder`, for the agent of
+    /// another member: only about this folder, and nothing of this user's memory. An error is
+    /// a sentence for that agent. It is asked on a thread that may wait.
+    fn graph_tool(&self, _folder: &Path, _name: &str, _args: &Value) -> Result<String, String> {
+        Err("The graph of this repository cannot be asked here.".to_string())
+    }
+    /// Argus removed this folder, in which the agents of members read or worked. What was kept
+    /// about it, such as its graph, can go. It is told outside every lock of this crate.
+    fn folder_gone(&self, _folder: &Path) {}
     /// The user's GitHub CLI, when it is on this computer.
     fn gh(&self) -> Option<PathBuf> {
         None

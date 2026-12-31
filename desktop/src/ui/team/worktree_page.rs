@@ -133,6 +133,7 @@ impl WorktreeView {
                 let said = Said {
                     nothing: nothing(member),
                     asking: branch_words::asking(&workspace, &of),
+                    away: None,
                 };
                 let repos = [(open.repo.clone(), workspace.repo_name(&open.repo).to_string())];
                 let target = Target {

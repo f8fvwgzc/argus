@@ -15,7 +15,7 @@ use crate::host::Host;
 use crate::proto::WirePull;
 use crate::records::{PullRef, Refs};
 use crate::repo;
-use crate::rule::short;
+use crate::rule::{short, Whose};
 use crate::team::{Inner, Space};
 use anyhow::{anyhow, bail, Result};
 use argus_projects::lane::Lane;
@@ -88,7 +88,8 @@ fn signed_in(gh: &Path, host: &str) -> bool {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    look.status().is_ok_and(|status| status.success())
+    let ended = argus_core::process::spawn(&mut look).and_then(|mut gh| gh.wait());
+    ended.is_ok_and(|status| status.success())
 }
 
 impl Inner {
@@ -220,7 +221,7 @@ impl Inner {
                 let Some(now) = space.lanes.now.get(&(at.rid.clone(), at.lid.clone())) else {
                     return Ok(());
                 };
-                let Some(copy) = now.agent.as_ref().filter(|copy| !copy.in_line) else {
+                let Some(copy) = now.copies.get(&Whose::Agent).filter(|copy| !copy.in_line) else {
                     return Ok(());
                 };
                 let mut stuck = space.stuck_now(&at.rid, &at.lid).iter();

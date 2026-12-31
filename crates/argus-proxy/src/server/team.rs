@@ -378,6 +378,14 @@ impl argus_team::Host for Daemon {
         argus_index::withhold(path, text).into_owned()
     }
 
+    fn graph_tool(&self, folder: &Path, name: &str, args: &Value) -> Result<String, String> {
+        self.graph_for_guest(folder, name, args)
+    }
+
+    fn folder_gone(&self, folder: &Path) {
+        self.forget_folder(folder);
+    }
+
     fn gh(&self) -> Option<PathBuf> {
         argus_core::programs::find_program("gh")
     }
@@ -385,12 +393,15 @@ impl argus_team::Host for Daemon {
     fn person(&self) -> Option<String> {
         let mut git = std::process::Command::new("git");
         git.args(["config", "--get", "user.name"])
-            .stdin(std::process::Stdio::null());
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
         argus_core::programs::clean_env(&mut git);
         if let Some(home) = std::env::home_dir() {
             git.current_dir(home);
         }
-        let printed = git.output().ok().filter(|output| output.status.success())?.stdout;
+        let printed = argus_core::process::spawn(&mut git).and_then(|git| git.wait_with_output());
+        let printed = printed.ok().filter(|output| output.status.success())?.stdout;
         let name = String::from_utf8(printed).ok()?;
         name.split_whitespace().next().map(str::to_string)
     }

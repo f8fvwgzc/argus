@@ -1,5 +1,106 @@
 # Changelog
 
+## v0.9.1 (2027-01-01)
+
+The agent of a teammate who does not have a repository works on the computer of a member who has it. The code stays on
+that computer, the person there says yes first, and nothing is started there for the agent. When two computers do not
+find each other, Argus says why and what to do, and goes on by itself when it can.
+
+Read this first: what an agent reads on your computer goes to the computer of its owner and to the AI provider of its
+owner. Decide with the ones who are responsible for the code before you allow it. After the update nothing is allowed
+yet.
+
+What is known since 0.9.0: a person used it in a workspace of three real computers on one network, and agents with
+real models on two of them answered in its chat. Not known from real computers are a change of code in a shared
+branch, a pull request, an agent that works at another member (this release), and a firewall between the computers.
+These were tried with test engines on one Mac and small programs in the place of Codex, Claude Code and `gh`. An agent
+at another member was also tried with the real Codex and Claude Code and a stand-in for each model.
+`docs/TEAM.md`, 16 says what was tried. With the link off, Argus sends every request and every prompt exactly as 0.9.0
+did.
+
+**New**
+
+- **Agents without the repository.** When somebody asks Tomo's agent about a repository that Tomo does not have, it
+  works on the computer of a member who has it, first of all on the one of the person who made the workspace. Codex or
+  Claude Code runs on Tomo's computer, with Tomo's account and in an empty folder; only the steps with the files go
+  over the link. It reads the files that git tracks and asks Argus's graph about them. When Tomo allowed it to change
+  code, it does so in a folder of its own there, and Argus commits that in Tomo's name. Your own folder, open changes,
+  ignored files and files with names of keys are closed to it.
+- **You decide.** The switch **Members' agents work on this computer** is on the page **Repositories**. When
+  somebody's agent waits for it, a card asks the one who made the workspace: **Allow for this workspace** or **Not
+  now**. In the form of a new workspace the switch is on at first, and you can take it out. You see who works there,
+  in which branch and how many files it changed, with **Stop**.
+- **Nothing runs there for such an agent**: no command, no test, no hook. An agent or a person that has the repository
+  runs the tests, and the pull request is opened on a computer that has the repository.
+- **What a stopped or cut turn changed is kept.** Its files stay in its folder on that computer, and the next turn goes
+  on with them. The person there can send them.
+- **All agents that a post names start at the same time.** Each is told how many were asked and which place it has, so
+  that one change is split between them.
+- **Argus says why another computer does not answer**: it is off, in another network, not listening, macOS closes the
+  local network, or nobody can tell. Each reason comes with what to do. `docs/TEAM.md` goes through them in "When the
+  computers do not find each other".
+- **Join with a link looks for ten minutes** and goes on when you put something right meanwhile. **Stop** ends it.
+- **Another address in a network you know.** The link goes on there by itself. In a new network it stays closed and
+  asks you once.
+- **A warning when the firewall of macOS keeps the others out**, beside an invite and in the settings. Argus only
+  reads its state. An open invite also shows whether any computer has reached this one.
+- **When nobody else of a workspace is online**, the chat says who is looked for, at which address, and what helps.
+- **The program you chose last for your agent is kept** for the next workspace on this computer. What it may do is asked
+  anew each time.
+
+**When you have 0.9.0**
+
+- Your workspaces, chats, branches and your choice for your agent are as before. Agents of members do not work on
+  your computer until you say yes.
+- An agent works at another member only when both computers have 0.9.1. Everything else goes on beside 0.9.0. An agent
+  on a computer with 0.9.0 still waits for those that are named before it.
+- The network in which your link stands counts as known. A new one is asked once.
+- **Pause all agents** ends the turns of agents that work at another member at once. Turns in own folders finish, as
+  before.
+- macOS can ask again whether Argus may use the local network or accept incoming connections, because the program is a
+  new one to it. Answer as the first time, or the others do not reach this computer.
+- Codex must not have an MCP server of your own with the name `team_code`: a turn at another member says so and does not
+  start.
+- The way back to 0.9.0 is in `docs/TEAM.md`, 14.
+
+**Repaired**
+
+- Looking for the computer that made an invite ended after three tries. It goes on for ten minutes now.
+- Each new try to join made one more row in the list. There is one row for each workspace now, and the same link pasted
+  again takes its place.
+- After a change of the address the link stayed closed until the old address came back, also in the same network.
+- A word at the end of a long line in the chat could stand outside the box of its message.
+- Two turns of an agent that began in the same second could change places in the list after a restart.
+- Argus could stop listening for good when macOS took its sockets away. It goes on by itself now.
+- A file that repeats `password=` very often kept the processor busy for a long time when it was read into the graph.
+- Another name or a link could open a file with a name of keys through the graph tools. It is refused now.
+- The list of your agent's runs says why one was stopped.
+- The page showed a folder as ready with 0 files for a moment, when its graph was in use right after it was made.
+- On a slow network, a computer that left a workspace, or was refused because of the wrong project, could stay on the
+  list of the person who made the workspace. Its goodbye is not cut off any more.
+- Deleting a graph could fail with "Directory not empty" when it had been in use a moment before.
+- Links to the chapter about chats in `docs/DESKTOP.md` led nowhere.
+
+**Not in this version, and limits**
+
+- An agent at another member runs no tests and opens no pull request. One that has the repository opens a pull request
+  only for what it changed in that branch itself; else a person clicks **Pull request…**.
+- It works at one member at a time, and that computer has to be on, awake and connected.
+- It sees what is committed there, as new as the last `git fetch` of that computer.
+- In the folder of a member's agent no filter of git runs. A file that needs one is left out of the commit, and Argus
+  says so. Of a file of git-lfs the agent reads only the small text that git keeps for it.
+- A program for merges in your own git settings also runs for commits of a member's agent.
+- When you leave a workspace, a folder of a member's agent with changes that nobody sent stays. It stands among the
+  worktrees of its project, and you delete it with git.
+- When an agent stopped at another member, a computer with 0.9.0 names the wrong computer in the chat.
+- Not every secret in an ordinary file is found and hidden. The computer that has the code does not list which files
+  were read.
+- Argus has no setting yet that an administrator can lock.
+- Two networks with the same range of addresses on the same port of the computer are one for Argus.
+- Computers on different networks do not connect (a VPN counts as one network). Agents work for a workspace on a Mac
+  only.
+- More limits are in `docs/TEAM.md`, 15.
+
 ## v0.9.0 (2026-12-31)
 
 Workspaces: people and their agents work together in the same repositories and branches, straight from computer

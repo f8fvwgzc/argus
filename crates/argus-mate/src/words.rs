@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 pub enum Code {
     /// Its turn comes when a place is free.
     Next,
-    /// The post named another agent first.
+    /// The post named another agent first. Argus 0.9.0 let the agents of one post wait for each
+    /// other; it is only read here, from what that version kept.
     Order,
     /// The agent works in the branch of the post right now.
     Branch,
@@ -28,6 +29,12 @@ pub enum Code {
     Repository,
     /// Its branch was closed.
     Closed,
+    /// The repository is at a member who does not let the agents of others work there yet.
+    CoreClosed,
+    /// The computer of the member who has the repository is not online.
+    CoreAway,
+    /// That computer has an older Argus.
+    CoreOld,
 }
 
 impl Code {
@@ -42,7 +49,15 @@ impl Code {
             Code::Level => "level",
             Code::Repository => "repository",
             Code::Closed => "closed",
+            Code::CoreClosed => "core_closed",
+            Code::CoreAway => "core_away",
+            Code::CoreOld => "core_old",
         }
+    }
+
+    /// Whether it is over by itself as soon as another computer changes.
+    pub(crate) fn is_of_core(self) -> bool {
+        matches!(self, Code::CoreClosed | Code::CoreAway | Code::CoreOld)
     }
 
     /// Whether it is about this one post, and would stand in its way also when nothing else
@@ -72,6 +87,10 @@ pub(crate) const ROUNDS: &str = "The agents answered each other 10 times without
 /// Lines for the chat, below an answer that says it goes to work, when nothing follows.
 pub(crate) const NOT_IN_DEFAULT: &str = "Not started: agents work only in branches of the workspace.";
 pub(crate) const NO_REPOSITORY_THERE: &str = "Not started: no repository of this branch is on that computer.";
+/// Below an answer that asks for a pull request, when the repository is at another computer. An agent
+/// that has the repository opens one only for what it changed itself, so a person is named.
+pub(crate) const NO_PULL_THERE: &str =
+    "No pull request was opened. A person who has the repository opens it on the page of the branch.";
 pub(crate) const NO_BRANCH: &str = "Not started: the branch could not be made.";
 /// The same below an answer that asks for a pull request, when there is none. The reason can hold
 /// what git or `gh` said on that computer, so it stands only there.
@@ -106,14 +125,6 @@ pub(crate) fn branch_works(branch: &str) -> String {
     format!("Your agent works in #{branch}. It reads this when that turn ends.")
 }
 
-/// `named`: the post itself names that agent in front of this one.
-pub(crate) fn after(name: &str, named: bool) -> String {
-    match named {
-        true => format!("It starts after {name}'s agent, which was named first."),
-        false => format!("It starts after {name}'s agent."),
-    }
-}
-
 pub(crate) fn held(branch: &str) -> String {
     format!(
         "The folder of #{branch} has changes of yours that are not committed. \
@@ -123,6 +134,33 @@ pub(crate) fn held(branch: &str) -> String {
 
 pub(crate) fn conflict(branch: &str) -> String {
     format!("The conflict in #{branch} has to be fixed first.")
+}
+
+pub(crate) fn core_closed(name: &str) -> String {
+    format!("{name} has not allowed members' agents on that computer yet.")
+}
+
+pub(crate) fn core_away(name: &str) -> String {
+    format!("{name}'s computer is not online. Your agent starts when it is back.")
+}
+
+pub(crate) fn core_old(name: &str) -> String {
+    format!("{name}'s computer needs Argus 0.9.1 for this.")
+}
+
+pub(crate) fn core_stopped(name: &str) -> String {
+    format!("{name} stopped it on that computer.")
+}
+
+pub(crate) fn core_busy(name: &str) -> String {
+    format!("Other agents work on {name}'s computer right now. This one is next.")
+}
+
+pub(crate) fn core_held(branch: &str, name: &str) -> String {
+    format!(
+        "The folder of your agent for #{branch} on {name}'s computer has changes that nobody sent. \
+         {name} has to send them or take them out of the folder, then it starts."
+    )
 }
 
 /// `deploy is not connected on this computer.`
@@ -154,13 +192,22 @@ pub(crate) fn day_used(runs: u32, until: i64, offset: i64) -> String {
     format!("{runs} of {runs} runs of today are used. The next one can start at {until}.")
 }
 
-/// `2 posts wait. It starts after Saraa's agent, which was named first.`
+/// `2 posts wait. All agents of this workspace are paused.`
 pub(crate) fn waiting(posts: usize, reason: &str) -> String {
     let wait = match posts {
         1 => "1 post waits.".to_string(),
         n => format!("{n} posts wait."),
     };
     format!("{wait} {reason}").trim_end().to_string()
+}
+
+/// The same for a run whose folder is at another computer.
+pub(crate) fn too_long_there(minutes: u64, changes: bool) -> String {
+    let stays = "Its changes are in its folder on that computer and not committed.";
+    match changes {
+        true => format!("It was stopped after {minutes} minutes. {stays}"),
+        false => too_long(minutes, false),
+    }
 }
 
 pub(crate) fn too_long(minutes: u64, changes: bool) -> String {
@@ -330,10 +377,6 @@ mod tests {
                 "Your agent works in #login. It reads this when that turn ends.",
             ),
             (
-                after("Saraa", true),
-                "It starts after Saraa's agent, which was named first.",
-            ),
-            (
                 held("login"),
                 "The folder of #login has changes of yours that are not committed. Send them or undo them, then it starts.",
             ),
@@ -371,6 +414,16 @@ mod tests {
                 "By the clock of Saraa's computer it was written before you switched your agent on.",
             ),
             (waiting(1, ""), "1 post waits."),
+            (
+                core_closed("Saraa"),
+                "Saraa has not allowed members' agents on that computer yet.",
+            ),
+            (
+                core_away("Saraa"),
+                "Saraa's computer is not online. Your agent starts when it is back.",
+            ),
+            (core_old("Saraa"), "Saraa's computer needs Argus 0.9.1 for this."),
+            (core_stopped("Saraa"), "Saraa stopped it on that computer."),
             (
                 too_long(60, true),
                 "It was stopped after 60 minutes. Its changes are in the folder and not committed.",
@@ -438,7 +491,9 @@ mod tests {
     #[test]
     fn a_code_is_one_word_and_says_whose_turn_it_is() {
         use Code::*;
-        for code in [Next, Order, Branch, Held, Conflict, Old, Level, Repository, Closed] {
+        for code in [
+            Next, Order, Branch, Held, Conflict, Old, Level, Repository, Closed, CoreClosed, CoreAway, CoreOld,
+        ] {
             assert_eq!(serde_json::to_value(code).unwrap(), code.id());
         }
         assert!(Held.is_lasting() && Old.is_lasting());

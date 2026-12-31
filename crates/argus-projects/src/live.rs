@@ -26,7 +26,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Longest one git call of a look may take.
-const LIMIT: Duration = Duration::from_secs(10);
+const LIMIT: Duration = Duration::from_secs(match cfg!(test) {
+    // Thousands of files, while other tests keep the computer busy.
+    true => 60,
+    false => 10,
+});
 /// Most bytes of a list or of a file's lines, as JSON.
 const MAX_ANSWER: usize = 1_000_000;
 /// The lines of a longer file are not shown.
@@ -142,10 +146,10 @@ pub struct DiffLine {
 }
 
 /// A folder for one look, which only this user can read and which is gone afterwards.
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Scratch {
-    fn new() -> Result<Scratch> {
+    pub(crate) fn new() -> Result<Scratch> {
         let dir = temp_index().with_extension("look");
         let mut make = std::fs::DirBuilder::new();
         #[cfg(unix)]
@@ -158,7 +162,7 @@ impl Scratch {
     }
 
     /// `git`, which writes new objects in here and reads those of its repository.
-    fn lend(&self, git: Quiet) -> Result<Quiet> {
+    pub(crate) fn lend(&self, git: Quiet) -> Result<Quiet> {
         let objects = git.text(&["rev-parse", "--path-format=absolute", "--git-path", "objects"])?;
         let git = git.with("GIT_OBJECT_DIRECTORY", self.0.join("objects"));
         Ok(git.with("GIT_ALTERNATE_OBJECT_DIRECTORIES", git::in_a_list(&objects)))
@@ -452,7 +456,13 @@ fn sides(git: &Quiet, base: &str, target: &str, path: &str) -> Result<Option<Sid
 
 /// The changed lines of the file `path`. `git` writes its objects where they are gone
 /// afterwards.
-fn lines(git: &Quiet, base: &str, target: &str, path: &str, mask: &dyn Fn(&str) -> String) -> Result<FileDiff> {
+pub(crate) fn lines(
+    git: &Quiet,
+    base: &str,
+    target: &str,
+    path: &str,
+    mask: &dyn Fn(&str) -> String,
+) -> Result<FileDiff> {
     let Some(sides) = sides(git, base, target, path)? else {
         bail!("`{}` is not one of the changed files", cut(path, 200));
     };

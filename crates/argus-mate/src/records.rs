@@ -17,6 +17,9 @@ use std::collections::BTreeMap;
 const RIGHTS: &str = "agent_rights";
 const TALK: &str = "agent_talk";
 const TURN: &str = "agent_turn";
+/// The program that was chosen last on this computer: one record, of no workspace.
+const LAST: &str = "agent_use";
+const LAST_ID: &str = "last";
 
 /// So many turns are kept at least, and all of the last day: its limit is counted by them.
 const TURNS_KEPT: usize = 50;
@@ -83,7 +86,7 @@ pub(crate) struct Talk {
 pub(crate) struct Waiting {
     pub post: String,
     pub at: i64,
-    /// When it was first seen here: the order of several agents counts from then.
+    /// When it was first seen here.
     pub seen: i64,
     pub author: String,
     pub name: String,
@@ -93,8 +96,6 @@ pub(crate) struct Waiting {
     pub agents: Vec<String>,
     pub all: bool,
     pub branch: Option<String>,
-    /// Which of the agents it names have answered it, and when that was seen here.
-    pub answered: BTreeMap<String, i64>,
     /// The user wants it answered, however old it is.
     pub go: bool,
     /// The agent said that it goes to work for this post.
@@ -137,6 +138,8 @@ pub(crate) struct Thread {
     pub ended: i64,
     /// The newest post it was told.
     pub seq: i64,
+    /// The member at whose computer it read the code; empty for this one.
+    pub there: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,6 +224,8 @@ pub(crate) struct Turn {
     pub asked_by: Vec<Asker>,
     pub branch: Option<String>,
     pub repos: Vec<String>,
+    /// The member at whose computer it works; `None`: on this one.
+    pub there: Option<Core>,
     /// Those of them in which its changes were committed.
     pub changed: Vec<String>,
     pub state: State,
@@ -252,6 +257,7 @@ impl Default for Turn {
             asked_by: Vec::new(),
             branch: None,
             repos: Vec::new(),
+            there: None,
             changed: Vec::new(),
             state: State::Working,
             counts: true,
@@ -272,6 +278,14 @@ pub(crate) struct Asker {
     pub member: String,
     pub name: String,
     pub agent: bool,
+}
+
+/// The member at whose computer a turn works.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Core {
+    pub member: String,
+    pub name: String,
 }
 
 /// An answer that is not in the chat yet.
@@ -340,10 +354,43 @@ pub(crate) fn load(store: &dyn GraphStore, space: &Space) -> Result<Kept> {
             .filter_map(|r| serde_json::from_str(&r.data).ok())
             .collect(),
     };
+    // They come by the second they began in. Of two from one second, that which ended first is
+    // the older one.
+    kept.turns.sort_by_key(|turn| (turn.at, turn.ended.unwrap_or(i64::MAX)));
     // A choice without the place in the chat from which on it counts would answer everything
     // that was ever written.
     kept.talk.read = kept.talk.read.max(kept.rights.since);
     Ok(kept)
+}
+
+/// The program the user chose last, in whichever workspace, as [`Rights::pick`] has it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct Last {
+    #[serde(rename = "use")]
+    pick: Option<Use>,
+}
+
+pub(crate) fn of_last(pick: &Option<Use>, now: i64) -> Result<AppRecord> {
+    let last = Last { pick: pick.clone() };
+    record(LAST, LAST_ID, LAST_ID, 1, now, &last)
+}
+
+/// Read which program was chosen last. The first time it is what the newest choice of a
+/// workspace says, and it is written down: that choice goes when the workspace is left.
+pub(crate) fn last(store: &dyn GraphStore, now: i64) -> Result<Option<Use>> {
+    if let Some(record) = store.get_record(LAST, LAST_ID)? {
+        let last: Last = serde_json::from_str(&record.data).unwrap_or_default();
+        return Ok(last.pick);
+    }
+    let mut chosen = store.list_records(RIGHTS, "", -1)?;
+    chosen.sort_by_key(|record| std::cmp::Reverse(record.updated_at));
+    let pick = |record: &AppRecord| serde_json::from_str::<Rights>(&record.data).ok()?.pick;
+    let pick = chosen.iter().find_map(pick);
+    if pick.is_some() {
+        store.put_records(&[of_last(&pick, now)?])?;
+    }
+    Ok(pick)
 }
 
 /// Delete all records of a workspace, whenever it was joined.
@@ -403,6 +450,26 @@ mod tests {
     }
 
     #[test]
+    fn a_post_that_waited_for_another_agent_is_read() {
+        // What 0.9.0 kept while the agents of one post waited for each other.
+        let old = json!({
+            "read": 9,
+            "waiting": [{
+                "post": "p_1", "at": 5, "seen": 6, "author": "m_dorj", "name": "Dorj",
+                "text": "@saraa-agent @bat-agent who knows it?", "agents": ["m_saraa", "m_bat"],
+                "answered": {"m_saraa": 7}, "code": "order",
+                "why": "It starts after Saraa's agent, which was named first.",
+            }],
+        });
+        let talk: Talk = serde_json::from_value(old).unwrap();
+        assert_eq!((talk.read, talk.waiting[0].code), (9, Some(Code::Order)));
+        assert_eq!(talk.waiting[0].agents, ["m_saraa", "m_bat"]);
+        // And it reads what is kept now: every field of its own has a value when it is missing.
+        let new = serde_json::to_value(&talk).unwrap();
+        assert!(new["waiting"][0].get("answered").is_none());
+    }
+
+    #[test]
     fn what_was_chosen_is_over_with_the_workspace_it_was_chosen_for() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("db")).unwrap();
@@ -417,8 +484,15 @@ mod tests {
             at: 5,
             ..Turn::default()
         };
+        // It began in the same second as the other one and had ended before that did.
+        let before = Turn {
+            id: "t_2".into(),
+            ended: Some(5),
+            ..turn.clone()
+        };
         let (first, other) = (owner(&space(100)), "w_10@100");
         let records = [
+            of_turn(&first, &before, 1).unwrap(),
             of_rights(&first, &rights, 1).unwrap(),
             of_talk(&first, &Talk::default(), 1).unwrap(),
             of_turn(&first, &turn, 1).unwrap(),
@@ -426,7 +500,7 @@ mod tests {
         ];
         store.put_records(&records).unwrap();
         let kept = load(&store, &space(100)).unwrap();
-        assert_eq!((kept.rights.clone(), kept.turns), (rights, vec![turn]));
+        assert_eq!((kept.rights.clone(), kept.turns), (rights, vec![before, turn]));
         // The place in the chat holds also when the talk itself was not stored.
         assert_eq!(kept.talk.read, 7);
         // Joined again: nothing of the first time counts, and nothing of it stays.

@@ -76,8 +76,11 @@ pub trait Host: Send + Sync + 'static {
         repos: &[String],
         write: bool,
     ) -> Result<Work, NoWork>;
-    /// The end of what [`Host::begin_work`] began. `well`: commit what is new and send it to
-    /// the members. Otherwise the files stay in the copies as they are, nothing is sent, and
+    /// The same at the member who has the repositories, where this computer has none of them:
+    /// the files stay there, and the run reaches them by tools.
+    fn begin_there(&self, turn: &str, workspace: &str, ask: &ThereAsk) -> Result<WorkThere, NoWork>;
+    /// The end of what [`Host::begin_work`] or [`Host::begin_there`] began. `well`: commit what
+    /// is new and send it to the members. Otherwise the files stay in the copies as they are, nothing is sent, and
     /// [`Sent::files`] counts what stays there.
     fn end_work(&self, turn: &str, message: &str, well: bool) -> Vec<Sent>;
     /// Push the branch and open a pull request for each of the repositories.
@@ -85,8 +88,9 @@ pub trait Host: Send + Sync + 'static {
     /// A post by this computer's agent.
     fn post(&self, workspace: &str, text: &str, refs: PostRefs) -> anyhow::Result<Posted>;
     /// Tell the members that a turn ended before it was done. `changes`: it left files in its
-    /// copy, which are not sent.
-    fn ended_early(&self, workspace: &str, branch: Option<&str>, changes: bool);
+    /// copy, which are not sent. `there`: the member at whose computer that copy is, when it is
+    /// not this one.
+    fn ended_early(&self, workspace: &str, branch: Option<&str>, changes: bool, there: Option<&str>);
     /// The agent settles this conflict no more: it is for the user.
     fn leave_conflict(&self, workspace: &str, branch: &str, repo: &str);
     /// `text` without what looks like a key or a password.
@@ -153,12 +157,42 @@ pub struct Repo {
     pub root: Option<PathBuf>,
     /// The branch no agent works in: `main`.
     pub default_branch: Option<String>,
+    /// The member at whose computer the agent can work on it, when it is not connected here.
+    pub elsewhere: Option<Elsewhere>,
 }
 
 impl Repo {
     pub fn is_here(&self) -> bool {
         self.project_id.is_some() && self.root.is_some()
     }
+
+    /// The other computer where the agent works on it: it is not here, and its person there
+    /// lets the agents of members do that.
+    pub fn there(&self) -> Option<&Elsewhere> {
+        let elsewhere = self.elsewhere.as_ref().filter(|_| !self.is_here());
+        elsewhere.filter(|elsewhere| elsewhere.state == Open::Yes)
+    }
+}
+
+/// A member who has a repository that is not connected on this computer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Elsewhere {
+    pub member: String,
+    /// The name people know that computer by.
+    pub name: String,
+    pub state: Open,
+}
+
+/// Whether agents of members can work at a computer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Open {
+    Yes,
+    /// Its person did not allow it, or did not decide yet.
+    #[default]
+    No,
+    /// Its Argus is too old for that.
+    Old,
+    Away,
 }
 
 /// A branch of the workspace, the closed ones too.
@@ -362,6 +396,9 @@ pub struct BlockAsk {
     pub write: Vec<Place>,
     /// The files with a conflict to settle: repository and path.
     pub settle: Vec<(String, String)>,
+    /// What the turn has at another computer in the place of folders, each with the name of
+    /// that computer's member.
+    pub there: Vec<(String, PlaceThere)>,
 }
 
 /// A folder of a repository on this computer.
@@ -392,6 +429,9 @@ pub struct Run {
     pub graph: Option<PathBuf>,
     pub read: Vec<PathBuf>,
     pub write: Vec<PathBuf>,
+    /// It works by tools on what [`Host::begin_there`] of its turn began, and on nothing of
+    /// this computer: `folder` is empty.
+    pub there: bool,
     /// The conversation to go on in.
     pub thread: Option<String>,
     pub prompt: String,
@@ -446,6 +486,38 @@ pub struct Copied {
     pub conflict: Vec<String>,
 }
 
+/// What a turn wants to work on at another computer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThereAsk {
+    /// `None`: it reads what the default branch has.
+    pub branch: Option<String>,
+    /// All of them are at the same member.
+    pub repos: Vec<String>,
+    pub write: bool,
+    /// It is over after so many seconds at the latest.
+    pub seconds: u64,
+}
+
+/// What a turn has at another computer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkThere {
+    /// The member's name.
+    pub name: String,
+    pub places: Vec<PlaceThere>,
+    /// The last turn there ended early, and its changes are still in its folder there.
+    pub cut: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlaceThere {
+    pub repo: String,
+    pub write: bool,
+    /// `#fix-login`, or `main at 1a2b3c4`.
+    pub at: String,
+    pub moved: bool,
+    pub conflict: Vec<String>,
+}
+
 /// Why the copies of a branch cannot be had.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoWork {
@@ -457,6 +529,14 @@ pub enum NoWork {
     Conflict,
     /// The branch was closed.
     Closed,
+    /// The person of the other computer does not allow it, or did not decide yet.
+    NotOpen,
+    /// The other computer is not connected.
+    Away,
+    /// The other computer has an older Argus.
+    Old,
+    /// The person of the other computer ended it.
+    Stopped,
     /// Something else, in a sentence for the user.
     Failed(String),
 }

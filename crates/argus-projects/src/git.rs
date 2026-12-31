@@ -137,7 +137,7 @@ pub(crate) fn output_from(
 ) -> Result<Output> {
     let mut cmd = command(dir, args, env);
     cmd.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().context("cannot run git")?;
+    let mut child = argus_core::process::spawn(&mut cmd).context("cannot run git")?;
     let stdout = Collected::of(child.stdout.take(), usize::MAX);
     let stderr = Collected::of(child.stderr.take(), usize::MAX);
     let deadline = Instant::now() + limit;
@@ -453,6 +453,12 @@ pub(crate) fn filters(dir: &Path) -> Result<Filters> {
 
 /// The same with variables that say which repository it is.
 pub(crate) fn filters_with(dir: &Path, env: &[(&str, &OsStr)]) -> Result<Filters> {
+    filters_but(dir, env, false)
+}
+
+/// The same with those of the account too when `all` is set, for a folder in which somebody else
+/// chooses which file goes through which filter.
+pub(crate) fn filters_but(dir: &Path, env: &[(&str, &OsStr)], all: bool) -> Result<Filters> {
     let args = [
         "config",
         "--show-scope",
@@ -472,7 +478,7 @@ pub(crate) fn filters_with(dir: &Path, env: &[(&str, &OsStr)]) -> Result<Filters
     let mut of_user = BTreeMap::new();
     while let (Some(scope), Some(setting)) = (fields.next(), fields.next()) {
         let (name, value) = setting.split_once('\n').unwrap_or((setting, "true"));
-        if !matches!(scope, "local" | "worktree") {
+        if !all && !matches!(scope, "local" | "worktree") {
             of_user.insert(name, value);
         } else if let Some((filter, key)) = name.rsplit_once('.') {
             of_repository.entry(filter).or_default().insert(key);
@@ -482,7 +488,7 @@ pub(crate) fn filters_with(dir: &Path, env: &[(&str, &OsStr)]) -> Result<Filters
     for (filter, named) in of_repository {
         // `-c` ends a name at the first `=`.
         if filter.contains('=') {
-            bail!("the settings of this repository name a filter with `=` in its name, which Argus cannot turn off");
+            bail!("the settings of git name a filter with `=` in its name, which Argus cannot turn off");
         }
         let of_user = |key: &str| of_user.get(format!("{filter}.{key}").as_str()).copied();
         // Only what is named: git takes an empty `process` for one, and asks neither of the

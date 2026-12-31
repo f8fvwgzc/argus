@@ -17,6 +17,7 @@ use crate::quiet::{hold_for_a_step, Quiet};
 use crate::review::{entries, is_nested, path_of, stage_some, unread, FileRow};
 use crate::ProjectInfo;
 use anyhow::{anyhow, bail, Context, Result};
+pub use argus_core::secrets::looks_secret;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -39,6 +40,10 @@ pub struct Author {
     /// `.mcp.json`) is left out then: one of them does not change that for the others.
     #[serde(default)]
     pub agent: bool,
+    /// The work is not of this computer's user: the name stands in the commit also when git has
+    /// another one here.
+    #[serde(default)]
+    pub always: bool,
 }
 
 /// What [`commit_all`] did.
@@ -67,50 +72,6 @@ pub struct LeftOut {
 /// Why a file is kept back that [`looks_secret`], and one that [`holds_key`].
 pub(crate) const SECRET_NAME: &str = "a file with this name often holds passwords or keys";
 pub(crate) const HOLDS_KEY: &str = "it holds a private key";
-
-/// The endings of a pattern for a file with values, which has none itself.
-const PATTERNS: [&str; 4] = [".example", ".sample", ".template", ".dist"];
-/// Names of files that hold passwords or keys, in small letters.
-const SECRET_NAMES: [&str; 10] = [
-    ".env",
-    ".envrc",
-    ".npmrc",
-    ".netrc",
-    "_netrc",
-    ".pypirc",
-    ".pgpass",
-    ".git-credentials",
-    ".htpasswd",
-    ".vault-token",
-];
-/// What such a name begins with.
-const SECRET_STARTS: [&str; 6] = [".env.", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "credentials"];
-/// What it ends with.
-const SECRET_ENDINGS: [&str; 8] = [".pem", ".key", ".p8", ".p12", ".pfx", ".ppk", ".jks", ".keystore"];
-/// Files of source code, by their endings. `credentials.rs` is a part of the program.
-const CODE_ENDINGS: [&str; 40] = [
-    "astro", "c", "cc", "clj", "cpp", "cs", "css", "cts", "dart", "ex", "exs", "fs", "go", "h", "hpp", "html", "java",
-    "js", "jsx", "kt", "lua", "m", "md", "mdx", "mjs", "mm", "mts", "php", "proto", "py", "pyi", "rb", "rs", "scala",
-    "scss", "svelte", "swift", "ts", "tsx", "vue",
-];
-
-/// Whether a file of this name is likely to hold passwords or keys. `path` is where it lies in a
-/// project or only its name; its folders do not count.
-pub fn looks_secret(path: &str) -> bool {
-    let path = path.trim_end_matches('/');
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_ascii_lowercase();
-    if PATTERNS.iter().any(|end| name.ends_with(end)) {
-        return false;
-    }
-    let is_code = || {
-        let ending = name.rsplit_once('.').map(|(_, ending)| ending);
-        ending.is_some_and(|ending| CODE_ENDINGS.contains(&ending))
-    };
-    SECRET_NAMES.contains(&name.as_str())
-        || SECRET_STARTS.iter().any(|start| name.starts_with(start)) && !(name.starts_with("credentials") && is_code())
-        || SECRET_ENDINGS.iter().any(|end| name.ends_with(end))
-        || name.contains(".tfstate")
-}
 
 /// Whether what a file says is a key: the account file of a cloud service, or a private key,
 /// whatever its name is. `path` as for [`looks_secret`].
@@ -198,7 +159,7 @@ pub(crate) fn is_gone(entry: &[u8]) -> bool {
 }
 
 /// The end of a sentence about a file that git would send through a program of the repository's.
-const OTHER_PROGRAM: &str = "the settings of this repository name a program for it, which Argus does not start";
+const OTHER_PROGRAM: &str = "the settings of git name a program for it, which Argus does not start";
 /// So many changes are sorted by [`would_stay`]. Somebody who has more of them has another worry.
 const MAX_SORTED: usize = 1_000;
 
@@ -327,8 +288,8 @@ impl Drop for Before {
 /// other, on the default branch, while another branch than its own is checked out there, and
 /// while a merge or the like is not finished.
 ///
-/// `author` is whose name stands in the commit when this computer has none set for git. What
-/// is not committed is in [`Committed::left_out`] with the reason, and it lies in the folder as
+/// `author` is whose name stands in the commit when this computer has none set for git, or always
+/// when it says so. What is not committed is in [`Committed::left_out`] with the reason, and it lies in the folder as
 /// before. A file of that kind that git tracks already stays in the commit as it was. When
 /// something goes wrong, nothing is committed and the index is as before.
 pub fn commit_all(
@@ -375,14 +336,15 @@ pub fn commit_all(
     Ok(made)
 }
 
-/// `git` with a name for a commit: the one this computer has for git, else the one of `author`.
+/// `git` with a name for a commit: the one this computer has for git, else the one of `author`, and
+/// that one alone when the author is somebody else ([`Author::always`]).
 /// Without either git makes one up from the names of the user and the computer.
 pub(crate) fn with_name(git: &Quiet, author: &Author) -> Quiet {
     let has = |who: &str| {
         let asked = git.output(&["-c", "user.useConfigOnly=true", "var", who]);
         asked.is_ok_and(|out| out.ok)
     };
-    if has("GIT_AUTHOR_IDENT") && has("GIT_COMMITTER_IDENT") {
+    if !author.always && has("GIT_AUTHOR_IDENT") && has("GIT_COMMITTER_IDENT") {
         return git.clone();
     }
     let both = ["AUTHOR", "COMMITTER"].into_iter();
@@ -516,57 +478,6 @@ fn commit_changes(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_name_says_whether_a_file_is_likely_to_hold_a_secret() {
-        for path in [
-            ".env",
-            "web/.env",
-            "web/.env/",
-            ".env.local",
-            ".ENV.Production",
-            ".envrc",
-            "certs/server.pem",
-            "server.KEY",
-            "a.p12",
-            "a.pfx",
-            "id_rsa",
-            "id_rsa.pub",
-            "ssh/id_ed25519_work",
-            "release.keystore",
-            "credentials",
-            "credentials.json",
-            "aws/credentials.csv",
-            "config/credentials.yml.enc",
-            ".npmrc",
-            "web\\.netrc",
-            ".pypirc",
-            "terraform.tfstate",
-            "terraform.tfstate.backup",
-        ] {
-            assert!(looks_secret(path), "{path}");
-        }
-        for path in [
-            ".env.example",
-            ".env.sample",
-            ".env.template",
-            "web/.env.dist",
-            ".env.production.example",
-            "credentials.json.example",
-            "environment.ts",
-            ".environment",
-            "src/env.rs",
-            "src/credentials.rs",
-            "web/credentials-form.tsx",
-            "keys.md",
-            "monkey",
-            "secrets/readme.md",
-            "credentials/readme.md",
-            "",
-        ] {
-            assert!(!looks_secret(path), "{path}");
-        }
-    }
 
     #[test]
     fn a_key_is_seen_in_what_a_file_says() {

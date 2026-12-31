@@ -6,7 +6,7 @@
 
 [package]
 name = "argus-desktop"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2024"
 rust-version = "1.100.0"
 publish = false
@@ -16,6 +16,11 @@ description = "Argus.app: menu-bar and window front end of the local Argus proxy
 [[bin]]
 name = "argus-desktop"
 path = "src/main.rs"
+
+# Its text system is the real one of the Mac, which has to be made on the main thread.
+[[test]]
+name = "words_in_box"
+harness = false
 
 [dependencies]
 anyhow = "1"

@@ -58,6 +58,7 @@ fn sends(from: &Computer, to: &Computer, workspace: &str, list: Vec<WireRepo>) {
         w: workspace.to_string(),
         list,
         here: Vec::new(),
+        agents_here: false,
     };
     from.team.link().send(&to.me(), &msg).unwrap();
 }

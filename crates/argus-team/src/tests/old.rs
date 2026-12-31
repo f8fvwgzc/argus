@@ -200,7 +200,7 @@ fn an_earlier_argus_reads_everything_it_is_sent_and_hears_no_word_it_does_not_kn
     };
     let answer = "In `cart.rs:1`.\n".repeat(200);
     bat.team.agent_post(&*bat.daemon, &id, "claude", &answer, refs).unwrap();
-    bat.team.agent_ended_early(&*bat.daemon, &id, None, true);
+    bat.team.agent_ended_early(&*bat.daemon, &id, None, true, None);
     let api = run(Some(Agent::Codex), None);
     bat.team.run_event(&*bat.daemon, &RunEvent::Started { run: api });
 
@@ -242,7 +242,7 @@ fn an_earlier_argus_reads_everything_it_is_sent_and_hears_no_word_it_does_not_kn
         }
     }
     let hello = &earlier.got("hello")[0];
-    assert_eq!(hello["v"], 2);
+    assert_eq!(hello["v"], 3);
     let note = &earlier.posts().into_values().find(|post| post.kind == "note").unwrap();
     assert_eq!(
         (note.agent.as_deref(), note.text.lines().count()),
@@ -405,7 +405,7 @@ fn an_earlier_argus_reads_the_records_and_what_it_writes_back_is_read_again() {
     let path = format!("team/workspaces/{id}");
     bat.post(&path, json!({ "show_open": true })).unwrap();
     bat.post(&format!("{path}/agents"), json!({ "paused": true })).unwrap();
-    bat.team.agent_ended_early(&*bat.daemon, &id, None, false);
+    bat.team.agent_ended_early(&*bat.daemon, &id, None, false, None);
     bat.second_project("p_api", "pay-demo", None);
     bat.post(&format!("{path}/repos"), json!({ "project_id": "p_api" }))
         .unwrap();

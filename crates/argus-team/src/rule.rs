@@ -142,11 +142,50 @@ pub(crate) enum Joined {
     Refused { why: String },
 }
 
-/// The two copies a member can have of a branch.
+/// The copies a member can have of a branch: its own, the one of its agent, and one for each
+/// other member whose agent works here, as its own computer does not have the repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Whose {
     Own,
     Agent,
+    Guest(Guest),
+}
+
+impl Whose {
+    /// An agent works in it and no person.
+    pub(crate) fn is_agents(self) -> bool {
+        self != Whose::Own
+    }
+
+    pub(crate) fn guest(self) -> Option<Guest> {
+        match self {
+            Whose::Guest(guest) => Some(guest),
+            Whose::Own | Whose::Agent => None,
+        }
+    }
+}
+
+/// The member whose agent is a guest here, by its [`short`] name.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Guest([u8; ID]);
+
+impl Guest {
+    /// `None` when `member` does not begin with the id of one.
+    pub(crate) fn of(member: &str) -> Option<Guest> {
+        let id: [u8; ID] = member.as_bytes().get(..ID)?.try_into().ok()?;
+        let hex = id.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        hex.then_some(Guest(id))
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        std::str::from_utf8(&self.0).unwrap_or_default()
+    }
+}
+
+impl std::fmt::Debug for Guest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.id())
+    }
 }
 
 /// A copy as it is now.

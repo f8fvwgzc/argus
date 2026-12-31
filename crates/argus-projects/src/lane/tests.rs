@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
 
+mod guests;
 mod halfway;
 mod undone;
 
@@ -175,6 +176,7 @@ fn bat() -> Author {
         name: "Bat".into(),
         email: "bat@argus.invalid".into(),
         agent: false,
+        always: false,
     }
 }
 

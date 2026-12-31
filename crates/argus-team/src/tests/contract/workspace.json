@@ -27,7 +27,8 @@
    "here": [
     "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3"
    ],
-   "can_remove": false
+   "can_remove": false,
+   "elsewhere": null
   },
   {
    "id": "r_api",
@@ -47,9 +48,38 @@
    "here": [
     "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3"
    ],
-   "can_remove": true
+   "can_remove": true,
+   "elsewhere": {
+    "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+    "name": "Saraa",
+    "state": "open"
+   }
   }
  ],
+ "core": {
+  "open": null,
+  "asks": [
+   {
+    "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+    "name": "Saraa"
+   }
+  ],
+  "works": [
+   {
+    "id": "s_0a1b2c3d4e5f6071",
+    "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+    "name": "Saraa",
+    "agent": "codex",
+    "branch": "b_0a1b2c3d4e5f6071",
+    "repos": [
+     "r_web"
+    ],
+    "since": "2026-12-30T14:20:00Z",
+    "files": 3,
+    "write": true
+   }
+  ]
+ },
  "branches": [
   {
    "id": "b_0a1b2c3d4e5f6071",
@@ -102,10 +132,30 @@
        "files": 3
       }
      ],
+     "guests": [
+      {
+       "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+       "name": "Tomo",
+       "agent": "claude",
+       "on": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
+       "on_name": "Bat",
+       "worktree": "/Users/bat/.argus/worktrees/web/fix-login-tomo-agent",
+       "branch": "argus/fix-login-tomo-agent",
+       "state": "changed",
+       "files": 1,
+       "stays": [],
+       "why": null,
+       "marked": [],
+       "by": null
+      }
+     ],
      "conflicts": [
       {
        "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
        "name": "Bat",
+       "on": null,
+       "on_name": null,
+       "from_name": null,
        "agent": false,
        "files": [
         "src/login.tsx"
@@ -118,6 +168,7 @@
       {
        "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
        "name": "Tomo",
+       "from_name": null,
        "agent": false,
        "why": "It has two files whose names differ only in capitals: README, Readme."
       }
@@ -236,5 +287,16 @@
    "members": [],
    "repo": "r_web"
   }
- ]
+ ],
+ "lost": {
+  "since": "2026-12-31T08:30:00Z",
+  "looks_for": [
+   {
+    "name": "Saraa",
+    "address": "192.168.1.44"
+   }
+  ],
+  "admin": true,
+  "hint": "No computer answers at 192.168.1.44. It is off, asleep or has another address now."
+ }
 }

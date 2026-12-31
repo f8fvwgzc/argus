@@ -92,25 +92,47 @@ pub(super) fn known_keys(text: &str) -> Vec<Range<usize>> {
     let bytes = text.as_bytes();
     let mut out: Vec<Range<usize>> = Vec::new();
     let mut at = 0;
+    // How far a key was looked for without one, and how many bytes were read for that.
+    let mut looked = 0;
+    let mut read = 0;
     while at + 1 < bytes.len() {
         let is_word = at == 0 || !bytes[at - 1].is_ascii_alphanumeric();
-        let found = (is_word && starts_a_shape(bytes[at], bytes[at + 1]))
-            .then(|| SHAPES.iter().find_map(|shape| key_end(&bytes[at..], shape)))
-            .flatten();
+        if !is_word || !starts_a_shape(bytes[at], bytes[at + 1]) {
+            at += 1;
+            continue;
+        }
+        let mut near = 0;
+        let found = SHAPES.iter().find_map(|shape| key_end(&bytes[at..], shape, &mut near));
         if let Some(length) = found {
             out.push(at..at + length);
+            at += length;
+            continue;
         }
-        at += found.unwrap_or(1);
+        read = if at < looked { read + near } else { near };
+        looked = looked.max(at + near);
+        if read > READ_AGAIN {
+            // One word in which a key begins again and again: nobody reads that, and to look at
+            // each of them would take minutes.
+            out.push(at..looked);
+            (at, read) = (looked, 0);
+            continue;
+        }
+        at += 1;
     }
     out
 }
 
-fn key_end(text: &[u8], (start, least, signs): &(&str, usize, &[u8])) -> Option<usize> {
+/// So many bytes of one word are read for keys that begin in it and are none.
+const READ_AGAIN: usize = 4 * LONGEST_KEY;
+
+/// `read`: how many bytes were looked at.
+fn key_end(text: &[u8], (start, least, signs): &(&str, usize, &[u8]), read: &mut usize) -> Option<usize> {
     let rest = text.strip_prefix(start.as_bytes())?;
     let is_part = |b: &u8| b.is_ascii_alphanumeric() || signs.contains(b);
     // A run that is longer than any key is none, and is not read to its end from each place in it.
     let near = &rest[..rest.len().min(LONGEST_KEY + 1)];
     let length = near.iter().position(|b| !is_part(b)).unwrap_or(near.len());
+    *read = (*read).max(start.len() + length);
     if length > LONGEST_KEY {
         return None;
     }
@@ -198,9 +220,10 @@ pub(super) fn written_keys(text: &str) -> Vec<Range<usize>> {
             continue;
         };
         // An end that is far away, or behind the start of another key, is not the one of this.
-        let ended = text[start..]
+        let near = &text[start..text.floor_char_boundary(start + LONGEST_KEY + "-----END".len())];
+        let ended = near
             .find("-----END")
-            .filter(|end| *end < LONGEST_KEY && !text[start..start + end].contains("-----BEGIN "));
+            .filter(|end| *end < LONGEST_KEY && !near[..*end].contains("-----BEGIN "));
         let end = start + ended.unwrap_or(lines);
         out.push(start..end);
         from = end;

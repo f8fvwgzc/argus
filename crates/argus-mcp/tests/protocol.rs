@@ -1367,8 +1367,14 @@ fn a_long_question_is_cut_for_the_search_and_not_sent_back() {
             "paragraph{i} of a pasted page that names nothing in the code; "
         ));
     }
+    // As long as a question that is just not cut takes on this computer now, which can be busy.
+    let short: String = question.chars().take(1500).collect();
+    let started = std::time::Instant::now();
+    call(&mut server, 1, "search_code_context", json!({ "question": short }));
+    let usual = started.elapsed();
     let started = std::time::Instant::now();
     let (text, err) = call(&mut server, 1, "search_code_context", json!({ "question": question }));
+    let took = started.elapsed();
     assert!(
         !err && text.contains("## Start here") && text.contains("create_order"),
         "{text}"
@@ -1391,9 +1397,8 @@ fn a_long_question_is_cut_for_the_search_and_not_sent_back() {
         question.len()
     );
     assert!(
-        started.elapsed() < Duration::from_secs(20),
-        "took {:?}",
-        started.elapsed()
+        took < usual * 4 + Duration::from_secs(5),
+        "{took:?}, and {usual:?} for the short one"
     );
     // Odd characters are words to search, never a query error.
     for odd in [

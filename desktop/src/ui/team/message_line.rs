@@ -10,6 +10,7 @@
 //! | an agent | that it starts, where, and on whose account |
 
 use super::agent_words::{agent_of, branch_name, earlier_words, has_none_of, is_away, is_earlier, person};
+use super::core_words;
 use super::form_parts::handle;
 use super::names;
 use super::words::{Local, moment};
@@ -109,8 +110,16 @@ fn not_now(member: &Member, workspace: &Workspace, branch: Option<&str>, now: i6
                 None => format!("{who} is at its limit. It answers later."),
             })
         }
-        agent::NOT_READY if member.me => Some("Your agent cannot run now.".into()),
-        agent::NOT_READY => Some(format!("{who} cannot start on that computer now. {name} sees why.")),
+        agent::NOT_READY if member.me => Some(match told.why.as_deref() {
+            Some(why) if core_words::other_waits(Some(why)).is_some() => {
+                format!("Your agent waits. {}", core_words::why_not(why, workspace))
+            }
+            _ => "Your agent cannot run now.".into(),
+        }),
+        agent::NOT_READY => Some(match core_words::other_waits(told.why.as_deref()) {
+            Some(why) => format!("{who} {why}."),
+            None => format!("{who} cannot start on that computer now. {name} sees why."),
+        }),
         agent::PAUSED => Some(format!("{who} is paused.")),
         agent::WORKING => Some(format!("{who} is at work. It reads this when that run ends.")),
         _ => None,
@@ -118,7 +127,8 @@ fn not_now(member: &Member, workspace: &Workspace, branch: Option<&str>, now: i6
 }
 
 /// What the agents that start are said to do. `branch`: the one the post names.
-fn starts(members: &[&Member], branch: Option<&str>, all: bool) -> Option<String> {
+/// `there`: the own agent has no repository here and works on the computer of this member.
+fn starts(members: &[&Member], branch: Option<&str>, all: bool, there: Option<&str>) -> Option<String> {
     let [member] = members else {
         let up_to = if all { "Up to " } else { "" };
         return match members.len() {
@@ -133,7 +143,10 @@ fn starts(members: &[&Member], branch: Option<&str>, all: bool) -> Option<String
     Some(match branch {
         Some(branch) if answers => format!("{who} only answers. It will not change {branch}."),
         Some(branch) => format!("{who} works on {branch} when you send this."),
-        None if member.me => format!("{who} starts when you send this, on this computer and your account."),
+        None if member.me => match there {
+            Some(name) => format!("{who} starts when you send this, on your account. It works on {name}'s computer."),
+            None => format!("{who} starts when you send this, on this computer and your account."),
+        },
         None => {
             let name = person(&member.name);
             format!("{who} starts when you send this, on {name}'s computer and account.")
@@ -208,7 +221,8 @@ pub fn line(text: &str, workspace: &Workspace, now: i64, local: Local) -> Line {
     if more > 0 {
         said.push(format!("{more} more do not start now."));
     }
-    said.extend(starts(&start, branch.as_deref(), named.all));
+    let there = core_words::only_there(workspace);
+    said.extend(starts(&start, branch.as_deref(), named.all, there.as_deref()));
     if said.is_empty() {
         return Line::warn("No agent can start now. Only the team reads this.");
     }
@@ -363,6 +377,36 @@ mod tests {
         );
         shop.agents_paused = Some(Paused::default());
         assert_eq!(say("@saraa-agent hi", &shop), "All agents are paused. Nothing starts.");
+    }
+
+    #[test]
+    fn an_agent_that_waits_for_another_computer_says_so_before_it_is_asked() {
+        let mut shop = shop();
+        shop.repos = vec![Repo {
+            name: "web".into(),
+            here: vec!["saraa".into()],
+            elsewhere: Some(crate::api::workspace::Elsewhere {
+                member: "saraa".into(),
+                name: "Saraa".into(),
+                state: "closed".into(),
+            }),
+            ..Default::default()
+        }];
+        for at in [0, 2] {
+            let told = shop.members[at].agent.as_mut().unwrap();
+            (told.state, told.why) = ("not_ready".into(), Some("core_closed".into()));
+        }
+        assert_eq!(
+            say("@bat-agent hi", &shop),
+            "Your agent waits. Saraa has not allowed members' agents on that computer yet."
+        );
+        assert_eq!(
+            say("@tomo-agent hi", &shop),
+            "Tomo's agent waits to be allowed on the computer that has the code."
+        );
+        assert!(line("@bat-agent hi", &shop, 0, &utc).warns);
+        shop.members[0].agent.as_mut().unwrap().why = Some("program".into());
+        assert_eq!(say("@bat-agent hi", &shop), "Your agent cannot run now.");
     }
 
     #[test]

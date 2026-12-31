@@ -36,12 +36,13 @@ use gpui_component::{Disableable as _, h_flex, v_flex};
 use super::steps::{self, Outcome, Repo, Step};
 use super::words::{self, Act, Line, Person};
 use crate::api::team::{Workspace, presence};
-use crate::api::workspace::{Branch, BranchRepo, Of, Pull, Where, pull};
+use crate::api::workspace::{Branch, BranchRepo, Of, Pull, Where, Whose, pull};
 use crate::state::{AppState, WorkspacePart};
 use crate::theme::{self, Palette};
 use crate::ui::overlay::{ButtonHeights as _, Question};
 use crate::ui::projects::style;
 use crate::ui::team::changes::{ChangesView, Said, Target};
+use crate::ui::team::core_cards::works_line;
 use crate::ui::team::data::TeamData;
 use crate::ui::team::dialogs::{Ask, plain_refusal};
 use crate::ui::team::page;
@@ -59,6 +60,10 @@ pub const CLOSE_TEXT: &str = "Nobody can send changes to it any more. The copies
 /// What removing the own copy means.
 pub const REMOVE_TEXT: &str = "Its folder goes from this computer, and with it the files that git ignores. What you \
                                sent stays in the branch. While something else in it was not sent, it stays.";
+/// What removing the folder of a member's agent means.
+pub const REMOVE_GUEST_TEXT: &str = "The folder is removed from this computer. What the agent sent stays in the \
+                                     branch. A folder with changes that are not sent is not removed. The agent gets a \
+                                     new folder when it works here again.";
 /// What giving up a fix means.
 /// Not only the files with marks: a picture, or a file that one side deleted, goes back too.
 pub const STOP_TEXT: &str = "All files of this conflict go back to how they were before you began, those without marks too. What you changed in them since then is gone. Everything else in your copy stays.";
@@ -161,10 +166,11 @@ impl BranchView {
         if let Some(branch) = workspace.branch(&id).filter(|_| workspace.takes_part()) {
             let of = self.of(cx);
             let named = |repo: &BranchRepo| (repo.repo.clone(), workspace.repo_name(&repo.repo).to_string());
-            let repos: Vec<(String, String)> = words::asked(branch, &of).into_iter().map(named).collect();
+            let repos: Vec<(String, String)> = words::asked(&workspace, branch, &of).into_iter().map(named).collect();
             let said = Said {
                 nothing: words::nothing(&workspace, branch, &of, listening),
                 asking: words::asking(&workspace, &of),
+                away: words::unread(&workspace, branch, &of),
             };
             let target = Target {
                 workspace: workspace.id.clone(),
@@ -266,27 +272,37 @@ impl BranchView {
                     .ok("Work on it here");
                 self.ask(question, spot, Step::Copy(repos(ids)), window, cx);
             }
-            Act::Send { repos: ids, agent } => {
-                let copy = |repo: &&BranchRepo| ids.contains(&repo.repo);
-                let of = |repo: &BranchRepo| {
-                    if *agent {
-                        repo.agent_copy.clone()
-                    } else {
-                        repo.copy.clone()
+            Act::Send { repos: ids, whose } => {
+                let asked = |repo: &&BranchRepo| ids.contains(&repo.repo);
+                let count = |repo: &BranchRepo| match whose {
+                    Whose::Mine => repo.copy.as_ref().map(|copy| copy.files),
+                    Whose::MyAgent => repo.agent_copy.as_ref().map(|copy| copy.files),
+                    Whose::Guest(member) => {
+                        let mut guests = repo.guests.iter();
+                        guests.find(|guest| guest.member == *member).map(|guest| guest.files)
                     }
                 };
-                let count = branch
-                    .repos
-                    .iter()
-                    .filter(copy)
-                    .filter_map(of)
-                    .map(|copy| copy.files)
-                    .sum();
+                let count = branch.repos.iter().filter(asked).filter_map(count).sum();
                 let step = Step::Send {
                     repos: repos(ids),
-                    agent: *agent,
+                    whose: whose.clone(),
                 };
                 self.step(spot, step, count, cx);
+            }
+            Act::Remove {
+                repos: ids,
+                member,
+                name,
+            } => {
+                let question = Question::new(format!("Remove the folder of {name}?"))
+                    .text(REMOVE_GUEST_TEXT)
+                    .deletes("Remove the folder");
+                let step = Step::RemoveGuest {
+                    repos: repos(ids),
+                    member: member.clone(),
+                    name: name.clone(),
+                };
+                self.ask(question, spot, step, window, cx);
             }
             Act::Undo { repos: ids, files: n } => {
                 let question = Question::new("Undo what your agent left?")
@@ -896,7 +912,12 @@ impl BranchView {
                     .into_any_element(),
             );
         }
-        let own = words::own(workspace, branch, self.data.read(cx).listening());
+        // Who works here now, with the way to stop it: this is the person's computer.
+        let works = workspace.core.iter().flat_map(|core| &core.works);
+        let works = works.filter(|work| work.branch.as_deref() == Some(branch.id.as_str()));
+        lines.extend(works.map(|work| works_line(&self.data, workspace, work, true, p, cx)));
+        let mut own = words::own(workspace, branch, self.data.read(cx).listening());
+        own.extend(words::guests(workspace, branch));
         for (ix, line) in own.iter().enumerate() {
             let drawn = self.line((Spot::Foot, ix), line, workspace, branch, p, cx);
             lines.push(match line.warn {
@@ -923,6 +944,20 @@ impl BranchView {
                 .children(lines)
                 .into_any_element()
         })
+    }
+
+    /// The repositories of the branch that are on the computer of another member: there is nothing
+    /// to connect and no copy to make, the agents work there.
+    fn there(&self, workspace: &Workspace, branch: &Branch, p: &Palette) -> Vec<AnyElement> {
+        let line = |text: String| {
+            div()
+                .w_full()
+                .text_size(theme::CAPTION)
+                .text_color(p.ink)
+                .child(text)
+                .into_any_element()
+        };
+        words::there(workspace, branch).into_iter().map(line).collect()
     }
 
     /// The repositories of the branch that are not on this computer, with the way to connect them.
@@ -993,6 +1028,7 @@ impl Render for BranchView {
             self.changes.update(cx, |changes, cx| changes.set_width(width, cx));
             body = body
                 .child(self.people(&workspace, branch, &p, cx))
+                .children(self.there(&workspace, branch, &p))
                 .children(self.not_here(&workspace, branch, &p))
                 .child(div().w_full().flex_1().min_h_0().child(self.changes.clone()));
         }
@@ -1015,8 +1051,9 @@ fn act_words(act: &Act) -> (&'static str, bool) {
     match act {
         Act::Copy(_) => ("Work on it here", true),
         Act::Show(_) => ("Show in Finder", false),
-        Act::Send { agent: false, .. } => ("Send my changes", true),
-        Act::Send { agent: true, .. } => ("Send them", false),
+        Act::Send { whose: Whose::Mine, .. } => ("Send my changes", true),
+        Act::Send { .. } => ("Send them", false),
+        Act::Remove { .. } => ("Remove…", false),
         Act::Undo { .. } => ("Undo…", false),
         Act::StopAgent => ("Stop", false),
         Act::Fix(_) => ("Fix by hand", true),

@@ -13,7 +13,7 @@
 //!  │   • agent works on #fix-login · 2 min · Codex                      │
 //!  │   ⎇ feat/size-guide · 2 files changed · web  [Show changes]        │
 //!  │ ○ Tomo  @tomo  Away · last seen 09:40        [Viewer ▾] [Remove]   │
-//!  │   agent off                                                        │
+//!  │   • Tomo's agent works here in #fix-login, 3 files  [Stop]         │
 //!  └────────────────────────────────────────────────────────────────────┘
 //!  A viewer reads. A participant also writes, asks agents and works in …
 //! ```
@@ -23,7 +23,8 @@
 //! off after "Remove member". Somebody who is not the admin sees the same list without the
 //! selects and without "Remove". What the engine refuses stands under the member it is about.
 //! "Show changes" is there for a member who shows open changes: it opens them in the place of the
-//! list (`worktree_page.rs`).
+//! list (`worktree_page.rs`). An agent of a member who does not have the code can work on this
+//! computer: it stands under its member with "Stop" ([`works_line`]).
 //! Whoever points at a name reads the fingerprint of the computer behind it.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,6 +40,7 @@ use gpui_component::{Disableable as _, h_flex, v_flex};
 
 use super::agent_card::AgentCard;
 use super::branches_page::quiet;
+use super::core_cards::works_line;
 use super::data::{PAUSE, TeamData};
 use super::dialogs::refused;
 use super::forms::ROLES;
@@ -405,6 +407,10 @@ impl PeoplePage {
             .iter()
             .filter(|_| !member.left)
             .map(|run| line(quiet(words::running(run), p).text_color(p.ink).into_any_element()));
+        let guests = workspace.core.iter().flat_map(|core| &core.works);
+        let guests = guests
+            .filter(|work| work.member == member.id)
+            .map(|work| line(works_line(&self.data, workspace, work, false, p, cx)));
         let why = self
             .refusals
             .get(&(workspace.id.clone(), member.id.clone()))
@@ -419,6 +425,7 @@ impl PeoplePage {
             .children(worktrees)
             .children(more)
             .children(runs)
+            .children(guests)
             .children(why);
         let ask = to_ask(workspace, member).map(|handle| {
             let (data, id, text) = (self.data.clone(), workspace.id.clone(), format!("@{handle} "));

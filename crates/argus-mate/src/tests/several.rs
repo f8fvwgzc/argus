@@ -1,4 +1,5 @@
-//! Several agents that one post names: one after the other, and of all agents three at a time.
+//! Several agents that one post names: all of them start at the same time, and each works out
+//! alone which part is its own.
 
 use super::*;
 
@@ -7,58 +8,56 @@ fn all(fakes: &[Arc<Fake>]) {
     fakes.iter().for_each(|fake| fake.round());
 }
 
+/// `asks {count} agents … do part {place}` of the last prompt.
+fn part(fake: &Fake) -> Option<(usize, usize)> {
+    let prompt = fake.last().prompt;
+    let after = |words: &str| {
+        let rest = &prompt[prompt.find(words)? + words.len()..];
+        rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+    };
+    Some((after("A marked post asks ")?, after(", do part ")?))
+}
+
 #[test]
-fn named_agents_start_in_the_order_of_the_post() {
+fn named_agents_start_at_the_same_time() {
     let team = Team::new(&["Bat", "Saraa", "Tomo", "Dorj"]);
     let fakes = ["Bat", "Saraa", "Tomo"].map(|name| Fake::at(&team, name, "answers"));
     let [bat, saraa, tomo] = &fakes;
     team.write("Dorj", "@saraa-agent @bat-agent and @tomo-agent build the login");
-    bat.round();
-    tomo.round();
-    assert!(bat.runs().is_empty() && tomo.runs().is_empty());
-    assert_eq!(bat.codes(), ["order"]);
-    let agent = bat.agent();
-    assert_eq!(
-        agent["waiting"][0]["why"],
-        json!("It starts after Saraa's agent, which was named first.")
-    );
-    // Bat's agent reads what Saraa's agent said, and Tomo's what both said.
-    saraa.says(|_, _| answers("I take the api."));
-    saraa.round();
-    tomo.round();
-    assert!(tomo.runs().is_empty());
-    bat.says(|_, _| answers("Then I take the web."));
-    bat.round();
-    assert!(bat.last().prompt.contains("Saraa: I take the api."));
-    tomo.round();
-    assert!(tomo.last().prompt.contains("Bat: Then I take the web."));
-    // Nobody had to wait for a clock.
+    // None of them has answered when the others begin: the last one that is named goes first.
+    for fake in [tomo, bat, saraa] {
+        assert_eq!(fake.mate.inner.tick(&**fake).len(), 1);
+        assert!(fake.codes().is_empty(), "{:?}", fake.codes());
+    }
+    assert!(team.said().is_empty());
     assert_eq!(team.now(), START);
 }
 
 #[test]
-fn nobody_waits_longer_than_two_minutes_for_another() {
+fn each_of_several_agents_knows_its_part() {
     let team = Team::new(&["Bat", "Saraa", "Tomo", "Dorj"]);
-    let bat = Fake::at(&team, "Bat", "answers");
-    let _others = ["Saraa", "Tomo"].map(|name| Fake::at(&team, name, "answers"));
-    team.write("Dorj", "@saraa-agent @tomo-agent @bat-agent who knows it?");
+    let fakes = ["Bat", "Saraa", "Tomo"].map(|name| Fake::at(&team, name, "answers"));
+    let [bat, saraa, tomo] = &fakes;
+    team.write("Dorj", "@saraa-agent @bat-agent and @tomo-agent build the login");
+    all(&fakes);
+    assert_eq!(
+        [saraa, bat, tomo].map(|fake| part(fake)),
+        [(3, 1), (3, 2), (3, 3)].map(Some)
+    );
+    // One that is asked alone hears nothing of others, also when a person is named with it.
+    team.write("Dorj", "@bat-agent and @saraa who knows it?");
     bat.round();
-    team.pass(239);
-    bat.round();
-    assert!(bat.runs().is_empty());
-    let why = &bat.agent()["waiting"][0]["why"];
-    assert_eq!(why, &json!("It starts after Tomo's agent, which was named first."));
-    team.pass(1);
-    bat.round();
-    assert_eq!(bat.runs().len(), 1);
+    assert_eq!(part(bat), None);
+    assert!(!bat.last().prompt.contains("at the same time"));
 }
 
 #[test]
-fn an_agent_that_cannot_start_is_passed_over() {
+fn an_agent_that_cannot_start_has_no_part() {
     for reason in ["off", "away", "paused", "limit", "older"] {
-        let team = Team::new(&["Bat", "Saraa", "Dorj"]);
+        let team = Team::new(&["Bat", "Saraa", "Tomo", "Dorj"]);
         let bat = Fake::at(&team, "Bat", "answers");
         let saraa = Fake::at(&team, "Saraa", "answers");
+        let _tomo = Fake::at(&team, "Tomo", "answers");
         let told = |standing: Standing| {
             let mut all = team.told.lock().unwrap();
             all.get_mut("m_saraa").unwrap().standing = standing;
@@ -73,51 +72,45 @@ fn an_agent_that_cannot_start_is_passed_over() {
             "limit" => told(Standing::Limit),
             _ => drop(team.told.lock().unwrap().remove("m_saraa")),
         }
-        team.write("Dorj", "@saraa-agent @bat-agent who knows it?");
+        team.write("Dorj", "@saraa-agent @tomo-agent @bat-agent build it");
         bat.round();
-        assert_eq!(bat.runs().len(), 1, "{reason}");
+        assert_eq!(part(&bat), Some((2, 2)), "{reason}");
+        // The only one that is left does all of it.
+        team.write("Dorj", "@saraa-agent @bat-agent build it");
+        bat.round();
+        assert_eq!((bat.runs().len(), part(&bat)), (2, None), "{reason}");
     }
 }
 
 #[test]
-fn of_all_agents_three_start_at_a_time() {
+fn all_agents_start_at_the_same_time() {
     const NAMES: [&str; 8] = ["Bat", "Saraa", "Tomo", "Dorj", "Anu", "Emi", "Oyun", "Ken"];
     let team = Team::new(&NAMES);
     let fakes = NAMES.map(|name| Fake::at(&team, name, "answers"));
     fakes[7].choose(json!({"level": "off"}));
     fakes[7].round();
     team.write("Bat", "@agents who knows why the login fails?");
-    let ran = |fakes: &[Arc<Fake>]| fakes.iter().filter(|fake| !fake.runs().is_empty()).count();
     all(&fakes);
-    assert_eq!(ran(&fakes), 3);
-    let waits = fakes.iter().find(|fake| fake.codes() == ["order"]).unwrap();
-    let why = waits.agent()["waiting"][0]["why"].as_str().unwrap().to_string();
-    assert!(
-        why.starts_with("It starts after ") && why.ends_with("'s agent."),
-        "{why}"
-    );
-    // The others read the first answers, and most have nothing to add.
-    for fake in fakes.iter() {
-        fake.says(|_, run| match run.prompt.contains("The cookie is set") {
-            true => answers("NOTHING TO ADD"),
-            false => answers("It is the cookie."),
-        });
+    let mut parts: Vec<_> = fakes[..7].iter().map(|fake| part(fake).unwrap()).collect();
+    parts.sort_unstable();
+    // Each has a part of its own, without a word between them.
+    assert_eq!(parts, (1..=7).map(|n| (7, n)).collect::<Vec<_>>());
+    assert!(fakes[7].runs().is_empty());
+    assert_eq!((team.said().len(), team.now()), (7, START));
+}
+
+#[test]
+fn two_agents_that_an_agent_asks_start_at_the_same_time() {
+    let team = Team::new(&["Bat", "Saraa", "Tomo", "Dorj"]);
+    let fakes = ["Bat", "Saraa", "Tomo"].map(|name| Fake::at(&team, name, "answers"));
+    let [bat, saraa, tomo] = &fakes;
+    bat.says(|_, _| answers("I need two facts.\n@saraa-agent who reads the cookie?\n@tomo-agent who sets it?"));
+    team.write("Dorj", "@bat-agent why does the login fail?");
+    bat.round();
+    for fake in [tomo, saraa] {
+        assert_eq!(fake.mate.inner.tick(&**fake).len(), 1);
     }
-    team.pass(119);
-    all(&fakes);
-    assert_eq!(ran(&fakes), 3);
-    team.pass(1);
-    all(&fakes);
-    assert_eq!(ran(&fakes), 6);
-    team.pass(120);
-    all(&fakes);
-    assert_eq!(ran(&fakes), 7);
-    assert_eq!(team.said().len(), 3);
-    let quiet = fakes.iter().filter(|fake| {
-        let turns = fake.turns();
-        turns.first().is_some_and(|turn| turn["state"] == json!("nothing"))
-    });
-    assert_eq!(quiet.count(), 4);
+    assert_eq!(team.said().len(), 1);
 }
 
 #[test]

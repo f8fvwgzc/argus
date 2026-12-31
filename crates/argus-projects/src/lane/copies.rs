@@ -54,16 +54,64 @@ impl Copy {
 /// No hook runs, and no filter of the repository's own settings. What git-lfs keeps stays the
 /// note that the repository has of it.
 pub fn make_copy(project: &ProjectInfo, data_dir: &Path, name: &str, whose: Whose, at: &str) -> Result<Copy> {
-    add_again(|| add_copy(project, data_dir, name, whose, at))
+    let end = match whose {
+        Whose::Own => String::new(),
+        Whose::Agent => "-agent".to_string(),
+    };
+    let (copy, place) = add_again(|| add_copy(project, data_dir, name, &end, at, false, &|_| Ok(())))?;
+    // This takes seconds, and changes nothing that others could wait for.
+    super::modules::clone_into(project, &place);
+    Ok(copy)
 }
 
-fn add_copy(project: &ProjectInfo, data_dir: &Path, name: &str, whose: Whose, at: &str) -> Result<Copy> {
+/// The same for the agent of another member, `argus/fix-login-bat-agent` for the `member` `bat`, a
+/// [`super::slug`] too. Nothing is ever started in it, so it gets no `node_modules`, and also the
+/// filters of the account do not run for its files.
+///
+/// `keep` stores which one it will be before anything of it is there. When the program ends
+/// before this returns, [`take_back_copy`] takes away what there is of it.
+pub fn make_guest_copy(
+    project: &ProjectInfo,
+    data_dir: &Path,
+    name: &str,
+    member: &str,
+    at: &str,
+    keep: &dyn Fn(&Copy) -> Result<()>,
+) -> Result<Copy> {
+    if !is_slug(member) {
+        bail!("`{}` is not the short name of a member", crate::bundle::shown(member));
+    }
+    let end = format!("-{member}-agent");
+    Ok(add_again(|| add_copy(project, data_dir, name, &end, at, true, keep))?.0)
+}
+
+/// Take away what is left of a copy that was not made to its end. Nobody has worked in it yet.
+/// `at` is where it was to begin. Whatever else is in a folder of that name stays.
+pub fn take_back_copy(project: &ProjectInfo, copy: &Copy, at: &str) -> Result<()> {
+    check_id(at)?;
+    if !copy.branch.starts_with(FRONT) {
+        bail!("{} is not a branch of a copy", copy.branch);
+    }
+    let _held = hold_for_a_step(&project.root)?;
+    undo(&project.root, &copy.path.to_string_lossy(), &copy.branch, at);
+    Ok(())
+}
+
+fn add_copy(
+    project: &ProjectInfo,
+    data_dir: &Path,
+    name: &str,
+    end: &str,
+    at: &str,
+    for_others: bool,
+    keep: &dyn Fn(&Copy) -> Result<()>,
+) -> Result<(Copy, Place)> {
     if !is_slug(name) {
         bail!("`{}` is not the name of a branch here", crate::bundle::shown(name));
     }
     check_id(at)?;
     let root = &project.root;
-    let held = hold_for_a_step(root)?;
+    let _held = hold_for_a_step(root)?;
     if commit_of(root, at)?.is_none() {
         bail!("{} does not have the commit {}", project.name, &at[..8]);
     }
@@ -80,10 +128,7 @@ fn add_copy(project: &ProjectInfo, data_dir: &Path, name: &str, whose: Whose, at
         let below = format!("{branch}/");
         !taken.contains(branch) && !taken.iter().any(|one| one.starts_with(&below))
     };
-    let name = match whose {
-        Whose::Own => name.to_string(),
-        Whose::Agent => format!("{name}-agent"),
-    };
+    let name = format!("{name}{end}");
     let mut names = std::iter::once(name.clone()).chain((2..=NAMES).map(|n| format!("{name}-{n}")));
     let copy = loop {
         let next = names.next();
@@ -92,9 +137,10 @@ fn add_copy(project: &ProjectInfo, data_dir: &Path, name: &str, whose: Whose, at
             path: parent.join(&next),
             branch: format!("{FRONT}{next}"),
         };
-        if !is_free(&copy.branch) {
+        if !is_free(&copy.branch) || copy.path.symlink_metadata().is_ok() {
             continue;
         }
+        keep(&copy)?;
         // Whoever makes the folder has the name: two can ask for one at the same time.
         match std::fs::create_dir(&copy.path) {
             Ok(()) => break copy,
@@ -117,19 +163,22 @@ fn add_copy(project: &ProjectInfo, data_dir: &Path, name: &str, whose: Whose, at
             path,
             at,
         ];
-        let out = Quiet::at(root, CHECKOUT)?.output(&add)?;
+        let git = match for_others {
+            true => Quiet::for_others(root, CHECKOUT)?,
+            false => Quiet::at(root, CHECKOUT)?,
+        };
+        let out = git.output(&add)?;
         if !out.ok {
             bail!("{}", tail(&String::from_utf8_lossy(&out.stderr)));
         }
-        Place::of(root, &copy.path)
+        let place = Place::of(root, &copy.path)?;
+        if for_others {
+            place.note_for_others()?;
+        }
+        Ok(place)
     })();
     match made {
-        Ok(place) => {
-            // This takes seconds, and changes nothing that others could wait for.
-            drop(held);
-            super::modules::clone_into(project, &place);
-            Ok(copy)
-        }
+        Ok(place) => Ok((copy, place)),
         Err(why) => {
             undo(root, &copy.path.to_string_lossy(), &copy.branch, at);
             bail!("git could not make a copy of the branch: {why:#}")
@@ -345,6 +394,12 @@ fn would_be_lost(said: &str) -> Option<String> {
     ];
     let reasons: Vec<String> = reasons.into_iter().flatten().collect();
     (!reasons.is_empty()).then(|| reasons.join("; "))
+}
+
+/// The copy was made for the agent of another member and nobody works in it any more, but it could
+/// not be removed. From now on it is in the list of the worktrees of its project.
+pub fn leave_copy(root: &Path, copy: &Copy) -> Result<()> {
+    Place::known(root, &copy.path)?.note_left()
 }
 
 /// Remove the folder and its local branch. Refused when it has changes that are not committed, or

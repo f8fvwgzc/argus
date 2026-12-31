@@ -8,16 +8,24 @@
 //! every one of them, here.
 
 use crate::agents::Agents;
+use crate::core::Core;
+use crate::firewall::{self, Firewall};
 use crate::host::{Host, Local, Running, Worktree, CHANGED_FILES};
 use crate::lanes::{Lanes, LanesTold, Movers};
 use crate::look::Known;
-use crate::proto::{AgentTold, ChangesAsk, LaneFetch, Msg, WireCopy, WireMember, WireShared, KNOWS};
+use crate::probe::Looks;
+use crate::proto::{
+    AgentTold, ChangesAsk, CoreAsk, LaneFetch, Msg, WireCopy, WireGuest, WireMember, WireShared, KNOWS, LANES,
+};
 use crate::records::{
     member_record, shared_record, workspace_record, DraftRec, MemberRec, PostRec, Refs, Rows, SharedRec, WorkspaceRec,
 };
 use crate::repos::Repos;
 use crate::text::{clean_line, clean_path, NAME_CHARS};
-use crate::{net, wire, Event, Events, Fingerprint, Identity, InviteLink, Link, Member, Options, Stream, TeamConfig};
+use crate::there::There;
+use crate::{
+    net, wire, Address, Event, Events, Fingerprint, Identity, InviteLink, Link, Member, Options, Stream, TeamConfig,
+};
 use anyhow::{Context, Result};
 use argus_projects::bundle::{check_branch, is_commit_id};
 use serde_json::Value;
@@ -76,6 +84,21 @@ pub struct Pace {
     pub retry: Duration,
     /// How often a computer that still writes a bundle says so to the one that waits for it.
     pub wait: Duration,
+    /// How long the link listens and nobody else of a workspace is there until that is said,
+    /// and how often it is looked why.
+    pub lost: Duration,
+    /// How often the firewall of this computer is looked at while the link is on.
+    pub firewall: Duration,
+    /// How long the agent of a member keeps its place here when that member is not connected,
+    /// when it asks for nothing, and in all.
+    pub guest_lost: Duration,
+    pub guest_idle: Duration,
+    pub guest_most: Duration,
+    /// How long the end of a turn waits for the other computer it worked at, when that cannot be
+    /// reached.
+    pub end_waits: Duration,
+    /// How often this computer looks for folders of guests that nobody needs any more.
+    pub tidy: Duration,
     /// Tests only: how much longer it takes to write a bundle.
     #[cfg(test)]
     pub(crate) slow_bundle: Duration,
@@ -92,6 +115,13 @@ impl Default for Pace {
             transfer: Duration::from_secs(600),
             retry: Duration::from_secs(5),
             wait: crate::link::WAIT_EVERY,
+            lost: net::hurried(Duration::from_secs(60)),
+            firewall: net::hurried(Duration::from_secs(300)),
+            guest_lost: Duration::from_secs(120),
+            guest_idle: Duration::from_secs(20 * 60),
+            guest_most: Duration::from_secs(70 * 60),
+            end_waits: Duration::from_secs(120),
+            tidy: Duration::from_secs(60),
             #[cfg(test)]
             slow_bundle: Duration::ZERO,
         }
@@ -103,6 +133,9 @@ impl Default for Pace {
 pub struct TeamOptions {
     pub link: Options,
     pub pace: Pace,
+    /// Tests only: the program that is asked what this computer's firewall does.
+    #[cfg(test)]
+    pub(crate) firewall: Option<PathBuf>,
 }
 
 /// So many of something in a stretch of time, and no more.
@@ -151,6 +184,8 @@ pub(crate) struct Place {
     /// Its copies of the branches, for [`crate::lanes`].
     #[allow(dead_code)]
     pub copies: Vec<WireCopy>,
+    /// The copies there in which the agents of other members work.
+    pub guests: Vec<WireGuest>,
 }
 
 /// What this computer knows of a member right now. Nothing of it is stored.
@@ -163,6 +198,8 @@ pub(crate) struct Live {
     pub places: BTreeMap<String, Place>,
     /// The repositories that are connected on its computer, as it said last.
     pub here: Vec<String>,
+    /// It lets the agents of members work on those.
+    pub agents_here: bool,
     pub agent: Option<AgentTold>,
     pub told: Told,
     /// Its new posts.
@@ -193,6 +230,7 @@ impl Default for Live {
             presence: None,
             places: BTreeMap::new(),
             here: Vec::new(),
+            agents_here: false,
             agent: None,
             told: Told::default(),
             bucket: Bucket::new(POSTS_A_MINUTE, POSTS_A_MINUTE),
@@ -340,11 +378,17 @@ impl Space {
     /// not take a post whose number they know. What members of today offered stays with what
     /// was fetched of it, until their next list. This computer's own offers ended when it
     /// heard that it was off: its person makes them again. One that never heard it goes on.
+    /// Whether the agents of members may work here is asked again when this computer was taken
+    /// off: that was said to the ones who were in the workspace then.
     pub(crate) fn go_on_from(&mut self, old: &Space) {
         self.rec.last_seq = old.rec.last_seq;
         self.rec.heads = old.rec.heads.clone();
         self.rec.agents_read = old.rec.agents_read;
         self.rec.show_open = old.rec.show_open;
+        self.rec.agents_here = old
+            .rec
+            .agents_here
+            .filter(|_| !old.rec.removed && old.admin == self.admin);
         self.rec.created_at = old.rec.created_at;
         self.index = old.index.clone();
         self.drafts = old.drafts.clone();
@@ -400,6 +444,19 @@ pub(crate) struct Pending {
     pub failed: Option<String>,
 }
 
+/// Whether the address the link should listen on is one of this computer's now.
+pub(crate) enum LinkPlace {
+    /// It is there. So it is when the link is off, and for an address the link never binds
+    /// to: then the link says itself why it does not start there.
+    Here,
+    /// The link belongs at another address, in a network the person said yes to. It goes on
+    /// there by itself.
+    Moves(Address),
+    /// It is gone: another Wi-Fi, a new lease, a VPN that went off. No address of now is in
+    /// a network the person said yes to, and these are the ones there are.
+    Gone(Vec<Address>),
+}
+
 /// A workspace this computer was admitted to and could not take: its host is told goodbye.
 struct Farewell {
     workspace: String,
@@ -407,6 +464,11 @@ struct Farewell {
     told: Option<Instant>,
     until: Instant,
 }
+
+/// So long the connection stays for a goodbye that was sent. A host that heard it closes the
+/// connection itself; it stays longer only when the two have another workspace too, or when
+/// the network is slow, and then the goodbye would be lost with it.
+const HEARS: Duration = Duration::from_secs(5);
 
 pub(crate) struct State {
     pub config: TeamConfig,
@@ -437,6 +499,11 @@ pub(crate) struct Inner {
     worker: Mutex<Option<JoinHandle<()>>>,
     looker: Mutex<Option<JoinHandle<()>>>,
     pub movers: Movers,
+    pub core: Core,
+    pub there: There,
+    /// Why nobody of a workspace answers. Taken after the state.
+    pub looks: Arc<Mutex<Looks>>,
+    pub firewall: Firewall,
     pub stop: AtomicBool,
     /// This computer fetches a branch. One at a time.
     pub busy: AtomicBool,
@@ -485,6 +552,9 @@ impl Team {
             complain("team.json could not be read: the link is off until its settings are saved again");
             TeamConfig::default()
         });
+        let program = firewall::program(options.link.lab);
+        #[cfg(test)]
+        let program = options.firewall.or(program);
         let (link, events) = Link::new(identity, options.link);
         Ok(Team {
             inner: Arc::new(Inner {
@@ -504,6 +574,10 @@ impl Team {
                 worker: Mutex::new(None),
                 looker: Mutex::new(None),
                 movers: Movers::default(),
+                core: Core::default(),
+                there: There::default(),
+                looks: Arc::default(),
+                firewall: Firewall::new(program),
                 stop: AtomicBool::new(false),
                 busy: AtomicBool::new(false),
                 serving: AtomicUsize::new(0),
@@ -559,6 +633,7 @@ impl Team {
                 let _ = looker.join();
             }
         }
+        self.inner.close_core();
         self.inner.close_lanes();
         self.inner.link.stop();
     }
@@ -771,7 +846,7 @@ impl Inner {
     /// The connected members of `space` whose Argus knows every message of this one. An
     /// earlier Argus drops a message it does not know, but it need not get it at all.
     pub(crate) fn knowing(&self, space: &Space) -> Vec<Fingerprint> {
-        let knows = |id: &Fingerprint| space.live.get(id).is_some_and(|l| l.connected && l.told.v >= KNOWS);
+        let knows = |id: &Fingerprint| space.live.get(id).is_some_and(|l| l.connected && l.told.v >= LANES);
         space.others().map(|(id, _)| *id).filter(knows).collect()
     }
 
@@ -863,6 +938,8 @@ impl Inner {
                 ticked = Instant::now();
                 self.tick();
                 self.tick_lanes(host);
+                self.tick_core(host);
+                self.pay_all();
             }
         }
     }
@@ -903,6 +980,11 @@ impl Inner {
                     self.serve_changes(host, from, ask, stream);
                 }
             }
+            Some("core") => {
+                if let Ok(ask) = serde_json::from_value::<CoreAsk>(header) {
+                    self.serve_core(host, from, ask, stream);
+                }
+            }
             _ => self.serve_fetch(host, from, header, stream),
         }
     }
@@ -911,6 +993,8 @@ impl Inner {
     /// not answered. This computer's own state is the looker's work, which asks git.
     pub(crate) fn tick(&self) {
         self.keep_link_on();
+        self.firewall.watch(self.link.status().since, self.pace.firewall);
+        self.look_for_the_lost();
         self.finish_farewells();
         for member in self.link.take_not_known() {
             self.not_known(member);
@@ -955,46 +1039,90 @@ impl Inner {
         }
     }
 
-    /// Whether the link is switched on for an address that is not one of this computer's
-    /// any more: another Wi-Fi, a new lease, a VPN that went off. An address the link
-    /// never binds to is not meant: the link says itself why it does not start there.
-    pub(crate) fn address_gone(&self, config: &TeamConfig) -> bool {
-        let Some(ip) = config.address.filter(|_| config.on) else {
-            return false;
+    pub(crate) fn link_place(&self, config: &TeamConfig) -> LinkPlace {
+        let bindable = config.bind().filter(|bind| net::may_bind(bind.ip(), self.link.lab()));
+        let Some(bind) = bindable else {
+            return LinkPlace::Here;
         };
-        net::may_bind(ip, self.link.lab()) && !self.link.addresses().iter().any(|address| address.ip == ip)
+        let now = self.link.addresses();
+        match config.place(&now) {
+            Some(place) if place.ip == bind.ip() => LinkPlace::Here,
+            Some(place) => LinkPlace::Moves(place.clone()),
+            None => LinkPlace::Gone(now),
+        }
     }
 
-    /// The link is on when the user's switch says so: one that stopped by itself, or could
-    /// not be bound, is tried again.
+    /// The link is on, and at the address it belongs to, when the user's switch says so. One
+    /// that stopped by itself, or could not be bound, is tried again. One whose address is
+    /// gone goes on in a network the person said yes to, and in no other.
     fn keep_link_on(&self) {
         let mut st = self.state();
-        let Some(bind) = st.config.bind() else {
+        if self.stop.load(SeqCst) {
             return;
-        };
-        let listening = self.link.status().listening;
-        if self.address_gone(&st.config) {
+        }
+        let status = self.link.status();
+        match self.link_place(&st.config) {
             // A socket on an address this computer no longer has hears nobody and says
             // nothing. Closed, it is bound again as soon as the address is back.
+            LinkPlace::Gone(_) => {
+                drop(st);
+                if status.listening {
+                    self.link.stop();
+                }
+                return;
+            }
+            LinkPlace::Moves(address) => {
+                st.config.address = Some(address.ip);
+                st.retry_at = None;
+                self.keep_config(&st.config);
+            }
+            LinkPlace::Here => {}
+        }
+        let Some(bind) = st.config.bind() else {
+            // The switch went off while the link was being bound.
             drop(st);
-            if listening && !self.stop.load(SeqCst) {
+            if status.listening {
                 self.link.stop();
             }
             return;
+        };
+        if status.bound.map(|at| (at.ip(), at.port())) == Some((bind.ip(), bind.port())) {
+            if st.config.networks.is_empty() {
+                self.remember_first(&mut st.config);
+            }
+            return;
         }
+        // Without a port that is bound: again, but not all the time. Bound somewhere else:
+        // the address changed a moment ago.
         let waits = st.retry_at.is_some_and(|at| Instant::now() < at);
-        if self.stop.load(SeqCst) || listening || waits {
+        if waits && !status.listening {
             return;
         }
         st.retry_at = Some(Instant::now() + self.pace.restart);
         drop(st);
-        let _ = self.link.start(bind);
+        let _ = self.link.rebind(bind);
+    }
+
+    /// An earlier Argus did not write down the network its link was turned on in. The person
+    /// said yes to it there and then.
+    fn remember_first(&self, config: &mut TeamConfig) {
+        let now = self.link.addresses();
+        if let Some(address) = now.iter().find(|address| Some(address.ip) == config.address) {
+            config.remember(address);
+            self.keep_config(config);
+        }
+    }
+
+    fn keep_config(&self, config: &TeamConfig) {
+        if config.save(&self.data_dir).is_err() {
+            complain("the settings of the team link could not be stored");
+        }
     }
 
     fn finish_farewells(&self) {
         let mut st = self.state();
         let now = Instant::now();
-        let over = |f: &Farewell| f.told.is_some_and(|at| at.elapsed() >= Duration::from_millis(300)) || now >= f.until;
+        let over = |f: &Farewell| f.told.is_some_and(|at| at.elapsed() >= HEARS) || now >= f.until;
         let (done, kept): (Vec<Farewell>, Vec<Farewell>) = st.farewells.drain(..).partition(over);
         st.farewells = kept;
         for farewell in done {
@@ -1007,19 +1135,32 @@ impl Inner {
     /// Connect to `host` only to say that this computer does not take the workspace, or
     /// has left it while `host` could not be told.
     pub(crate) fn farewell(&self, st: &mut State, workspace: &str, host: Fingerprint, addresses: Vec<SocketAddr>) {
-        self.link.set_workspace(
-            workspace,
-            vec![Member {
-                fingerprint: host,
-                addresses,
-            }],
-        );
+        self.open_for(workspace, host, addresses);
         // At once when the two are connected already, through another workspace: no
         // `connected` event will come for it. Else when the connection is there.
         let bye = Msg::Bye {
             w: workspace.to_string(),
         };
         let told = self.link.send(&host, &bye).is_ok().then(Instant::now);
+        Self::keep_farewell(st, workspace, host, told);
+    }
+
+    /// The host was sent a goodbye on the connection that is there: it stays until it is heard.
+    pub(crate) fn let_hear(&self, st: &mut State, workspace: &str, host: Fingerprint, addresses: Vec<SocketAddr>) {
+        self.open_for(workspace, host, addresses);
+        Self::keep_farewell(st, workspace, host, Some(Instant::now()));
+    }
+
+    /// Of `workspace` only the connection to `host` is left.
+    fn open_for(&self, workspace: &str, host: Fingerprint, addresses: Vec<SocketAddr>) {
+        let host = Member {
+            fingerprint: host,
+            addresses,
+        };
+        self.link.set_workspace(workspace, vec![host]);
+    }
+
+    fn keep_farewell(st: &mut State, workspace: &str, host: Fingerprint, told: Option<Instant>) {
         st.farewells.push(Farewell {
             workspace: workspace.to_string(),
             host,
@@ -1038,8 +1179,7 @@ impl Inner {
             let bye = Msg::Bye {
                 w: farewell.workspace.clone(),
             };
-            let _ = self.link.send(&member, &bye);
-            farewell.told = Some(Instant::now());
+            farewell.told = self.link.send(&member, &bye).is_ok().then(Instant::now);
         }
         for space in st.spaces.values_mut() {
             self.meet(host, space, member, address, false);
@@ -1153,6 +1293,14 @@ impl Inner {
 
     fn gone(&self, host: &dyn Host, member: Fingerprint, why: &'static str) {
         let mut st = self.state();
+        for farewell in st.farewells.iter_mut().filter(|f| f.host == member) {
+            match why == CUT_BY_THE_OTHER_SIDE {
+                // It heard the goodbye.
+                true => farewell.until = Instant::now(),
+                // What was on its way is lost: it is said again on the next connection.
+                false => farewell.told = None,
+            }
+        }
         for space in st.spaces.values_mut() {
             if !space.members.contains_key(&member) || member == space.me {
                 continue;
@@ -1273,7 +1421,17 @@ impl Inner {
             Msg::Bye { .. } => self.on_bye(host, space, from),
             // A viewer changes nothing for the others and has nothing to tell.
             _ if role == VIEWER => {}
-            Msg::Repos { list, here, .. } => self.on_repos(host, space, from, list, here),
+            Msg::Repos {
+                list,
+                here,
+                agents_here,
+                ..
+            } => {
+                self.on_repos(host, space, from, list, here);
+                if let Some(live) = space.live.get_mut(&from) {
+                    live.agents_here = agents_here;
+                }
+            }
             Msg::Lanes { list, .. } => self.on_lanes(host, space, from, list),
             Msg::Heads { rid, list, .. } => self.on_heads(host, space, from, rid, list),
             Msg::Places {
@@ -1281,10 +1439,16 @@ impl Inner {
                 worktrees,
                 running,
                 copies,
+                guests,
                 ..
-            } => self.on_places(host, space, from, rid, Local { worktrees, running }, copies),
+            } => {
+                let local = Local { worktrees, running };
+                let told = Place { local, copies, guests };
+                self.on_places(host, space, from, rid, told);
+            }
             Msg::Agent { told, .. } => self.on_agent(space, from, told),
             Msg::Rules { rules, .. } => self.on_rules(host, space, from, rules),
+            Msg::Ended { turn, why, .. } => self.on_ended(from, &turn, &why),
         }
     }
 
@@ -1299,11 +1463,11 @@ impl Inner {
         let (answer, told_before) = (std::mem::take(&mut live.answer), live.told_mine);
         live.told_mine |= may_post;
         // It says which messages it knows. From now on it gets those of this version.
-        let first = live.told.v < KNOWS && v >= KNOWS;
+        let first = live.told.v < LANES && v >= LANES;
         live.told.v = v;
-        if v < KNOWS {
+        if v < LANES {
             // Its user went back to an earlier Argus, which has no agent for this.
-            (live.agent, live.here) = (None, Vec::new());
+            (live.agent, live.here, live.agents_here) = (None, Vec::new(), false);
             live.places.clear();
         }
         if let Some(rec) = space.members.get_mut(&from).filter(|rec| rec.version != v) {
@@ -1314,7 +1478,7 @@ impl Inner {
             // It was told while it may not have had this workspace: once more, now that it has.
             self.greet(space, from, false);
         }
-        if first || answer && v >= KNOWS {
+        if first || answer && v >= LANES {
             self.greet_more(space, from);
         }
         // It knows a later post of this computer than this computer does (its records were

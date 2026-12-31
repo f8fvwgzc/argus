@@ -3,7 +3,9 @@
 //!
 //! Nothing here starts a model run or changes a folder a person works in: what comes from
 //! another computer is stored and shown, and code lands only in refs of its own and in the
-//! copies Argus made for the branches of a workspace.
+//! copies Argus made for the branches of a workspace. When the user of this computer allowed
+//! it, the agent of a member reads and changes files here too, one call after the other, and
+//! only in such copies and in a folder Argus made to read in.
 //!
 //! # The link (the lower layer)
 //!
@@ -12,12 +14,14 @@
 //!
 //! - [`identity`]: this computer's key and certificate (`<data dir>/team/device.key` and
 //!   `device.crt`, mode 0600) and its [`Fingerprint`], the SHA-256 of the certificate.
-//! - [`config`]: `<data dir>/team.json` (mode 0600): on, port, address, device name.
-//! - [`net`]: the addresses of this computer, each labelled `lan`, `vpn` or `loopback`, and
-//!   which source addresses count as private.
+//! - [`config`]: `<data dir>/team.json` (mode 0600): on, port, address, device name, and the
+//!   networks the user turned the link on in.
+//! - [`net`]: the addresses of this computer with their networks, each labelled `lan`, `vpn` or
+//!   `loopback`, and which source addresses count as private.
 //! - [`wire`]: frames (a 4-byte length and JSON, at most 256 KiB) and the stream kinds.
 //! - [`pair`]: the invite link text, the 6-character code, join requests and lockout.
 //! - [`link`]: the QUIC endpoint on its own thread, and the calls the layer above uses.
+//! - `probe.rs`: why nobody answers at an address, as a sentence for the person.
 //!
 //! ## How the layer above uses it
 //!
@@ -63,19 +67,21 @@
 //! | Call | What it does |
 //! |---|---|
 //! | [`Link::start`], [`Link::stop`], [`Link::status`] | Bind the one UDP port, close it, and say what is true now (the link thread's own death included). |
+//! | [`Link::rebind`] | Bind it at another address. Every member is dialled from there at once, and joins that wait go on. |
 //! | [`Link::set_workspace`], [`Link::drop_workspace`] | Set the allow list of one workspace. The link allows the union of all lists. |
 //! | [`Link::send`] | One frame to a connected member (at most 256 KiB). |
 //! | [`Link::open_stream`] | A two-way byte stream to a member, opened with a header frame. The other side gets [`Event::Stream`]. |
 //! | [`Link::open_invite`], [`Link::open_invite_with`], [`Link::shown_invite`], [`Link::close_invite`], [`Link::invite`] | The host's invite: link text and code, for one computer and 10 minutes or as [`pair::Terms`] say. In memory only. |
 //! | [`Link::join_requests`], [`Link::decide_join`] | Requests that passed the code and wait for the admin. |
-//! | [`Link::join`], [`Link::joins`], [`Link::forget_join`] | The joiner's side: ask the host, then learn `waiting`, `joined` or `refused`. |
+//! | [`Link::join`], [`Link::joins`], [`Link::forget_join`] | The joiner's side: look for the host, ask it, then learn `waiting`, `joined` or `refused`; and stop that. |
 //!
 //! ## Pairing, step by step
 //!
 //! 1. Host, on the admin's click: [`Link::open_invite`] gives the link text and the code.
 //! 2. Joiner: [`InviteLink::parse`] the pasted text, then [`Link::join`] with the typed code
 //!    and name. The joiner's link dials the host, talks to nobody but the certificate the
-//!    link names, and sends one small frame.
+//!    link names, and sends one small frame. A host that does not answer is looked for during
+//!    ten minutes, and [`JoinStatus::hint`] says why it does not, as far as that can be known.
 //! 3. Host: a right code takes a place of the invite and gives [`Event::JoinRequest`]. Nobody
 //!    is a member yet. The joiner gets [`Event::JoinResult`] with [`JoinState::Waiting`] and
 //!    asks again every few seconds. The place is free again when that computer goes.
@@ -91,6 +97,8 @@
 //! ## What the link promises
 //!
 //! - Nothing is bound while it is off, and only the one chosen address while it is on.
+//! - Nobody is searched for. A packet goes only to the address in a pasted link or to one of a
+//!   member: no broadcast, no multicast, no walk through a network.
 //! - A source address that is not private starts no connection. Only a packet of an unknown
 //!   QUIC version gets an answer, wherever it comes from: the versions this side speaks.
 //! - A certificate that is no member is heard only while an invite is open, or while its own
@@ -112,8 +120,8 @@
 //! - A frame on a connection that breaks is lost. Catch up by sequence numbers.
 //! - `MemberGone` and `MemberConnected` for one member can follow each other closely when
 //!   both sides dialled at the same moment and one connection gave way to the other.
-//! - [`Link::start`], [`Link::stop`] and [`Link::open_stream`] wait (for the thread, or up
-//!   to 15 seconds for the stream). The other calls only take a lock.
+//! - [`Link::start`], [`Link::rebind`], [`Link::stop`] and [`Link::open_stream`] wait (for the
+//!   thread, or up to 15 seconds for the stream). The other calls only take a lock.
 //! - The link checks who may connect. What a member may do in a workspace (its role, and whether
 //!   it belongs to the workspace a frame names) is for the layer above to check on every frame.
 
@@ -139,8 +147,10 @@
 //! | `handles.rs` | The names after `@` and `#`, and which of them count in a post. |
 //! | `agents.rs`, `block.rs` | What the crate that runs this computer's agent gets and gives. |
 //! | `look.rs`, `overlap.rs` | The looker, and the files that both sides change now. |
+//! | `core.rs`, `there.rs` | The agents of members at work here, and work on a repository that is not here, at a member who has it. |
 //! | `transfer.rs`, `repo.rs` | Fetching a branch a teammate shared, and all reading with git. |
 //! | `act.rs`, `api.rs` | What the user's clicks do, and the answers. |
+//! | `probe.rs`, `firewall.rs` | Why nobody is there: a look at the member that is looked for, and whether the firewall of this Mac keeps the others out. |
 //! | `proto.rs`, `records.rs` | The messages and the records. |
 //!
 //! | Call | What it does |
@@ -164,6 +174,8 @@
 //! ## Beside an earlier Argus
 //!
 //! A computer says in its `hello` of a workspace which messages it knows ([`proto::KNOWS`]).
+//! Since [`proto::LANES`] these are all of them, and only the work of agents at another member
+//! needs more.
 //! One that does not say it gets the first eight kinds and nothing else, and what those hold
 //! did not change: the chat, the first repository's worktrees and runs, shared branches. The
 //! link's own `hello` stays as it is, because an earlier program closes a connection with
@@ -196,6 +208,9 @@
 //!   this computer: presence counts them and names only changed files that git tracks. In a
 //!   copy of a workspace's branch new files are shown to those who take part, like the other
 //!   changes there (`changes.rs`).
+//! - The agent of a member reads and changes files here only when the user of this computer said
+//!   yes, in the tracked files of a connected repository, in folders Argus made for it, and each
+//!   call is asked anew (`core.rs`). Nothing it sends is started here.
 //! - A teammate's text reaches a model only through [`fence`], and the fields of a
 //!   `note:` line only when each is plain ([`text::field_ok`]).
 //! - Nothing of a post, a name or a code is written to a log.
@@ -206,7 +221,9 @@
 //!   with it, if [`Team::start`] was not called before. Call [`Team::start`] at boot, so
 //!   that a link that is switched on listens without waiting for the app.
 //! - The link is started again by the worker when it stopped by itself; why it is not
-//!   listening is in `GET team` under `error`.
+//!   listening is in `GET team` under `error`. When its address is gone, it goes on at the
+//!   address this computer has now in a network the user turned it on in. In any other network
+//!   it stays closed until the user chooses an address there (`moved`).
 //! - `last_seq` of a workspace counts posts and overlaps that are new. [`Block::seq`] is
 //!   that number; hand it back as [`Ask::last_seq`] for the next turn of the conversation.
 //! - With the switch off, [`Team::team_block`] is `None`, [`Team::note_lines`] is empty
@@ -218,7 +235,9 @@ mod api;
 pub mod block;
 mod changes;
 pub mod config;
+mod core;
 pub mod fence;
+mod firewall;
 mod handles;
 pub mod host;
 pub mod identity;
@@ -229,6 +248,7 @@ pub mod net;
 mod overlap;
 pub mod pair;
 mod posts;
+mod probe;
 pub mod proto;
 pub mod records;
 pub mod repo;
@@ -237,6 +257,7 @@ mod rule;
 mod streams;
 pub mod team;
 pub mod text;
+pub mod there;
 mod transfer;
 pub mod wire;
 
@@ -249,8 +270,8 @@ pub use config::TeamConfig;
 pub use host::{Agent, Ask, Block, Host, Local, Run, RunEvent, Running, Worktree};
 pub use identity::{Fingerprint, Identity};
 pub use link::{
-    ByteReader, ByteWriter, Event, Events, JoinState, JoinStatus, Link, LinkError, LinkStatus, Member, Options,
-    PeerStatus, Stream,
+    ByteReader, ByteWriter, Event, Events, JoinState, JoinStatus, Knocked, Link, LinkError, LinkStatus, Member,
+    Options, PeerStatus, Stream,
 };
 pub use look::FolderSeen;
 pub use net::{Address, AddressKind};

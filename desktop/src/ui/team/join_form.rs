@@ -13,9 +13,10 @@
 //!
 //! The address is asked only while the team link is off. After the request went out the dialog
 //! says "Looking for 192.168.1.20…" until that computer answered, then that the admin has to
-//! let this computer in. Let in, the dialog closes and the chat shows; refused, the form is
-//! there again with the reason and what was typed. No repository is asked for: what of this
-//! computer the team sees is a choice of its own, in the workspace.
+//! let this computer in. While nobody answers it says why, and what the person can do; "Stop"
+//! ends the request and gives the form back. Let in, the dialog closes and the chat shows;
+//! refused, the form is there again with the reason and what was typed. No repository is asked
+//! for: what of this computer the team sees is a choice of its own, in the workspace.
 
 use std::time::Duration;
 
@@ -29,11 +30,11 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{Disableable as _, WindowExt as _, h_flex, v_flex};
 
 use super::data::TeamData;
-use super::dialogs::{field, fingerprint_box, label, plain_refusal, quiet, refused, refused_field};
+use super::dialogs::{field, fingerprint_box, label, notice, plain_refusal, quiet, refused, refused_field};
 use super::form_parts::{self, address_field, link_first, who_you_are};
 use super::new_form::first_name;
-use super::{calls, words};
-use crate::api::team::{self, JoinAnswer, JoinState};
+use super::{calls, link_words, words};
+use crate::api::team::{self, JoinAnswer, JoinState, Joining};
 use crate::state::{AppState, Rail, WorkspacePart};
 use crate::theme::{self, Palette};
 use crate::ui::overlay::{self, Width};
@@ -82,6 +83,13 @@ pub fn waiting_note(reached: Option<bool>, silent: bool, soon: bool) -> Option<&
         (Some(true), _) if soon => return None,
         _ => "The admin sees your name, your address and this fingerprint, and decides. Read it to them when they ask.",
     })
+}
+
+/// Why the host does not answer, as the engine says it: only while it was not reached.
+fn why_silent(joining: Option<&Joining>) -> Option<String> {
+    let joining = joining.filter(|joining| joining.reached == Some(false))?;
+    let why = joining.hint.as_deref().map(str::trim).filter(|why| !why.is_empty())?;
+    Some(why.to_string())
 }
 
 /// Why a request to join ended without letting this computer in, in a sentence.
@@ -180,6 +188,8 @@ struct JoinForm {
     asked: Option<(String, i64)>,
     /// Since when its host is known to have answered.
     found: Option<i64>,
+    /// The engine listed it: when it is not in the list any more, somebody stopped it.
+    listed: bool,
     /// The workspaces that were listed when it was sent: a new one is the one it led to.
     before: Vec<String>,
     refusal: Option<(JoinField, SharedString)>,
@@ -229,6 +239,7 @@ pub fn open(data: &Entity<TeamData>, window: &mut Window, cx: &mut App) {
             sent: false,
             asked: None,
             found: None,
+            listed: false,
             before: Vec::new(),
             refusal: None,
             again: false,
@@ -325,7 +336,7 @@ impl JoinForm {
     fn took(&mut self, join: JoinState, window: &mut Window, cx: &mut Context<Self>) {
         match joined(&join.state) {
             Joined::Waiting => {
-                (self.asked, self.found) = (Some((join.id, unix_now())), None);
+                (self.asked, self.found, self.listed) = (Some((join.id, unix_now())), None, false);
                 self.draw_after(SILENT_AFTER, cx);
             }
             Joined::In => {
@@ -357,6 +368,10 @@ impl JoinForm {
         let Some((id, _)) = self.asked.clone() else { return };
         let joining = self.data.read(cx).link.as_ref();
         let joining = joining.and_then(|link| link.joining.iter().find(|joining| joining.id == id));
+        if joining.is_none() && self.listed {
+            return self.type_again();
+        }
+        self.listed = joining.is_some();
         if self.found.is_none() && joining.is_some_and(|joining| joining.reached == Some(true)) {
             self.found = Some(unix_now());
             self.draw_after(ASKS_A_PERSON, cx);
@@ -372,6 +387,11 @@ impl JoinForm {
         if let Some(join) = found.filter(|join| joined(&join.state) != Joined::Waiting) {
             self.took(join, window, cx);
         }
+    }
+
+    /// Back to the form with what was typed: the link may be an old one.
+    fn type_again(&mut self) {
+        (self.asked, self.again) = (None, true);
     }
 
     /// Closes the dialog and shows the chat of the workspace, once it is listed.
@@ -405,7 +425,16 @@ impl JoinForm {
         let reached = joining.and_then(|joining| joining.reached);
         let silent = unix_now() - since >= SILENT_AFTER;
         let soon = self.found.is_none_or(|at| unix_now() - at < ASKS_A_PERSON);
-        let note = waiting_note(reached, silent, soon);
+        let why = why_silent(joining);
+        // Nobody can see the fingerprint before that computer answers.
+        let note = waiting_note(reached, silent, soon).filter(|_| why.is_none());
+        let why = why.map(|why| {
+            v_flex()
+                .w_full()
+                .gap(theme::MD)
+                .child(notice(why, p))
+                .child(quiet(link_words::LOOKS_ON, p))
+        });
         let fingerprint = link.map(|link| link.fingerprint.clone()).unwrap_or_default();
         v_flex()
             .gap(theme::MD)
@@ -422,6 +451,7 @@ impl JoinForm {
                             .child(waiting_words(host, reached, soon)),
                     ),
             )
+            .children(why)
             .children(note.map(|note| {
                 let whole = v_flex()
                     .w_full()
@@ -437,6 +467,13 @@ impl JoinForm {
             .into_any_element()
     }
 
+    /// The engine can end the request that waits.
+    fn can_stop(&self, id: &str, cx: &App) -> bool {
+        let link = self.data.read(cx).link.as_ref();
+        let joining = link.and_then(|link| link.joining.iter().find(|joining| joining.id == id));
+        joining.is_some_and(|joining| joining.can_stop)
+    }
+
     /// Whether the host did not answer for long enough to look at what was typed again.
     fn is_silent(&self, id: &str, since: i64, cx: &App) -> bool {
         let link = self.data.read(cx).link.as_ref();
@@ -450,15 +487,24 @@ impl Render for JoinForm {
         let p = theme::palette(cx);
         if let Some((id, since)) = self.asked.clone() {
             let body = self.waiting(&id, since, &p, cx);
-            // Back to what was typed: the link may be an old one.
-            let again = self.is_silent(&id, since, cx).then(|| {
+            // An engine that cannot end a request leaves it: then only the form comes back.
+            let again = (!self.can_stop(&id, cx) && self.is_silent(&id, since, cx)).then(|| {
                 overlay::button("team-join-again", "Try again").on_click(cx.listener(|this, _, _, cx| {
-                    (this.asked, this.again) = (None, true);
+                    this.type_again();
+                    cx.notify();
+                }))
+            });
+            let stop = self.can_stop(&id, cx).then(|| {
+                let id = id.clone();
+                overlay::button("team-join-stop", "Stop").on_click(cx.listener(move |this, _, _, cx| {
+                    this.data.update(cx, |data, cx| data.stop_joining(&id, cx));
+                    this.type_again();
                     cx.notify();
                 }))
             });
             let foot = overlay::foot()
                 .children(again)
+                .children(stop)
                 .child(overlay::button("team-join-close", "Close").on_click(|_, window, cx| window.close_dialog(cx)));
             return overlay::inside(body, foot, window);
         }
@@ -599,6 +645,20 @@ mod tests {
             "The code is not the one of this invite."
         );
         assert!(ended_words("failed", None).starts_with("It did not work."));
+    }
+
+    #[test]
+    fn why_nobody_answers_is_said_only_until_the_host_did() {
+        let joining = |reached: Option<bool>, hint: &str| Joining {
+            reached,
+            hint: Some(hint.into()),
+            ..Default::default()
+        };
+        let why = "No computer answers at 192.168.1.20.";
+        assert_eq!(why_silent(Some(&joining(Some(false), why))).as_deref(), Some(why));
+        assert_eq!(why_silent(Some(&joining(Some(true), why))), None);
+        assert_eq!(why_silent(Some(&joining(Some(false), " "))), None);
+        assert_eq!(why_silent(None), None);
     }
 
     #[test]

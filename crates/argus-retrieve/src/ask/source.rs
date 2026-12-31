@@ -8,6 +8,7 @@
 use super::forms::Access;
 use argus_core::inside::open_inside;
 use argus_core::lang;
+use argus_core::secrets::leads_to_secret;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::Read as _;
@@ -129,8 +130,12 @@ fn read_lines(root: &Path, files: &[String], words: &[&str], tables: bool, until
     all
 }
 
-/// `None` for a file that is too large to be source, too.
+/// `None` for a file that is too large to be source, too, and for a link to one that is likely to
+/// hold passwords: what is hidden in it goes by its name.
 fn bytes_of(root: &Path, path: &str) -> Option<Vec<u8>> {
+    if root.join(path).is_symlink() && leads_to_secret(root, path) {
+        return None;
+    }
     let mut file = open_inside(root, path).ok()?;
     let length = file.metadata().ok()?.len();
     let mut bytes = Vec::new();

@@ -270,7 +270,7 @@ fn an_agent_that_is_asked_answers_where_everybody_reads_it() {
     // With the keys that the app reads, and no other.
     assert_eq!(
         keys(&turn),
-        "asked_by at branch files id kind post seconds state tokens why"
+        "asked_by at branch files id kind post seconds state there tokens why"
     );
     assert_eq!(
         keys(&bat.get(&space)["agent"]),
@@ -424,7 +424,7 @@ fn what_a_stopped_turn_changed_stays_on_its_computer() {
         (&json!("working"), &json!("work"), &json!(1)),
         "{agent}"
     );
-    assert_eq!(keys(&agent["turn"]), "asked_by branch id kind repos started_at");
+    assert_eq!(keys(&agent["turn"]), "asked_by branch id kind repos started_at there");
     let head = git(&copy, &["rev-parse", "HEAD"]);
     bat.post(&format!("{space}/agent/stop"), json!({}));
     let turn = until("the turn is over", || {

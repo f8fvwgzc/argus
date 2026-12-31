@@ -7,6 +7,7 @@
 //! |---|---|---|
 //! | a part of a workspace shows | `GET team` and that one workspace; with its chat also the channel after the last post held | second |
 //! | the page without a workspace shows | `GET team` | second |
+//! | either of the two | the other workspaces where something waits for this person: that agents of members ask to work here stands only there | 5 seconds, and at once when another number waits |
 //! | Settings > Team link shows | `GET team` | 2 seconds |
 //! | an issue shows and the link is on | `GET team` | 10 seconds |
 //! | anything else | nothing | |
@@ -18,8 +19,8 @@
 //!
 //! What came is held per workspace, by its id ([`Held`]), for as long as the window lives: a
 //! workspace that is shown again is there at once, and its channel is read on from the last
-//! post held, not from the start. Only the one that is shown is asked for. An answer with the
-//! same bytes as the one before changes nothing and draws nothing; the channel is only added to.
+//! post held, not from the start. An answer with the same bytes as the one before changes nothing
+//! and draws nothing; the channel is only added to.
 //! A change the user makes ([`TeamData::act`]) asks again at once.
 //!
 //! What is read is remembered per workspace in the preferences
@@ -33,11 +34,12 @@ use std::time::Duration;
 use gpui::{App, AppContext as _, Context, Entity, SharedString, Subscription, Task};
 use serde_json::Value;
 
-use super::calls;
 use super::words;
+use super::{calls, core_words};
 use crate::api::team::{
     CHANNEL_LIMIT, Channel, JoinRequest, LinkPatch, Opened, Post, TeamLink, TeamStatus, Workspace, WorkspaceRow,
 };
+use crate::api::workspace::CoreAsk;
 use crate::api::{ApiError, Client};
 use crate::state::{AppState, WorkspacePart};
 use crate::ui::projects::data::{Fetch, fetch};
@@ -49,6 +51,10 @@ const PAGES_A_ROUND: usize = 5;
 
 /// How often the engine is asked where what it says is on the screen itself.
 const SOON: Duration = Duration::from_secs(2);
+
+/// Every how many rounds the workspaces are asked for that are not shown and where something
+/// waits.
+const OTHERS_EVERY: usize = 5;
 
 /// How often the engine is asked: in Workspaces, on the page of the link in Settings, on the page
 /// of an issue (which says when a teammate changes the same files), else not. `issue`: with a
@@ -82,6 +88,23 @@ fn listed<'a>(link: &'a TeamLink, wanted: Option<&str>) -> Option<&'a WorkspaceR
     named.or(link.workspaces.first())
 }
 
+/// The workspaces beside the one that is shown (`shown`) that are asked for in a round: those
+/// where something waits for this person, when it is their turn (`due`), and each where another
+/// number waits than when it was asked last (`known`), also when nothing waits there any more.
+fn waiting_elsewhere(
+    link: &TeamLink,
+    shown: Option<&str>,
+    known: &BTreeMap<String, i64>,
+    due: bool,
+) -> Vec<(String, i64)> {
+    let asked = |row: &&WorkspaceRow| {
+        let before = known.get(&row.id).copied().unwrap_or(0);
+        shown != Some(row.id.as_str()) && (row.needs != before || (due && row.needs > 0))
+    };
+    let rows = link.workspaces.iter().filter(asked);
+    rows.map(|row| (row.id.clone(), row.needs)).collect()
+}
+
 /// What the window shows of the workspaces.
 #[derive(Debug, Clone, PartialEq)]
 struct Shown {
@@ -99,6 +122,9 @@ struct Ask {
     shown: Option<Shown>,
     /// Of each workspace that is held: the hash of its answer, and its last post.
     held: BTreeMap<String, (u64, Last)>,
+    /// The other workspaces are asked for too ([`waiting_elsewhere`]): what waited in each when
+    /// it was asked last, and whether it is their turn.
+    others: Option<(BTreeMap<String, i64>, bool)>,
 }
 
 /// What a round brought.
@@ -106,10 +132,14 @@ struct Round {
     link: Result<Fetch<TeamLink>, ApiError>,
     /// The workspace that is shown (`None`: there is none, or none was asked for).
     workspace: Option<Found>,
+    /// Others, where something waits for this person.
+    others: Vec<Found>,
 }
 
 struct Found {
     id: String,
+    /// How many things waited there by the list of the workspaces.
+    needs: i64,
     workspace: Result<Fetch<Workspace>, ApiError>,
     /// The number the channel was read on after.
     after: i64,
@@ -153,18 +183,33 @@ fn round(client: &Client, ask: Ask) -> Round {
     };
     let wanted = ask.shown.as_ref().and_then(|shown| {
         let row = listed(now.as_ref()?, shown.wanted.as_deref())?;
-        Some((row.id.clone(), shown.chat))
+        Some((row.id.clone(), row.needs, shown.chat))
     });
-    let workspace = wanted.map(|(id, chat)| {
+    let find = |id: String, needs: i64, chat: bool| {
         let (hash, last) = ask.held.get(&id).cloned().unwrap_or_default();
         Found {
+            needs,
             workspace: fetch::<Workspace>(client, &crate::api::team::workspace_path(&id), hash),
             after: last.seq,
             posts: chat.then(|| posts_from(client, &id, &last)),
             id,
         }
-    });
-    Round { link, workspace }
+    };
+    let elsewhere = match (&now, &ask.others) {
+        (Some(link), Some((known, due))) => {
+            let shown = wanted.as_ref().map(|(id, ..)| id.as_str());
+            waiting_elsewhere(link, shown, known, *due)
+        }
+        _ => Vec::new(),
+    };
+    Round {
+        link,
+        workspace: wanted.map(|(id, needs, chat)| find(id, needs, chat)),
+        others: elsewhere
+            .into_iter()
+            .map(|(id, needs)| find(id, needs, false))
+            .collect(),
+    }
 }
 
 /// The posts of a channel from `last` on, as far as a round reads. The last post that is held
@@ -211,6 +256,20 @@ pub const TURN_ON: &str = "turn on";
 pub const STOP: &str = "stop my agent";
 pub const PAUSE: &str = "pause all agents";
 
+/// What is busy ([`TeamData::is_busy`]) while the link goes on in another network.
+pub const GO_ON: &str = "go on in this network";
+
+/// What is busy ([`TeamData::is_busy`]) while it is decided whether agents of members may work
+/// on this computer.
+pub fn core_key(workspace: &str) -> String {
+    format!("core {workspace}")
+}
+
+/// What is busy ([`TeamData::is_busy`]) while the agent of a member is being stopped here.
+pub fn guest_key(work: &str) -> String {
+    format!("guest {work}")
+}
+
 /// What is busy ([`TeamData::is_busy`]) while a workspace is being left.
 pub fn leave_key(workspace: &str) -> String {
     format!("leave {workspace}")
@@ -233,6 +292,8 @@ pub struct Held {
     pub version: u64,
     /// The channel was asked for at least once.
     pub loaded: bool,
+    /// How many things waited for this person when it was asked for last.
+    needs: i64,
 }
 
 impl Held {
@@ -254,6 +315,9 @@ impl Held {
     fn take(&mut self, found: Found) -> bool {
         let mut changed = false;
         let mut failed: Option<SharedString> = None;
+        if found.workspace.is_ok() {
+            self.needs = found.needs;
+        }
         match found.workspace {
             Ok(Fetch::Changed(workspace, hash)) => {
                 (self.workspace, self.hash) = (Some(workspace), hash);
@@ -319,6 +383,8 @@ pub struct TeamData {
     to_write: Option<(String, String)>,
     /// What showed when the engine was asked last.
     asked: Option<Shown>,
+    /// The rounds since the loop began, for [`OTHERS_EVERY`].
+    rounds: usize,
     every: Option<Duration>,
     poll: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -341,6 +407,7 @@ impl TeamData {
             reader: None,
             to_write: None,
             asked: None,
+            rounds: 0,
             every: None,
             poll: None,
             _subscriptions: subscriptions,
@@ -408,6 +475,15 @@ impl TeamData {
             (Some(link), Some(every)) if every <= SOON => &link.joins,
             _ => &[],
         }
+    }
+
+    /// Whose agents wait for a yes to work on this computer in one workspace, as far as it was
+    /// read. The list of the workspaces is newer than a workspace that is not shown: while
+    /// nothing waits there, nobody asks.
+    pub fn core_asks_of(&self, row: &WorkspaceRow) -> &[CoreAsk] {
+        let held = self.workspace(&row.id).filter(|_| row.needs > 0);
+        let core = held.and_then(|workspace| workspace.core.as_ref());
+        core.filter(|core| core.open.is_none()).map_or(&[], |core| &core.asks)
     }
 
     /// Who asks to be let into one workspace.
@@ -555,9 +631,10 @@ impl TeamData {
         self.poll = None;
         let Some(every) = self.every else { return };
         let client = self.state.read(cx).client();
+        self.rounds = 0;
         self.poll = Some(cx.spawn(async move |weak, cx| {
             loop {
-                let Ok(ask) = weak.read_with(cx, |this, cx| this.ask(cx)) else {
+                let Ok(ask) = weak.update(cx, |this, cx| this.ask(cx)) else {
                     return;
                 };
                 let client = client.clone();
@@ -570,13 +647,18 @@ impl TeamData {
         }));
     }
 
-    fn ask(&self, cx: &App) -> Ask {
+    fn ask(&mut self, cx: &App) -> Ask {
+        let due = self.rounds.is_multiple_of(OTHERS_EVERY);
+        self.rounds += 1;
         let held = |(id, held): (&String, &Held)| (id.clone(), (held.hash, held.last_post()));
+        let known = |(id, held): (&String, &Held)| (id.clone(), held.needs);
+        let workspaces = self.state.read(cx).shows_workspaces();
         Ask {
             link_hash: self.link_hash,
             link: self.link.clone(),
             shown: self.shown(cx),
             held: self.held.iter().map(held).collect(),
+            others: workspaces.then(|| (self.held.iter().map(known).collect(), due)),
         }
     }
 
@@ -604,7 +686,7 @@ impl TeamData {
             }
         }
         // It is kept under its id also when the place moved on while the engine answered.
-        if let Some(found) = round.workspace {
+        for found in round.workspace.into_iter().chain(round.others) {
             changed |= self.held.entry(found.id.clone()).or_default().take(found);
         }
         if first {
@@ -759,6 +841,32 @@ impl TeamData {
         self.change(PAUSE, move |client| calls::pause_agents(client, &id, paused), None, cx);
     }
 
+    /// Lets agents of members work on this computer in a workspace, or no longer: only after the
+    /// person's click.
+    pub fn set_core(&mut self, workspace: &str, open: bool, cx: &mut Context<Self>) {
+        let id = workspace.to_string();
+        self.change(
+            core_key(workspace),
+            move |client| calls::set_core(client, &id, open),
+            Some(match open {
+                true => core_words::ALLOWED,
+                false => core_words::NOT_ALLOWED,
+            }),
+            cx,
+        );
+    }
+
+    /// Ends what the agent of a member does on this computer now.
+    pub fn stop_guest(&mut self, workspace: &str, work: &str, cx: &mut Context<Self>) {
+        let (id, of) = (workspace.to_string(), work.to_string());
+        self.change(
+            guest_key(work),
+            move |client| calls::stop_guest(client, &id, &of),
+            None,
+            cx,
+        );
+    }
+
     /// Posts a draft of the agent as it is, or drops it.
     pub fn answer_draft(&mut self, workspace: &str, draft: &str, post: bool, cx: &mut Context<Self>) {
         let (workspace, id) = (workspace.to_string(), draft.to_string());
@@ -857,6 +965,32 @@ impl TeamData {
         self.act(
             TURN_ON,
             |client| calls::set_link(client, &LinkPatch::switch(true)).map(|link| Value::from(link.on)),
+            |_| None,
+            cx,
+        );
+    }
+
+    /// The person says that the link goes on at `address`: this computer is in another network
+    /// than before.
+    pub fn go_on_at(&mut self, address: &str, cx: &mut Context<Self>) {
+        let patch = LinkPatch {
+            address: Some(address.to_string()),
+            ..Default::default()
+        };
+        self.act(
+            GO_ON,
+            move |client| calls::set_link(client, &patch).map(|link| Value::from(link.on)),
+            |_| None,
+            cx,
+        );
+    }
+
+    /// Ends a request of this computer to join, and forgets it.
+    pub fn stop_joining(&mut self, joining: &str, cx: &mut Context<Self>) {
+        let id = joining.to_string();
+        self.act(
+            joining,
+            move |client| calls::stop_joining(client, &id).map(|done| Value::from(done.ok)),
             |_| None,
             cx,
         );
@@ -979,6 +1113,37 @@ mod tests {
         assert_eq!(shown(&link(&[]), Some("w_1")), None);
     }
 
+    #[test]
+    fn a_workspace_that_is_not_shown_is_asked_for_while_something_waits_there() {
+        let row = |id: &str, needs: i64| WorkspaceRow {
+            id: id.into(),
+            needs,
+            ..Default::default()
+        };
+        let link = TeamLink {
+            workspaces: vec![row("w_1", 1), row("w_2", 1), row("w_3", 0), row("w_4", 2)],
+            ..Default::default()
+        };
+        let known = |all: &[(&str, i64)]| -> BTreeMap<String, i64> {
+            all.iter().map(|(id, needs)| (id.to_string(), *needs)).collect()
+        };
+        let ids = |known: &BTreeMap<String, i64>, due: bool| -> Vec<String> {
+            let asked = waiting_elsewhere(&link, Some("w_1"), known, due);
+            asked.into_iter().map(|(id, _)| id).collect()
+        };
+        // Nothing was read yet: at once, and never the one that is shown, which is asked for anyway.
+        assert_eq!(ids(&known(&[]), false), ["w_2", "w_4"]);
+        // The same waits as before: only in their turn.
+        let read = known(&[("w_2", 1), ("w_4", 2)]);
+        assert!(ids(&read, false).is_empty());
+        assert_eq!(ids(&read, true), ["w_2", "w_4"]);
+        // Another number waits, or nothing any more: at once, so that no old question stands there.
+        assert_eq!(
+            ids(&known(&[("w_2", 3), ("w_3", 1), ("w_4", 2)]), false),
+            ["w_2", "w_3"]
+        );
+    }
+
     /// What a round brings of a workspace: its number of posts, and those after `after`.
     fn found(last_seq: i64, after: i64, posts: Option<std::ops::RangeInclusive<i64>>) -> Found {
         let workspace = Workspace {
@@ -988,6 +1153,7 @@ mod tests {
         };
         Found {
             id: "w_1".into(),
+            needs: 0,
             workspace: Ok(Fetch::Changed(Arc::new(workspace), 7)),
             after,
             posts: posts.map(|seqs| {

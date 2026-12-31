@@ -1,14 +1,32 @@
 //! Workspaces without a workspace: what one is, "New workspace" and "Join with a link", and how
 //! the requests to join stand that this computer sent. A project without a workspace leads here
-//! too, on a computer that has others.
+//! too, on a computer that has others: then an agent of a member may ask to work on this one,
+//! and the card stands over the page.
+//!
+//! ```text
+//!              ┌ This computer is in another network now. ───────┐
+//!              │ Choose its address, and the team link goes on.  │
+//!              │ [Use 10.0.0.5 (Wi-Fi)]                          │
+//!              └─────────────────────────────────────────────────┘
+//!              ┌─────────────────────────────────────────────────┐
+//!              │        Work together in one workspace           │
+//!              │       [New workspace] [Join with a link]        │
+//!              │ You asked to join                               │
+//!              │ • cart-demo                              [Stop] │
+//!              │   192.168.1.20 does not answer. Look at that …  │
+//!              └─────────────────────────────────────────────────┘
+//! ```
 
-use gpui::{AnyElement, App, Entity, FontWeight, IntoElement, ParentElement as _, SharedString, Styled as _, div, px};
+use gpui::{
+    AnyElement, App, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, div, px, relative,
+};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{h_flex, v_flex};
 
 use super::data::TeamData;
 use super::dialogs::Ask;
-use super::{page, words};
+use super::{core_cards, link_words, page, words};
 use crate::api::team::{self, Joining, TeamLink};
 use crate::theme::{self, Palette};
 use crate::ui::icons;
@@ -79,6 +97,8 @@ pub fn start_page(data: &Entity<TeamData>, link: &TeamLink, p: &Palette, cx: &Ap
     };
     // Only what still waits, or ended a short time ago.
     let asked = words::asked_to_join(&link.joining, &data.read(cx).ended, unix_now());
+    // Before the link goes on nobody here is found, and no request is answered.
+    let moved = page::moved_card(data, link, p, cx);
     // The two forms ask for the address and turn the link on: here it matters for a request
     // that cannot go on.
     let off = (!link.on && !asked.is_empty()).then(|| {
@@ -112,76 +132,111 @@ pub fn start_page(data: &Entity<TeamData>, link: &TeamLink, p: &Palette, cx: &Ap
                     .text_color(p.dim)
                     .child("You asked to join"),
             )
-            .children(asked.into_iter().map(|joining| joining_row(data, joining, p)))
+            .children(asked.into_iter().map(|joining| joining_row(data, joining, p, cx)))
     });
-    h_flex()
-        .size_full()
-        .justify_center()
+    let main = v_flex()
+        .w_full()
+        .flex_none()
         .p(theme::XXL)
+        .gap(theme::LG)
+        .items_center()
+        .rounded(theme::RADIUS_CARD)
+        .bg(p.surface)
+        .child(
+            h_flex()
+                .flex_none()
+                .size(px(56.))
+                .justify_center()
+                .rounded_full()
+                .bg(p.muted)
+                .child(icons::users().size(px(24.)).text_color(p.dim)),
+        )
+        .child(
+            div()
+                .text_center()
+                .text_size(theme::BODY)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.ink)
+                .child(title),
+        )
+        .child(v_flex().w_full().gap(px(2.)).children(TEXT.map(line)))
+        .child(buttons)
+        .children(off)
+        .children(joining);
+    // In the middle of the window, and from its top on when there is more than it has room for.
+    div()
+        .id("team-start")
+        .size_full()
+        .overflow_y_scroll()
         .child(
             v_flex()
                 .w_full()
-                .max_w(theme::DIALOG)
-                .p(theme::XXL)
-                .gap(theme::LG)
+                .min_h(relative(1.))
                 .items_center()
-                .rounded(theme::RADIUS_CARD)
-                .bg(p.surface)
+                .justify_center()
+                .p(theme::XXL)
                 .child(
-                    h_flex()
-                        .flex_none()
-                        .size(px(56.))
-                        .justify_center()
-                        .rounded_full()
-                        .bg(p.muted)
-                        .child(icons::users().size(px(24.)).text_color(p.dim)),
-                )
-                .child(
-                    div()
-                        .text_center()
-                        .text_size(theme::BODY)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.ink)
-                        .child(title),
-                )
-                .child(v_flex().w_full().gap(px(2.)).children(TEXT.map(line)))
-                .child(buttons)
-                .children(off)
-                .children(joining),
+                    v_flex()
+                        .w_full()
+                        .max_w(theme::DIALOG)
+                        .gap(theme::MD)
+                        .children(core_cards::cards(data, None, p, cx))
+                        .children(moved)
+                        .child(main),
+                ),
         )
         .into_any_element()
 }
 
-/// A request to join that this computer sent: how it stands, and "Ask again" when it ended.
-fn joining_row(data: &Entity<TeamData>, joining: &Joining, p: &Palette) -> AnyElement {
-    let (dot, words) = words::joining_line(joining);
-    let again = asks_again(joining).then(|| {
-        Button::new(SharedString::from(format!("team-ask-again-{}", joining.id)))
-            .label("Ask again")
+/// A request to join that this computer sent: which workspace, how it stands with the reason, and
+/// what can be done: "Stop" while it is under way, "Ask again" when it ended.
+fn joining_row(data: &Entity<TeamData>, joining: &Joining, p: &Palette, cx: &App) -> AnyElement {
+    let (dot, words) = link_words::stands(joining);
+    let button = |what: &str, label: &'static str| {
+        Button::new(SharedString::from(format!("team-{what}-{}", joining.id)))
+            .label(label)
             .dense()
             .rounded(theme::RADIUS_BUTTON)
-            .on_click(page::asks(data, Ask::Join))
-    });
+    };
+    let act = match (asks_again(joining), joining.can_stop) {
+        (true, _) => Some(button("ask-again", "Ask again").on_click(page::asks(data, Ask::Join))),
+        (false, true) => {
+            let (busy, data, id) = (data.read(cx).is_busy(&joining.id), data.clone(), joining.id.clone());
+            let stop = button("stop-joining", "Stop").loading(busy);
+            Some(stop.on_click(move |_, _, cx| data.update(cx, |data, cx| data.stop_joining(&id, cx))))
+        }
+        (false, false) => None,
+    };
     h_flex()
         .w_full()
         .min_w_0()
-        // As high with the button as without it.
-        .min_h(theme::BUTTON_SMALL)
+        .items_start()
         .gap(theme::SM)
-        .child(widgets::state_dot(
-            SharedString::from(format!("team-joining-{}", joining.id)),
-            dot,
-            p,
-        ))
         .child(
-            div()
+            // In the middle of the line with the name, which is as high as the button.
+            h_flex().flex_none().h(theme::BUTTON_SMALL).child(widgets::state_dot(
+                SharedString::from(format!("team-joining-{}", joining.id)),
+                dot,
+                p,
+            )),
+        )
+        .child(
+            v_flex()
                 .flex_1()
                 .min_w_0()
-                .text_size(theme::CAPTION)
-                .text_color(p.ink)
-                .child(words),
+                .child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .line_height(theme::BUTTON_SMALL)
+                        .text_size(theme::CAPTION)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.ink)
+                        .child(words::joining_name(joining).to_string()),
+                )
+                .child(div().w_full().text_size(theme::CAPTION).text_color(p.dim).child(words)),
         )
-        .children(again.map(|again| div().flex_none().child(again)))
+        .children(act.map(|act| div().flex_none().child(act)))
         .into_any_element()
 }
 

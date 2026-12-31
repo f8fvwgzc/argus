@@ -39,7 +39,7 @@ fn git(dir: &Path, args: &[&str], limit: Duration) -> Option<String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = command.spawn().ok()?;
+    let mut child = argus_core::process::spawn(&mut command).ok()?;
     let printed = Collected::of(child.stdout.take(), 4 * 1024 * 1024);
     let deadline = Instant::now() + limit;
     let status = loop {

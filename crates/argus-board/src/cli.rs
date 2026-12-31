@@ -15,6 +15,11 @@ use std::process::{Command, Stdio};
 
 /// The name Argus's MCP server has in a CLI, and so a part of its tools' names.
 pub(crate) const GRAPH: &str = "local_graph";
+/// The name of the server with the files of a repository at another member's computer.
+pub(crate) const CODE: &str = "team_code";
+/// How long a program waits for one of the two servers when the code is at another computer:
+/// the link can be away for half a minute, and the work there takes its time too.
+pub(crate) const THERE_SECONDS: u64 = 120;
 /// Its tools for the facts that the developer's agents learned.
 pub(crate) const MEMORY: [&str; 2] = ["recall_memory", "retain_memory"];
 
@@ -70,6 +75,18 @@ pub(crate) struct Fence {
     pub servers: Vec<String>,
     /// The variables it gets besides those of the terminal.
     pub env: Vec<(&'static str, OsString)>,
+    /// The code is at another computer: it is reached by these servers and by nothing else.
+    pub there: Option<There>,
+}
+
+/// The two servers of a turn whose code is at another member's computer, each with the key of
+/// this one turn in its address.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct There {
+    /// Its files.
+    pub code: String,
+    /// What the graph over there says of them.
+    pub graph: String,
 }
 
 /// Where the CLIs differ.
@@ -130,6 +147,9 @@ impl Start {
     /// not say which one it works in. A turn for a workspace can have several: each
     /// further one is named too, and a path in it decides. Its memory is closed.
     pub(crate) fn graph_url(&self) -> Option<String> {
+        if let Some(there) = self.there() {
+            return Some(there.graph.clone());
+        }
         let url = self.mcp_url.as_ref()?;
         let named = |folder: &Path| encoded(&folder.to_string_lossy());
         let Some(fence) = &self.fence else {
@@ -142,6 +162,10 @@ impl Start {
             }
         }
         Some(url + "&memory=off")
+    }
+
+    pub(crate) fn there(&self) -> Option<&There> {
+        self.fence.as_ref()?.there.as_ref()
     }
 
     /// `text` without the key this run was given: a command it runs can print it.

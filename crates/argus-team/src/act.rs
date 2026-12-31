@@ -11,7 +11,7 @@ use crate::records::{
     member_record, shared_record, workspace_record, DraftRec, MemberRec, PostRec, Refs, Rows, SharedRec, WorkspaceRec,
 };
 use crate::team::{
-    complain, Inner, Knock, Pending, Space, State, Team, ADMIN, DRAFTS_MAX, MEMBERS_MAX, PARTICIPANT, VIEWER,
+    complain, Inner, Knock, LinkPlace, Pending, Space, State, Team, ADMIN, DRAFTS_MAX, MEMBERS_MAX, PARTICIPANT, VIEWER,
 };
 use crate::text::{clean_line, clean_path, clean_text, random_hex, NAME_CHARS, POST_CHARS};
 use crate::{config, net, repo, Fingerprint, Identity, Invite, InviteLink, JoinDecision, LinkError};
@@ -113,12 +113,13 @@ impl Inner {
             config::check_port(port)?;
             next.port = port;
         }
+        let now = self.link.addresses();
         match body.get("address") {
             None => {}
             Some(Value::Null) => next.address = None,
             Some(Value::String(text)) => {
                 let ip: IpAddr = text.trim().parse().map_err(|_| anyhow!("This is not an address."))?;
-                let own = self.link.addresses().iter().any(|address| address.ip == ip);
+                let own = now.iter().any(|address| address.ip == ip);
                 if !own && next.address != Some(ip) {
                     bail!("This computer has no such address on a Wi-Fi, LAN or VPN. Choose one from the list.");
                 }
@@ -135,6 +136,17 @@ impl Inner {
         }
         if next.on && next.address.is_none() {
             bail!("Choose the address of your Wi-Fi, LAN or VPN first. The link listens on that one address only.");
+        }
+        // Turning the link on at an address, or moving it there, says yes to the network of
+        // that address: the link may go on at another address of it by itself.
+        let said_yes = next.on && ["on", "address"].iter().any(|key| body.get(key).is_some());
+        let chosen = now.iter().find(|address| Some(address.ip) == next.address);
+        if let Some(address) = chosen.filter(|_| said_yes) {
+            next.remember(address);
+        }
+        // The address it had is gone, and another one of a network that was said yes to is there.
+        if let LinkPlace::Moves(address) = self.link_place(&next) {
+            next.address = Some(address.ip);
         }
         next.save(&self.data_dir)?;
         let renamed = next.device_name != st.config.device_name;
@@ -159,12 +171,13 @@ impl Inner {
                 self.broadcast(space, &self.members_msg(space));
             }
         }
-        if rebind {
-            self.link.stop();
-            if let Some(bind) = st.config.bind() {
+        match st.config.bind().filter(|_| rebind) {
+            Some(bind) => {
                 // What goes wrong is told by the link's status, and tried again later.
-                let _ = self.link.start(bind);
+                let _ = self.link.rebind(bind);
             }
+            None if rebind => self.link.stop(),
+            None => {}
         }
         Ok(())
     }
@@ -309,6 +322,8 @@ impl Inner {
         // Not for more than there are places. The answer says for how many it is.
         terms.uses = terms.uses.min(free as u32);
         let opened = self.link.open_invite_with(space.id(), &space.rec.name, &terms);
+        // Now it matters whether the others are let in.
+        self.firewall.look(self.link.status().since);
         opened.map_err(link_error)
     }
 
@@ -360,6 +375,13 @@ impl Inner {
         };
         st.pending.insert(id.clone(), pending);
         Ok(Asked::Host(id))
+    }
+
+    /// `POST team/joining/<id>/stop`: the host of this join is neither looked for nor asked any
+    /// more, and the join is off the list. One that is not there any more is as good as stopped,
+    /// and one that was let in a moment ago stays: the workspace is here then.
+    pub(crate) fn stop_join(&self, join: &str) {
+        self.link.forget_join(join);
     }
 
     /// The link of a workspace this computer is a member of: its host may have moved, so the
@@ -481,6 +503,7 @@ impl Inner {
                 st.pending.remove(id);
             }
             Err(why) => {
+                self.link.fail_join(id, &why.to_string());
                 if let Some(pending) = st.pending.get_mut(id) {
                     pending.failed = Some(format!("{why}"));
                 }
@@ -728,7 +751,7 @@ impl Inner {
     /// in the next 30 seconds; after that only the admin itself can take this computer
     /// off its list.
     pub(crate) fn leave(&self, host: &dyn Host, workspaces: &[String], wait: bool) -> Result<()> {
-        let mut owed: Vec<(String, Fingerprint, Vec<SocketAddr>)> = Vec::new();
+        let mut owed: Vec<(String, Fingerprint, Vec<SocketAddr>, bool)> = Vec::new();
         {
             let mut st = self.state();
             let status = self.link.status();
@@ -740,9 +763,9 @@ impl Inner {
                 if !space.rec.removed {
                     self.broadcast(&space, &Msg::Bye { w: id.clone() });
                     let admin = space.members.get(&space.admin).filter(|admin| !admin.left);
-                    let apart = space.admin != space.me && !connected(&space.admin);
-                    if let Some(admin) = admin.filter(|_| wait && status.listening && apart) {
-                        owed.push((id.clone(), space.admin, self.dial(admin)));
+                    let another = space.admin != space.me;
+                    if let Some(admin) = admin.filter(|_| wait && status.listening && another) {
+                        owed.push((id.clone(), space.admin, self.dial(admin), connected(&space.admin)));
                     }
                 }
                 self.link.close_invite(id);
@@ -756,11 +779,16 @@ impl Inner {
             std::thread::sleep(Duration::from_millis(300));
         }
         let mut st = self.state();
+        let peers = self.link.status().peers;
         for id in workspaces {
             match owed.iter().find(|(workspace, ..)| workspace == id) {
                 // The door stays open for the admin alone, until it is told or the time is over.
-                Some((_, admin, at)) => self.farewell(&mut st, id, *admin, at.clone()),
-                None => self.link.drop_workspace(id),
+                Some((_, admin, at, false)) => self.farewell(&mut st, id, *admin, at.clone()),
+                // An admin that heard it closes the connection itself.
+                Some((_, admin, at, true)) if peers.iter().any(|p| p.member == *admin && p.connected) => {
+                    self.let_hear(&mut st, id, *admin, at.clone());
+                }
+                _ => self.link.drop_workspace(id),
             }
         }
         Ok(())
@@ -1136,6 +1164,16 @@ impl Team {
                     branch: tree.branch.clone(),
                 });
             }
+        }
+        for guest in space
+            .guests_changes(rid)
+            .iter()
+            .filter(|guest| guest.paths.contains(&path))
+        {
+            changers.push(Changer {
+                member: space.slug_of(&guest.member),
+                branch: guest.branch.to_string(),
+            });
         }
         fence::note_lines(&path, &changers)
     }

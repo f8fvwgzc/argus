@@ -32,6 +32,8 @@
 //! - What agents ask each other ends by itself: after ten answers without a person, and at
 //!   the limits of the hour and the day.
 //! - A run that was cut by the end of the daemon counts and is not repeated.
+//! - A run works on repositories of this computer, or by tools on those of one other member who
+//!   allows it, and never on both.
 //! - Nothing of a post, a name or an answer is written to a log.
 //!
 //! Locks: the state of this crate has one lock, which is never held while a method of the
@@ -55,8 +57,9 @@ mod words;
 pub use api::Answer;
 pub use ending::{goes_to_work, read as read_ending, Ending, Wish};
 pub use host::{
-    Block, BlockAsk, Branch, Conflict, Copied, End, Host, Level, Member, NoWork, NotReady, Place, Post, PostRefs,
-    Posted, PullAsk, Pulled, Ran, Ready, Reason, Repo, Run, Sent, Space, Standing, Told, View, Work, WorkRef,
+    Block, BlockAsk, Branch, Conflict, Copied, Elsewhere, End, Host, Level, Member, NoWork, NotReady, Open, Place,
+    PlaceThere, Post, PostRefs, Posted, PullAsk, Pulled, Ran, Ready, Reason, Repo, Run, Sent, Space, Standing,
+    ThereAsk, Told, View, Work, WorkRef, WorkThere,
 };
 pub use mate::{Counts, Mate};
 pub use words::Code;

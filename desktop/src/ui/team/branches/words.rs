@@ -4,8 +4,10 @@
 //! - [`standing`]: how a branch is, in a few words: the first of them that fits.
 //! - [`who`], [`facts`]: the small line of its row.
 //! - [`people`]: whose changes can be looked at; [`asked`]: in which repositories.
-//! - [`own`]: what is said about the own copy, and about files the own agent left; [`troubles`]:
-//!   the changes that do not fit. Both are [`Line`]s: a sentence, and what can be done about it.
+//! - [`own`]: what is said about the own copy, and about files the own agent left; [`guests`]: the
+//!   folders on this computer in which agents of members work; [`troubles`]: the changes that do
+//!   not fit. All are [`Line`]s: a sentence, and what can be done about it.
+//! - [`there`]: the repositories that are on the computer of another member.
 //! - [`hindered`]: where this computer cannot bring the branch up to date, with the reason.
 //! - [`stays`]: files that Argus never sends, such as `.env`. They are named and count nowhere.
 //!
@@ -14,8 +16,11 @@
 
 use crate::api::team::{Member, Workspace, presence};
 use crate::api::workspace::{
-    Branch, BranchRepo, Conflict, LeftOut, Of, OtherCopy, Publishing, Pull, WorkCopy, copy, pull,
+    Branch, BranchRepo, Conflict, Elsewhere, GuestCopy, LeftOut, Of, OtherCopy, Publishing, Pull, Repo, Whose,
+    WorkCopy, copy, elsewhere, pull,
 };
+use crate::ui::team::agent_words::person as called_so;
+use crate::ui::team::core_words;
 use crate::ui::team::words::files;
 use crate::ui::widgets::DotState;
 
@@ -56,6 +61,10 @@ pub enum Standing {
     NotSent(i64),
     /// None of its repositories is connected on this computer.
     NotHere,
+    /// All of them are on the computer of this member.
+    There(String),
+    /// The computer of this member has the code and is away: how the branch is there is not known.
+    NotOnline(String),
     /// The pull requests of all its repositories are merged.
     Merged,
     Closed,
@@ -87,6 +96,9 @@ impl Standing {
             Self::WaitsForLink => "Waits for your team link".into(),
             Self::NotSent(n) => format!("{} not sent", files(*n)),
             Self::NotHere => "Not on this computer".into(),
+            Self::There(name) => format!("On {name}'s computer"),
+            // Short, for the panel beside the chat.
+            Self::NotOnline(name) => format!("{name} is not online"),
             Self::Merged => "Merged".into(),
             Self::Closed => "Closed".into(),
             Self::OnlyHere => "On this computer".into(),
@@ -150,6 +162,10 @@ pub fn standing(workspace: &Workspace, branch: &Branch, listening: bool) -> Stan
         0 => {}
         n => return Standing::AtWork(n),
     }
+    // What was sent there is not known here while that computer is away: it can be a lot.
+    if let Some(name) = repos.iter().find_map(|repo| unseen_at(workspace, repo)) {
+        return Standing::NotOnline(name);
+    }
     if let Some(repo) = repos.iter().find(|repo| repo.line.is_none()) {
         let has = somebody_has(workspace, &repo.repo, listening);
         return Standing::NotStarted(workspace.repo_name(&repo.repo).into(), has);
@@ -165,10 +181,34 @@ pub fn standing(workspace: &Workspace, branch: &Branch, listening: bool) -> Stan
         return Standing::NotSent(not_sent);
     }
     match (repos.iter().any(|repo| repo.connected), merged) {
-        (false, _) => Standing::NotHere,
+        (false, _) => match elsewhere(workspace, branch) {
+            Some(name) => Standing::There(name),
+            None => Standing::NotHere,
+        },
         (true, true) => Standing::Merged,
         (true, false) => Standing::UpToDate,
     }
+}
+
+/// The computer that has every repository of a branch, while none of them is connected here.
+fn elsewhere(workspace: &Workspace, branch: &Branch) -> Option<String> {
+    let at = |repo: &BranchRepo| Some(called_so(&is_at(workspace, repo)?.name).to_string());
+    let mut names = branch.repos.iter().map(at);
+    let first = names.next()??;
+    names.all(|name| name.as_ref() == Some(&first)).then_some(first)
+}
+
+/// Whose computer has a repository that is not connected here.
+fn is_at<'a>(workspace: &'a Workspace, repo: &BranchRepo) -> Option<&'a Elsewhere> {
+    let known = workspace.repo(&repo.repo).filter(|_| !repo.connected)?;
+    known.elsewhere.as_ref()
+}
+
+/// The computer that has a repository of the branch and is away, while nobody else says how far
+/// the branch is there.
+fn unseen_at(workspace: &Workspace, repo: &BranchRepo) -> Option<String> {
+    let there = is_at(workspace, repo).filter(|there| there.state == elsewhere::AWAY && repo.line.is_none())?;
+    Some(called_so(&there.name).to_string())
 }
 
 /// Files in a copy that nobody sent.
@@ -196,6 +236,9 @@ fn at_work(branch: &Branch) -> usize {
         .filter(|other| other.state == copy::WORKING)
         .map(|other| (other.member.as_str(), other.agent))
         .collect();
+    let guests = branch.repos.iter().flat_map(|repo| &repo.guests);
+    let guests = guests.filter(|guest| guest.state == copy::WORKING);
+    seen.extend(guests.map(|guest| (guest.member.as_str(), true)));
     seen.sort_unstable();
     seen.dedup();
     seen.len() + usize::from(agent_works(branch))
@@ -208,6 +251,49 @@ pub fn agent_works(branch: &Branch) -> bool {
         .repos
         .iter()
         .any(|repo| works(&repo.agent_copy) || works(&repo.copy))
+}
+
+/// Whose agent made changes that do not fit and that the person here has to fix: the engine says
+/// it. Of a member who left it may not know the name; then the folder they are in tells that they
+/// are nobody's here.
+fn made_by(workspace: &Workspace, repo: &BranchRepo, told: Option<&str>) -> Option<String> {
+    if let Some(name) = told {
+        return Some(core_words::agent(name));
+    }
+    let waits = |state: &str| [copy::CONFLICT, copy::FIXING].contains(&state);
+    let own = [&repo.copy, &repo.agent_copy].into_iter().flatten();
+    if own.map(|copy| copy.state.as_str()).any(waits) {
+        return None;
+    }
+    let mut guests = repo.guests.iter().filter(|guest| guest.on == workspace.me);
+    let guest = guests.find(|guest| waits(&guest.state))?;
+    Some(core_words::agent(&guest.name))
+}
+
+/// The changes that wait for the person here, in a branch: "Your changes", "The changes of Tomo's
+/// agent"; and whose copy shows them.
+pub fn mine_to_fix(workspace: &Workspace, branch: &Branch) -> (String, Of) {
+    let mine = |c: &Conflict| c.mine && !c.by_agent;
+    let mut makers = branch.repos.iter().flat_map(|repo| {
+        let told = repo.conflicts.iter().filter(|c| mine(c));
+        told.map(|c| made_by(workspace, repo, c.from_name.as_deref()))
+    });
+    let first = makers.next().flatten();
+    // Own ones among them are the first thing to look at.
+    let Some(agent) = first.filter(|first| makers.all(|maker| maker.as_ref() == Some(first))) else {
+        return ("Your changes".into(), Of::Mine);
+    };
+    let mut guests = branch.repos.iter().flat_map(|repo| &repo.guests);
+    let is_it = |guest: &&GuestCopy| guest.on == workspace.me && core_words::agent(&guest.name) == agent;
+    let of = guests
+        .find(is_it)
+        .map_or(Of::Mine, |guest| Of::GuestOf(guest.member.clone()));
+    (the_changes_of(&agent), of)
+}
+
+/// "The changes of Tomo's agent".
+fn the_changes_of(agent: &str) -> String {
+    format!("The changes of {}", core_words::inside(agent))
 }
 
 /// "Tomo's", "Saraa's agent's".
@@ -285,6 +371,12 @@ pub fn who(workspace: &Workspace, branch: &Branch) -> String {
         repo.copy.iter().for_each(|_| add("You".into()));
         repo.agent_copy.iter().for_each(|_| add("your agent".into()));
     }
+    for guest in branch.repos.iter().flat_map(|repo| &repo.guests) {
+        add(match guest.member == workspace.me {
+            true => "your agent".into(),
+            false => core_words::inside(&core_words::agent(&guest.name)),
+        });
+    }
     for other in branch.repos.iter().flat_map(|repo| &repo.others) {
         add(called(&other.name, other.agent));
     }
@@ -296,8 +388,13 @@ pub fn who(workspace: &Workspace, branch: &Branch) -> String {
     if more > 0 {
         names.push(format!("+{more}"));
     }
-    if let Some(first) = names.first_mut().filter(|name| *name == "your agent") {
-        *first = "Your agent".into();
+    if let Some(first) = names.first_mut() {
+        for (small, large) in [("your agent", "Your agent"), ("the agent", "The agent")] {
+            if let Some(rest) = first.strip_prefix(small) {
+                *first = format!("{large}{rest}");
+                break;
+            }
+        }
     }
     names.join(", ")
 }
@@ -332,10 +429,13 @@ pub fn pull_words(repo: &str, pull: &Pull) -> String {
 pub fn facts(workspace: &Workspace, branch: &Branch, wide: bool) -> String {
     let changed = branch.repos.iter().map(|repo| repo.files.max(0)).sum::<i64>();
     let mut parts = vec![who(workspace, branch)];
-    parts.push(match changed {
-        0 => "no changes yet".into(),
-        n => files(n),
-    });
+    let unseen = branch.repos.iter().any(|repo| unseen_at(workspace, repo).is_some());
+    match changed {
+        // Nobody who is online can say it.
+        0 if unseen => {}
+        0 => parts.push("no changes yet".into()),
+        n => parts.push(files(n)),
+    }
     let pulls = branch.repos.iter().filter_map(|repo| {
         let pull = repo.pull.as_ref()?;
         Some(pull_words(workspace.repo_name(&repo.repo), pull))
@@ -363,7 +463,8 @@ pub fn count(workspace: &Workspace) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Person {
     pub of: Of,
-    /// "Together", "You", "Your agent", "Tomo", "Saraa's agent".
+    /// "Together", "You", "Your agent", "Tomo", "Saraa's agent", "Tomo's agent, on Bat's
+    /// computer".
     pub name: String,
     /// Changes files right now.
     pub works: bool,
@@ -380,7 +481,12 @@ pub fn people(workspace: &Workspace, branch: &Branch, chosen: &Of) -> Vec<Person
         works: false,
         files: 0,
     };
-    let mut people = vec![person(Of::Together, "Together"), person(Of::Mine, "You")];
+    let mut people = vec![person(Of::Together, "Together")];
+    // Who has none of the code has no copy and can have none: the agents work where it is.
+    let only_there = elsewhere(workspace, branch).is_some() && branch.repos.iter().all(|repo| repo.copy.is_none());
+    if !only_there || *chosen == Of::Mine {
+        people.push(person(Of::Mine, "You"));
+    }
     let agent = branch.repos.iter().any(|repo| repo.agent_copy.is_some());
     if agent || *chosen == Of::MyAgent {
         people.push(person(Of::MyAgent, "Your agent"));
@@ -391,6 +497,19 @@ pub fn people(workspace: &Workspace, branch: &Branch, chosen: &Of) -> Vec<Person
                 person.works |= copy.state == copy::WORKING;
                 person.files += if copy.state == copy::SAME { 0 } else { copy.files.max(0) };
             }
+        }
+        for guest in &repo.guests {
+            let of = Of::GuestOf(guest.member.clone());
+            let at = people.iter().position(|person| person.of == of).unwrap_or_else(|| {
+                people.push(person(of, &core_words::guest(guest, &workspace.me)));
+                people.len() - 1
+            });
+            people[at].works |= guest.state == copy::WORKING;
+            people[at].files += if guest.state == copy::SAME {
+                0
+            } else {
+                guest.files.max(0)
+            };
         }
         for other in &repo.others {
             let of = Of::who(&other.member, false, other.agent);
@@ -421,7 +540,35 @@ pub fn name_of(workspace: &Workspace, of: &Of) -> String {
         Of::MyAgent => "Your agent".into(),
         Of::Member(id) => called(member(id), false),
         Of::AgentOf(id) => called(member(id), true),
+        Of::GuestOf(id) => match a_guest(workspace, id) {
+            Some(guest) => core_words::guest(guest, &workspace.me),
+            // The computer it works on is away, and tells of no folder.
+            None => {
+                let who = match *id == workspace.me {
+                    true => "Your agent".to_string(),
+                    false => called(member(id), true),
+                };
+                match away(workspace) {
+                    Some(name) => format!("{who}, on {name}'s computer"),
+                    None => who,
+                }
+            }
+        },
     }
+}
+
+/// The computer that has code which is not here, when it is away.
+fn away(workspace: &Workspace) -> Option<&str> {
+    let mut there = workspace.repos.iter().filter_map(|repo| repo.elsewhere.as_ref());
+    let there = there.find(|there| there.state == elsewhere::AWAY)?;
+    Some(called_so(&there.name))
+}
+
+/// A folder in which the agent of this member works on the computer of another one.
+fn a_guest<'a>(workspace: &'a Workspace, member: &str) -> Option<&'a GuestCopy> {
+    let repos = workspace.branches.iter().flat_map(|branch| &branch.repos);
+    let mut guests = repos.flat_map(|repo| &repo.guests);
+    guests.find(|guest| guest.member == member)
 }
 
 /// The copy somebody else has of a branch in a repository.
@@ -431,24 +578,58 @@ fn other<'a>(repo: &'a BranchRepo, member: &str, agent: bool) -> Option<&'a Othe
         .find(|other| other.member == member && other.agent == agent)
 }
 
-/// The repositories in which the changes of somebody are asked for: those that are connected here
-/// and in which there is something of that person.
-pub fn asked<'a>(branch: &'a Branch, of: &Of) -> Vec<&'a BranchRepo> {
+/// Whose changes a post means that says "3 files in web": the copy they were made in while
+/// something in it is not sent, else the branch. What was sent is not in the copy any more.
+pub fn changed_by(workspace: &Workspace, branch: &Branch, member: &str, agent: bool) -> Of {
+    let me = member == workspace.me;
+    // While an agent works again, what it did before is sent.
+    let waits = |state: &str, files: i64| match state {
+        copy::AHEAD | copy::CONFLICT | copy::FIXING => true,
+        state => files > 0 && state == copy::CHANGED,
+    };
+    let in_copy = |repo: &BranchRepo| {
+        let own = if agent { &repo.agent_copy } else { &repo.copy };
+        let own = own.as_ref().filter(|_| me);
+        let theirs = other(repo, member, agent).filter(|_| !me);
+        own.is_some_and(|copy| waits(&copy.state, copy.files))
+            || theirs.is_some_and(|copy| waits(&copy.state, copy.files))
+    };
+    let mut guests = branch.repos.iter().flat_map(|repo| &repo.guests);
+    let mut in_folder = || guests.any(|guest| guest.member == member && waits(&guest.state, guest.files));
+    if branch.repos.iter().any(in_copy) {
+        Of::who(member, me, agent)
+    } else if agent && in_folder() {
+        Of::GuestOf(member.into())
+    } else {
+        Of::Together
+    }
+}
+
+/// The repositories in which the changes of somebody are asked for: those in which there is
+/// something of that person. The own copies are looked at only where the repository is connected.
+/// All the rest comes from the computer that has it when the repository is not here.
+pub fn asked<'a>(workspace: &Workspace, branch: &'a Branch, of: &Of) -> Vec<&'a BranchRepo> {
     let has = |repo: &&BranchRepo| match of {
-        Of::Together => repo.line.is_some(),
-        Of::Mine => repo.copy.is_some(),
-        Of::MyAgent => repo.agent_copy.is_some(),
+        Of::Together if repo.connected => repo.line.is_some(),
+        // While that computer is away its line is not known. What came from it before still shows.
+        Of::Together => {
+            let there = is_at(workspace, repo);
+            there.is_some_and(|there| repo.line.is_some() || there.state == elsewhere::AWAY)
+        }
+        Of::Mine => repo.connected && repo.copy.is_some(),
+        Of::MyAgent => repo.connected && repo.agent_copy.is_some(),
         Of::Member(member) => other(repo, member, false).is_some(),
         Of::AgentOf(member) => other(repo, member, true).is_some(),
+        Of::GuestOf(member) => repo.guests.iter().any(|guest| guest.member == *member),
     };
-    branch.repos.iter().filter(|repo| repo.connected).filter(has).collect()
+    branch.repos.iter().filter(has).collect()
 }
 
 /// What is said when nothing of somebody can be asked for, or when nothing changed: a title and a
 /// sentence.
 pub fn nothing(workspace: &Workspace, branch: &Branch, of: &Of, listening: bool) -> (String, String) {
-    let here = branch.repos.iter().any(|repo| repo.connected);
-    if !here && *of == Of::Together {
+    let reached = |repo: &BranchRepo| repo.connected || is_at(workspace, repo).is_some();
+    if *of == Of::Together && !branch.repos.iter().any(reached) {
         return (
             "Not on this computer".into(),
             not_here(workspace, branch).unwrap_or_default(),
@@ -469,6 +650,37 @@ pub fn nothing(workspace: &Workspace, branch: &Branch, of: &Of, listening: bool)
             ),
         },
         Of::MyAgent => ("Your agent has no changes that are not sent".into(), sent.into()),
+        Of::GuestOf(id) => {
+            let guest = a_guest(workspace, id);
+            let who = match (*id == workspace.me, guest) {
+                (true, _) => "Your agent".to_string(),
+                (false, Some(guest)) => core_words::agent(&guest.name),
+                (false, None) => name_of(workspace, &Of::AgentOf(id.clone())),
+            };
+            let Some(guest) = guest else {
+                return match away(workspace) {
+                    Some(name) => not_online(
+                        name,
+                        "What the agent changed there shows here when that computer is back.",
+                    ),
+                    None => (format!("{who} has no changes that are not sent"), sent.into()),
+                };
+            };
+            let name = called_so(&guest.on_name);
+            let host = workspace.member(&guest.on);
+            let online = host.is_some_and(|host| workspace.presence_of(host, listening) == presence::ONLINE);
+            match (guest.on == workspace.me, online) {
+                (true, _) => (
+                    format!("{who} has no changes on this computer that are not sent"),
+                    sent.into(),
+                ),
+                (false, true) => (
+                    format!("{who} has no changes on {name}'s computer that are not sent"),
+                    sent.into(),
+                ),
+                (false, false) => not_online(name, sent),
+            }
+        }
         Of::Member(id) | Of::AgentOf(id) => {
             let member = workspace.member(id);
             let online = member.is_some_and(|member| workspace.presence_of(member, listening) == presence::ONLINE);
@@ -484,11 +696,35 @@ pub fn nothing(workspace: &Workspace, branch: &Branch, of: &Of, listening: bool)
     }
 }
 
+fn not_online(name: &str, then: &str) -> (String, String) {
+    (format!("{name}'s computer is not online"), then.into())
+}
+
+/// Why nothing of the branch could be read, when the one computer that has it is away: a title and
+/// a sentence, in the place of an error.
+pub fn unread(workspace: &Workspace, branch: &Branch, of: &Of) -> Option<(String, String)> {
+    let there = asked(workspace, branch, of);
+    let mut names = there.iter().map(|repo| unseen_at(workspace, repo));
+    let first = names.next()?.filter(|_| *of == Of::Together)?;
+    let all = names.all(|name| name.as_ref() == Some(&first));
+    all.then(|| {
+        not_online(
+            &first,
+            "What was sent to this branch shows here when that computer is back.",
+        )
+    })
+}
+
 /// What is said while the changes of somebody are asked for and none are known yet.
 pub fn asking(workspace: &Workspace, of: &Of) -> String {
     match of {
         Of::Together => "Reading the branch…".into(),
         Of::Mine | Of::MyAgent => "Reading the files…".into(),
+        Of::GuestOf(id) => match a_guest(workspace, id) {
+            Some(guest) if guest.on == workspace.me => "Reading the files…".into(),
+            Some(guest) => format!("Asking {}'s computer…", called_so(&guest.on_name)),
+            None => "Asking the other computer…".into(),
+        },
         Of::Member(id) | Of::AgentOf(id) => {
             let name = workspace.member(id).map_or("the other", |member| member.name.as_str());
             match name {
@@ -499,9 +735,36 @@ pub fn asking(workspace: &Workspace, of: &Of) -> String {
     }
 }
 
-/// "deployment is not on this computer.", of the repositories of a branch that are not connected.
+/// Where the repositories of a branch are that the computer of another member has, and that the
+/// own agent works there. Each has its name in front where the branch has more than one.
+pub fn there(workspace: &Workspace, branch: &Branch) -> Vec<String> {
+    let mut lines: Vec<(String, Vec<String>)> = Vec::new();
+    for repo in branch.repos.iter().filter(|repo| !repo.connected) {
+        let Some(known) = workspace.repo(&repo.repo) else {
+            continue;
+        };
+        let Some(line) = core_words::in_branch(known, workspace.takes_part()) else {
+            continue;
+        };
+        match lines.iter_mut().find(|(known, _)| *known == line) {
+            Some((_, names)) => names.push(known.name.clone()),
+            None => lines.push((line, vec![known.name.clone()])),
+        }
+    }
+    let several = branch.repos.len() > 1;
+    let line = |(line, names): (String, Vec<String>)| match several {
+        true => format!("{}: {line}", listed(&names)),
+        false => line,
+    };
+    lines.into_iter().map(line).collect()
+}
+
+/// "deployment is not on this computer.", of the repositories of a branch that are not connected
+/// and that no other computer is known to have ([`there`]).
 pub fn not_here(workspace: &Workspace, branch: &Branch) -> Option<String> {
+    let is_there = |repo: &Repo| repo.elsewhere.is_some();
     let missing = branch.repos.iter().filter(|repo| !repo.connected);
+    let missing = missing.filter(|repo| !workspace.repo(&repo.repo).is_some_and(is_there));
     let names: Vec<String> = missing
         .map(|repo| workspace.repo_name(&repo.repo).to_string())
         .collect();
@@ -530,10 +793,19 @@ pub enum Act {
     Copy(Vec<String>),
     /// Shows these folders of this computer in the Finder.
     Show(Vec<String>),
-    /// Sends what is new in the own copy, or in the copy of the own agent.
+    /// Sends what is new in the own copy, in that of the own agent, or in the folder of a
+    /// member's agent that works here.
     Send {
         repos: Vec<String>,
-        agent: bool,
+        whose: Whose,
+    },
+    /// Removes the folder of a member's agent from this computer.
+    Remove {
+        repos: Vec<String>,
+        /// The fingerprint of the member.
+        member: String,
+        /// Whose agent it is, inside a sentence: "Tomo's agent".
+        name: String,
     },
     /// Gives up what the own agent left in its copy.
     Undo {
@@ -739,7 +1011,7 @@ pub fn own(workspace: &Workspace, branch: &Branch, listening: bool) -> Vec<Line>
         if may && open {
             acts.push(Act::Send {
                 repos: ids(&changed),
-                agent: false,
+                whose: Whose::Mine,
             });
         }
         lines.push(Line::quiet(text, acts));
@@ -826,7 +1098,7 @@ pub fn own(workspace: &Workspace, branch: &Branch, listening: bool) -> Vec<Line>
         if may && open {
             acts.push(Act::Send {
                 repos: ids(&left),
-                agent: true,
+                whose: Whose::MyAgent,
             });
         }
         lines.push(Line::warn(text, acts));
@@ -836,6 +1108,77 @@ pub fn own(workspace: &Workspace, branch: &Branch, listening: bool) -> Vec<Line>
         lines.extend(stay_line(workspace, branch, true, &lines));
     }
     lines
+}
+
+/// The folders on this computer in which agents of members work on the branch: each has files that
+/// nobody sent, or can go. One where a run goes on now has a line of its own, with "Stop".
+pub fn guests(workspace: &Workspace, branch: &Branch) -> Vec<Line> {
+    let mut found: Vec<(&GuestCopy, Vec<(&BranchRepo, &GuestCopy)>)> = Vec::new();
+    for repo in &branch.repos {
+        let here = repo.guests.iter().filter(|guest| guest.on == workspace.me);
+        // What is being fixed in one stands with the conflicts.
+        let quiet = |guest: &&GuestCopy| ![copy::WORKING, copy::FIXING].contains(&guest.state.as_str());
+        for guest in here.filter(quiet) {
+            let same = |(first, _): &&mut (&GuestCopy, Vec<_>)| {
+                first.member == guest.member && is_sent(first) == is_sent(guest) && first.why == guest.why
+            };
+            match found.iter_mut().find(same) {
+                Some((_, all)) => all.push((repo, guest)),
+                None => found.push((guest, vec![(repo, guest)])),
+            }
+        }
+    }
+    let may = workspace.takes_part();
+    let line = |(first, all): (&GuestCopy, Vec<(&BranchRepo, &GuestCopy)>)| {
+        let who = core_words::agent(&first.name);
+        let repos: Vec<String> = all.iter().map(|(repo, _)| repo.repo.clone()).collect();
+        let folders = all.iter().filter_map(|(_, guest)| guest.worktree.clone());
+        let folders: Vec<String> = folders.filter(|folder| !folder.trim().is_empty()).collect();
+        let mut acts: Vec<Act> = (!folders.is_empty())
+            .then_some(Act::Show(folders))
+            .into_iter()
+            .collect();
+        if may {
+            acts.push(Act::Remove {
+                repos: repos.clone(),
+                member: first.member.clone(),
+                name: core_words::inside(&who),
+            });
+        }
+        let count: i64 = all.iter().map(|(_, guest)| guest.files.max(0)).sum();
+        let why = first.why.as_deref().map(str::trim).filter(|why| !why.is_empty());
+        let why = why.map(|why| format!(" {}", sentence(why))).unwrap_or_default();
+        if is_sent(first) || count == 0 {
+            let names = listed(&workspace.repo_names(&repos));
+            let has = format!("{who} has a folder for {names} on this computer.");
+            return match is_sent(first) {
+                true => Line::quiet(format!("{has} Everything in it is sent."), acts),
+                false => Line::quiet(format!("{has} Something in it is not in the branch yet.{why}"), acts),
+            };
+        }
+        if may && branch.is_open() {
+            acts.push(Act::Send {
+                repos,
+                whose: Whose::Guest(first.member.clone()),
+            });
+        }
+        let count = |(repo, guest): &(&BranchRepo, &GuestCopy)| {
+            format!("{} in {}", files(guest.files), workspace.repo_name(&repo.repo))
+        };
+        let counts = listed(&all.iter().map(count).collect::<Vec<_>>());
+        let sent = match all.iter().map(|(_, guest)| guest.files).sum::<i64>() {
+            1 => "It is not sent.",
+            _ => "They are not sent.",
+        };
+        Line::warn(format!("{who} left {counts} on this computer. {sent}{why}"), acts)
+    };
+    found.into_iter().map(line).collect()
+}
+
+/// Nothing of the agent is only in this folder. Newer changes come into it before its next run.
+fn is_sent(guest: &GuestCopy) -> bool {
+    let why = guest.why.as_deref().is_some_and(|why| !why.trim().is_empty());
+    guest.files <= 0 && !why && [copy::SAME, copy::BEHIND].contains(&guest.state.as_str())
 }
 
 /// The own copies of a branch, to remove or to show: the repository and the folder.
@@ -856,11 +1199,35 @@ pub struct Trouble {
     pub line: Line,
 }
 
-/// The copy in which somebody fixes something in a repository: the own one, or that of the agent.
-pub fn fixing(repo: &BranchRepo) -> Option<&WorkCopy> {
+/// The folder on this computer in which something is being fixed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Fixing<'a> {
+    folder: &'a str,
+    marked: &'a [String],
+    /// The own agent does it.
+    by_agent: bool,
+}
+
+/// Where somebody fixes something in a repository: in the own copy, in that of the agent, or in
+/// the folder of a member's agent that gave it up. While that agent tries, it is not among them.
+fn fixing<'a>(workspace: &Workspace, repo: &'a BranchRepo) -> Option<Fixing<'a>> {
     let fixing = |copy: &&WorkCopy| copy.state == copy::FIXING;
     let mut copies = [&repo.copy, &repo.agent_copy].into_iter().flatten();
-    copies.find(fixing)
+    let own = copies.find(fixing).map(|copy| Fixing {
+        folder: &copy.worktree,
+        marked: &copy.marked,
+        by_agent: copy.by.as_deref() == Some("agent"),
+    });
+    let left = |guest: &&GuestCopy| {
+        guest.on == workspace.me && guest.state == copy::FIXING && guest.by.as_deref() != Some("agent")
+    };
+    own.or_else(|| {
+        repo.guests.iter().find(left).map(|guest| Fixing {
+            folder: guest.worktree.as_deref().unwrap_or_default(),
+            marked: &guest.marked,
+            by_agent: false,
+        })
+    })
 }
 
 /// What to do while the marks are in the files.
@@ -887,18 +1254,17 @@ pub fn troubles(workspace: &Workspace, branch: &Branch) -> Vec<Trouble> {
         let id = &repo.repo;
         let name = workspace.repo_name(id);
         let trouble = |line: Line| Trouble { repo: id.clone(), line };
-        let fixing = fixing(repo);
+        let fixing = fixing(workspace, repo);
         if let Some(copy) = fixing.filter(|_| may) {
-            let agent = copy.by.as_deref() == Some("agent");
-            mine.push(trouble(match agent {
+            mine.push(trouble(match copy.by_agent {
                 true => Line::warn(
                     format!("Your agent is fixing lines in {name} that others changed too."),
                     vec![Act::StopAgent],
                 ),
                 false => Line::warn(
-                    marked_words(name, &copy.marked),
+                    marked_words(name, copy.marked),
                     vec![
-                        Act::Show(vec![copy.worktree.clone()]),
+                        Act::Show(vec![copy.folder.to_string()]),
                         Act::Stop(id.clone()),
                         Act::Done(id.clone()),
                     ],
@@ -914,16 +1280,22 @@ pub fn troubles(workspace: &Workspace, branch: &Branch) -> Vec<Trouble> {
                     (true, true) => vec![Act::StopAgent],
                     (true, false) => vec![Act::Fix(id.clone())],
                 };
-                mine.push(trouble(Line::warn(my_conflict(name, conflict), act)));
+                let maker = made_by(workspace, repo, conflict.from_name.as_deref());
+                mine.push(trouble(Line::warn(my_conflict(name, conflict, maker), act)));
             }
         }
         for stuck in &repo.stuck {
             let why = sentence(&stuck.why);
             if stuck.member == workspace.me {
-                let whose = if stuck.agent { "Your agent's" } else { "Your" };
+                let whose = match &stuck.from_name {
+                    Some(name) => the_changes_of(&core_words::agent(name)),
+                    None if stuck.agent => "Your agent's changes".to_string(),
+                    None => "Your changes".to_string(),
+                };
                 let folder = if stuck.agent { &repo.agent_copy } else { &repo.copy };
-                let show = folder.as_ref().map(|copy| Act::Show(vec![copy.worktree.clone()]));
-                let text = format!("{whose} changes in {name} are not in this branch. {why}");
+                let folder = folder.as_ref().filter(|_| stuck.from_name.is_none());
+                let show = folder.map(|copy| Act::Show(vec![copy.worktree.clone()]));
+                let text = format!("{whose} in {name} are not in this branch. {why}");
                 mine.push(trouble(Line::warn(text, show.into_iter().collect())));
             } else {
                 let whose = whose(&stuck.name, stuck.agent);
@@ -937,7 +1309,7 @@ pub fn troubles(workspace: &Workspace, branch: &Branch) -> Vec<Trouble> {
 }
 
 /// A sentence of the engine, with a full stop and without the marks of code.
-pub(super) fn sentence(text: &str) -> String {
+pub fn sentence(text: &str) -> String {
     match text.replace('`', "").trim() {
         "" => "The reason is not known.".into(),
         text if text.ends_with(['.', '!', '?']) => text.into(),
@@ -945,9 +1317,11 @@ pub(super) fn sentence(text: &str) -> String {
     }
 }
 
-fn my_conflict(repo: &str, conflict: &Conflict) -> String {
+/// `maker`: the agent of a member who made them.
+fn my_conflict(repo: &str, conflict: &Conflict, maker: Option<String>) -> String {
+    let whose = maker.map_or_else(|| "Your changes".to_string(), |maker| the_changes_of(&maker));
     let touched = format!(
-        "Your changes and newer ones in the branch touch the same lines in {repo}: {}.",
+        "{whose} and newer ones in the branch touch the same lines in {repo}: {}.",
         conflict.files.join(", ")
     );
     match conflict.by_agent {

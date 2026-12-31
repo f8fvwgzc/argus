@@ -12,7 +12,10 @@
 //! Each other state is a small folder (`desktop/fixtures/team-*`) with what is different: the
 //! admin's computer with someone who asks to join, a viewer's, the link off, requests of this
 //! computer that look for their host or wait, a link that cannot listen, a workspace that was
-//! just made, a computer that is in two workspaces, an older engine.
+//! just made, a computer that is in two workspaces, an older engine. `there-*` is the computer of a
+//! member whose agent works where the code is, `core-*` the one that has the code
+//! (`samples_core.rs`), and `link-*` are computers that do not find each other. The files without
+//! `warnings` are answers of an engine that knows neither.
 //!
 //! **Times.** The files were written down at the moment their `now` names. They are moved by
 //! whole days, so that the newest post is of today or yesterday and every post keeps its hour.
@@ -32,15 +35,16 @@
 //! none.
 //!
 //! **Joining.** `POST team/join` looks for its host during the next question of `GET team`,
-//! waits for two more and is then let in as a viewer of a workspace of two. Two codes stand for what else can happen: `000000` is
-//! the wrong code (it fails at once), `111111` is refused by the admin after the wait.
+//! waits for two more and is then let in as a viewer of a workspace of two. Three codes stand for
+//! what else can happen: `000000` is the wrong code (it fails at once), `111111` is refused by the
+//! admin after the wait, and with `222222` nobody answers at all.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
 use super::branches::samples as branches;
-use super::samples_work as work;
+use super::{samples_core as core, samples_work as work};
 use crate::api::ApiError;
 use crate::api::team::{self, rfc3339, unix_of};
 
@@ -92,10 +96,14 @@ pub struct Changes {
     names: BTreeMap<String, String>,
     /// What this computer asked to join.
     asked: Vec<Asked>,
+    /// Requests of the files that were stopped, or that another one took the place of.
+    stopped: BTreeSet<String>,
     /// The branches of the workspaces, as they were changed here.
     branches: branches::Held,
     /// Their repositories and the own agent, as they were changed here.
     work: work::Held,
+    /// Whether agents of members work on this computer, as it was decided here.
+    core: core::Held,
     /// Counts what was made here, for ids.
     count: u32,
 }
@@ -108,6 +116,8 @@ struct Asked {
     seen: u32,
     /// The admin lets it in; else the admin refuses.
     admitted: bool,
+    /// Nobody answers.
+    silent: bool,
     /// The workspace it is in, once it is.
     workspace: Option<String>,
 }
@@ -134,8 +144,10 @@ impl Changes {
             show_open: BTreeMap::new(),
             names: BTreeMap::new(),
             asked: Vec::new(),
+            stopped: BTreeSet::new(),
             branches: branches::Held::new(),
             work: work::Held::new(),
+            core: core::Held::new(),
             count: 0,
         }
     }
@@ -219,9 +231,16 @@ const HOST: &str = "192.168.1.20:8788";
 const HOST_WORKSPACE: &str = "cart-demo";
 /// The admin of that workspace.
 const HOST_ADMIN: &str = "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3";
-/// The code that is not the one of the invite, and the one whose request the admin refuses.
+/// The code that is not the one of the invite, the one whose request the admin refuses, and the one
+/// whose host does not answer.
 const WRONG_CODE: &str = "000000";
 const REFUSED_CODE: &str = "111111";
+const SILENT_CODE: &str = "222222";
+/// What the engine says of a host that does not answer.
+const SILENT: &str = "192.168.1.20 does not answer. Look at that computer: macOS may ask there whether Argus may use \
+                      the network. Click Allow. Is Argus open there, and is the invite still open? A firewall on \
+                      that computer can stop it too. It also works the other way round: make the workspace on this \
+                      computer and invite that one.";
 /// The link of a sample invite.
 const INVITE_LINK: &str = "argus-team:O5PWGYLSOQ5GGYLSOQWWIZLNN4XDCOJSFYYTMOBOGEXDEMB2HA3TQOB2GNTDEYJZMMYWINLFG5RDQMBU\
                            GJQTMYZRMQ4WKMBTMI2TOZRRGQ4DOYZSMUYGCOJUMQ3GEMZRHA2WMMRZMU3WGNBQME4GINLCGYYWMMY";
@@ -247,6 +266,10 @@ fn link(read: Read, changes: &Changes, now: i64) -> Result<Value, ApiError> {
     // Another port is free: what the files say about the port they name holds for that one only.
     if changes.link.contains_key("port") {
         link["error"] = Value::Null;
+    }
+    // An address of the network this computer is in now: the link goes on there.
+    if changes.link.contains_key("address") && link["moved"].is_object() {
+        (link["moved"], link["error"]) = (Value::Null, Value::Null);
     }
     let on = link["on"] == true && link["address"].is_string() && link["error"].is_null();
     link["listening"] = Value::from(on);
@@ -284,6 +307,9 @@ fn link(read: Read, changes: &Changes, now: i64) -> Result<Value, ApiError> {
             .count()
             .into();
         row["agent"] = workspace["agent"].clone();
+        if workspace["needs"].is_number() {
+            row["needs"] = workspace["needs"].clone();
+        }
         if removed {
             row["removed"] = Value::from(true);
         }
@@ -292,20 +318,37 @@ fn link(read: Read, changes: &Changes, now: i64) -> Result<Value, ApiError> {
     if let Some(joins) = link["joins"].as_array_mut() {
         joins.retain(|join| !changes.joins.contains(join["id"].as_str().unwrap_or_default()));
     }
+    let says_why = knows_guests(&link);
     if let Some(joining) = link["joining"].as_array_mut() {
+        joining.retain(|joining| !changes.stopped.contains(joining["id"].as_str().unwrap_or_default()));
         joining.extend(changes.asked.iter().map(|asked| {
-            let state = match (asked.seen > ANSWERED_AFTER, asked.admitted) {
+            let state = match (asked.seen > ANSWERED_AFTER && !asked.silent, asked.admitted) {
                 (false, _) => team::state::WAITING,
                 (true, true) => team::state::JOINED,
                 (true, false) => team::state::REFUSED,
             };
-            json!({
+            let tried = asked.seen > REACHED_AFTER;
+            let mut joining = json!({
                 "id": asked.id, "workspace_name": HOST_WORKSPACE, "project_id": "", "host": HOST,
-                "state": state, "reached": asked.seen > REACHED_AFTER, "why": null,
-            })
+                "state": state, "reached": tried && !asked.silent, "why": null,
+            });
+            if says_why {
+                joining["hint"] = if tried && asked.silent {
+                    SILENT.into()
+                } else {
+                    Value::Null
+                };
+                joining["can_stop"] = (state == team::state::WAITING).into();
+            }
+            joining
         }));
     }
     Ok(link)
+}
+
+/// The files are those of an engine that lets agents work at a member, and says why nobody answers.
+fn knows_guests(link: &Value) -> bool {
+    link["warnings"].is_array()
 }
 
 /// This computer as the first member of a workspace it made, or as the member it joined as.
@@ -390,6 +433,7 @@ fn workspace(read: Read, changes: &Changes, id: &str, now: i64) -> Result<Value,
     }
     changes.branches.lay_over(id, &mut workspace);
     changes.work.lay_over(id, &mut workspace);
+    changes.core.lay_over(id, &mut workspace);
     let more = changes.posts.get(id).map_or(0, Vec::len) as i64;
     workspace["last_seq"] = Value::from(workspace["last_seq"].as_i64().unwrap_or(0) + more);
     Ok(workspace)
@@ -429,7 +473,8 @@ pub fn answer(read: Read, changes: &mut Changes, segments: &[&str], query: &str,
             for at in 0..changes.asked.len() {
                 changes.asked[at].seen = changes.asked[at].seen.saturating_add(1);
                 let asked = &changes.asked[at];
-                if asked.seen > ANSWERED_AFTER && asked.admitted && asked.workspace.is_none() {
+                let comes_in = asked.admitted && !asked.silent;
+                if asked.seen > ANSWERED_AFTER && comes_in && asked.workspace.is_none() {
                     let id = format!("w_{}", asked.id);
                     let admin = json!({
                         "id": HOST_ADMIN, "name": "Bat", "role": team::ADMIN, "me": false,
@@ -576,10 +621,18 @@ pub fn change(read: Read, changes: &mut Changes, segments: &[&str], body: &Value
         })
     };
     match segments {
+        ["team", "workspaces", id, "core", ..] => {
+            let shown = workspace(read, changes, id, now)?;
+            core::change(&mut changes.core, &shown, &segments[3..], body)?;
+            workspace(read, changes, id, now)
+        }
         ["team", "workspaces", id, "repos" | "agent" | "agents", ..] => {
             let shown = workspace(read, changes, id, now)?;
             let names = |project: &str| project_name(read, project);
             work::change(&mut changes.work, &shown, &segments[3..], body, &names, now)?;
+            if segments[3..] == ["repos"] && shown.get("core").is_some() {
+                changes.core.keep(id, body);
+            }
             workspace(read, changes, id, now)
         }
         ["team", "agents", "stop"] => ok(),
@@ -664,7 +717,7 @@ pub fn change(read: Read, changes: &mut Changes, segments: &[&str], body: &Value
                     "path": format!("/Users/dev/src/{name}"), "candidates": [], "here": [me], "can_remove": at > 0,
                 })
             });
-            let made = json!({
+            let mut made = json!({
                 "repos": repos.collect::<Value>(), "branches": [], "agents_paused": null,
                 "agent": { "chosen": false, "level": "off", "program": "codex", "label": "Codex", "use": null,
                            "draft": true, "per_hour": 10, "per_day": 40, "state": "off", "hour": 0, "today": 0,
@@ -674,6 +727,10 @@ pub fn change(read: Read, changes: &mut Changes, segments: &[&str], body: &Value
                 "invite": null, "members": [member_of(&now_link, team::ADMIN, now)],
                 "shared": [], "overlaps": [], "drafts": [], "last_seq": 0,
             });
+            if knows_guests(&now_link) {
+                made["core"] = core::fresh(None);
+                changes.core.keep(&id, body);
+            }
             changes.made.insert(id.clone(), made);
             Ok(json!({ "workspace": workspace(read, changes, &id, now)? }))
         }
@@ -758,13 +815,29 @@ pub fn change(read: Read, changes: &mut Changes, segments: &[&str], body: &Value
                 let why = "The code is not the one of this invite. 4 tries are left.";
                 return Ok(json!({ "join": { "id": id, "state": team::state::FAILED, "why": why } }));
             }
+            if knows_guests(&now_link) {
+                // One request to a workspace: the newest.
+                let same = |one: &&Value| one["host"] == HOST && one["workspace_name"] == HOST_WORKSPACE;
+                let before = now_link["joining"].as_array().into_iter().flatten().filter(same);
+                let ids: Vec<String> = before.filter_map(|one| Some(one["id"].as_str()?.to_string())).collect();
+                changes
+                    .asked
+                    .retain(|asked| asked.workspace.is_some() || !ids.contains(&asked.id));
+                changes.stopped.extend(ids);
+            }
             changes.asked.push(Asked {
                 id: id.clone(),
                 seen: 0,
                 admitted: code != REFUSED_CODE,
+                silent: code == SILENT_CODE,
                 workspace: None,
             });
             Ok(json!({ "join": { "id": id, "state": team::state::WAITING, "why": null } }))
+        }
+        ["team", "joining", id, "stop"] => {
+            changes.asked.retain(|asked| asked.id != *id);
+            changes.stopped.insert(id.to_string());
+            ok()
         }
         ["team", "workspaces", id, "members", member] => {
             let now_workspace = workspace(read, changes, id, now)?;
@@ -937,9 +1010,14 @@ mod tests {
         WorkspaceAnswer, admit_body, agents_read_body, channel_after_path, channel_path, close_invite_path, draft_body,
         draft_path, fetch_path, invite_path, join_body, join_request_path, leave_path, member_path, new_workspace_body,
         nothing, open_path, overlap_path, refuse_body, remove_body, rename_body, role_body, say_body, share_body,
-        share_path, unshare_path, workspace_path,
+        share_path, stop_joining_path, unshare_path, workspace_path,
     };
-    use crate::ui::team::words;
+    use crate::api::workspace::{
+        Of, Whose, add_repo_body, branch_path, copy, core_body, core_path, core_stop_body, core_stop_path, repo_body,
+        repo_path, repos_path,
+    };
+    use crate::ui::team::branches::words as branch_words;
+    use crate::ui::team::{core_cards, core_words, link_words, words};
 
     const WS: &str = "w_cart";
     /// A moment the samples stand for: 2026-12-31, 08:00 UTC, before the hour of their `now`.
@@ -974,7 +1052,7 @@ mod tests {
         change(&reader(state), changes, &segments, body, NOW)
     }
 
-    const STATES: [&str; 16] = [
+    const STATES: [&str; 25] = [
         "projects",
         "team-admin",
         "team-members",
@@ -991,6 +1069,15 @@ mod tests {
         "workspace-joined",
         "workspace-viewer",
         "workspace-conflict",
+        "there-new",
+        "there-works",
+        "there-closed",
+        "there-ways",
+        "core-asked",
+        "core-works",
+        "link-moved",
+        "link-lost",
+        "link-silent",
     ];
 
     #[test]
@@ -1394,12 +1481,285 @@ mod tests {
         assert_ne!(again.fingerprint, after.fingerprint);
     }
 
+    // ---- agents that work where the code is
+
+    fn shop(state: &'static str, changes: &mut Changes) -> Workspace {
+        get(state, changes, &workspace_path("w_shop"))
+    }
+
+    #[test]
+    fn who_joined_reads_where_the_code_is() {
+        let changes = &mut Changes::new();
+        let link: TeamLink = get("there-new", changes, team::TEAM);
+        assert!(link.knows_guests());
+        let shop = shop("there-new", changes);
+        assert!(
+            shop.core.is_none(),
+            "nothing is on this computer: there is nothing to decide"
+        );
+        let places: Vec<String> = shop
+            .repos
+            .iter()
+            .filter_map(|repo| Some(core_words::place(repo.elsewhere.as_ref()?, true)))
+            .collect();
+        assert_eq!(places, ["On Bat's computer. Your agent works there."; 2]);
+        assert_eq!(
+            core_words::what_is_there(&shop),
+            ["web and api are on Bat's computer. The code stays there, and your agent works there."]
+        );
+    }
+
+    #[test]
+    fn a_member_sees_what_the_agents_change_at_another_computer() {
+        let changes = &mut Changes::new();
+        let shop = shop("there-works", changes);
+        let branch = &shop.branches[0];
+        let people = branch_words::people(&shop, branch, &Of::Together);
+        let names: Vec<(&str, i64, bool)> = people
+            .iter()
+            .map(|one| (one.name.as_str(), one.files, one.works))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("Together", 0, false),
+                ("Saraa's agent, on Bat's computer", 2, true),
+                ("Your agent, on Bat's computer", 1, true),
+            ],
+            "nobody makes a copy of code that is not here"
+        );
+        // The first question goes to the computer of Bat, the next one has the files.
+        let of = Of::GuestOf(shop.members[1].id.clone());
+        let asked = branch_words::asked(&shop, branch, &of);
+        assert_eq!(asked.len(), 1);
+        let path = format!(
+            "{}/diff?repo={}&branch={}&of={}",
+            workspace_path(&shop.id),
+            asked[0].repo,
+            branch.id,
+            of.key()
+        );
+        let split = segments;
+        let (segments, query) = split(&path);
+        let mut ask = || answer(&reader("there-works"), changes, &segments, query, NOW).unwrap();
+        assert_eq!(ask()["state"], "asking");
+        assert_eq!(ask()["review"]["files"][0]["path"], "src/Login.tsx");
+        // What was sent is asked for in the same way: "Show changes" leads there.
+        let of = branch_words::changed_by(&shop, branch, &shop.me, true);
+        assert_eq!(of, Of::Together);
+        let asked = branch_words::asked(&shop, branch, &of);
+        assert_eq!(asked.len(), 2);
+        let path = format!(
+            "{}/diff?repo={}&branch={}&of={}",
+            workspace_path(&shop.id),
+            asked[0].repo,
+            branch.id,
+            of.key()
+        );
+        let (segments, query) = split(&path);
+        let sent = answer(&reader("there-works"), changes, &segments, query, NOW).unwrap();
+        assert_eq!(sent["review"]["files"].as_array().map(Vec::len), Some(3));
+    }
+
+    #[test]
+    fn the_samples_have_a_repository_in_each_place() {
+        let shop = shop("there-ways", &mut Changes::new());
+        let place = |repo: &crate::api::workspace::Repo| {
+            let there = repo.elsewhere.as_ref()?;
+            Some(core_words::place(there, true))
+        };
+        let places: Vec<Option<String>> = shop.repos.iter().map(place).collect();
+        assert_eq!(
+            places,
+            [
+                Some("On Bat's computer. Your agent works there.".into()),
+                None,
+                Some("On Saraa's computer. Saraa has to allow your agent first.".into()),
+                Some("Anu's computer is not online. Your agent can work there when it is back.".into()),
+                Some("Anu needs Argus 0.9.1. Then your agent can work on Anu's computer.".into()),
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_maker_is_asked_once_and_the_answer_holds_for_the_workspace() {
+        let changes = &mut Changes::new();
+        let link: TeamLink = get("core-asked", changes, team::TEAM);
+        let needs = |link: &TeamLink| link.workspaces.iter().map(|row| row.needs).collect::<Vec<_>>();
+        assert_eq!(needs(&link), [1, 1]);
+        let first = shop("core-asked", changes);
+        let asking = core_cards::asking(&first).expect("Tomo's agent waits");
+        assert_eq!(
+            core_words::wants(&asking.asks, None).as_deref(),
+            Some("Tomo's agent wants to work on this computer")
+        );
+        post("core-asked", changes, &core_path(&first.id), &core_body(true)).unwrap();
+        let first = shop("core-asked", changes);
+        assert!(core_cards::asking(&first).is_none());
+        assert_eq!(first.core.as_ref().and_then(|core| core.open), Some(true));
+        // The other workspace asks for itself, and "Not now" is an answer too.
+        let second: Workspace = get("core-asked", changes, &workspace_path(WS));
+        assert_eq!(core_cards::asking(&second).map(|asking| asking.asks.len()), Some(2));
+        post("core-asked", changes, &core_path(WS), &core_body(false)).unwrap();
+        let link: TeamLink = get("core-asked", changes, team::TEAM);
+        assert_eq!(needs(&link), [0, 0]);
+    }
+
+    #[test]
+    fn an_agent_that_works_here_is_stopped_and_leaves_its_folder() {
+        let changes = &mut Changes::new();
+        let before = shop("core-works", changes);
+        let works = before.core.clone().unwrap_or_default().works;
+        let lines: Vec<String> = works.iter().map(|work| core_words::works_here(work, &before)).collect();
+        assert_eq!(
+            lines,
+            [
+                "Tomo's agent works here in #fix-login, 1 file",
+                "Saraa's agent reads api here"
+            ]
+        );
+        let stop = core_stop_path(&before.id);
+        post("core-works", changes, &stop, &core_stop_body(&works[0].id)).unwrap();
+        let after = shop("core-works", changes);
+        assert_eq!(after.core.as_ref().map(|core| core.works.len()), Some(1));
+        let folder = &after.branches[0].repos[0].guests[0];
+        assert_eq!((folder.state.as_str(), folder.files), (copy::CHANGED, 1));
+        assert!(error_of(post("core-works", changes, &stop, &core_stop_body(&works[0].id))).contains("any more"));
+        // What it left is sent by the person, and then its folder can go.
+        let (repo, tomo) = (
+            after.branches[0].repos[0].repo.clone(),
+            Whose::Guest(folder.member.clone()),
+        );
+        let act = |what: &str| format!("{}/{what}", branch_path(&after.id, &after.branches[0].id));
+        let body = repo_body(&repo, &tomo);
+        assert!(error_of(post("core-works", changes, &act("remove_copy"), &body)).contains("not sent"));
+        post("core-works", changes, &act("send"), &body).unwrap();
+        post("core-works", changes, &act("remove_copy"), &body).unwrap();
+        assert!(shop("core-works", changes).branches[0].repos[0].guests.is_empty());
+    }
+
+    #[test]
+    fn turning_it_off_stops_who_works_here() {
+        let changes = &mut Changes::new();
+        let id = shop("core-works", changes).id;
+        post("core-works", changes, &core_path(&id), &core_body(false)).unwrap();
+        let core = shop("core-works", changes).core.unwrap_or_default();
+        assert_eq!((core.open, core.works.len()), (Some(false), 0));
+    }
+
+    #[test]
+    fn who_makes_a_workspace_or_connects_a_folder_decides_for_this_computer() {
+        let made = |open: bool| {
+            let changes = &mut Changes::new();
+            let body = new_workspace_body("docs", "Bat", &["c3d4e5f60718293a".into()], Some(open));
+            let made: WorkspaceAnswer = from_value(&post("there-new", changes, team::WORKSPACES, &body).unwrap());
+            made.workspace.core.and_then(|core| core.open)
+        };
+        assert_eq!((made(true), made(false)), (Some(true), Some(false)));
+        // An engine that does not know it says nothing of it.
+        let changes = &mut Changes::new();
+        let body = new_workspace_body("docs", "Bat", &["c3d4e5f60718293a".into()], None);
+        let old: WorkspaceAnswer = from_value(&post("workspace-joined", changes, team::WORKSPACES, &body).unwrap());
+        assert!(old.workspace.core.is_none());
+        // Adding a repository says it too, and one that is only connected leaves it open.
+        let changes = &mut Changes::new();
+        let open = |changes: &mut Changes| shop("there-new", changes).core.map(|core| core.open);
+        assert_eq!(open(changes), None);
+        let web = shop("there-new", changes).repos[0].id.clone();
+        let here = json!({ "project_id": "0718293a4b5c6d7e" });
+        post("there-new", changes, &repo_path("w_shop", &web), &here).unwrap();
+        assert_eq!(open(changes), Some(None));
+        assert!(shop("there-new", changes).repos[0].elsewhere.is_none());
+        let add = add_repo_body("c3d4e5f60718293a", None, Some(true));
+        post("there-new", changes, &repos_path("w_shop"), &add).unwrap();
+        assert_eq!(open(changes), Some(Some(true)));
+    }
+
+    // ---- computers that do not find each other
+
+    #[test]
+    fn in_another_network_the_link_goes_on_at_the_address_that_is_chosen() {
+        let changes = &mut Changes::new();
+        let link: TeamLink = get("link-moved", changes, team::TEAM);
+        assert!(!link.listening && link.error.is_some());
+        let link_words::Way { ip, label, .. } = link_words::moved_to(&link).remove(0);
+        assert_eq!((ip.as_str(), label.as_str()), ("10.0.0.5", "Use 10.0.0.5 (Wi-Fi)"));
+        let patch = LinkPatch {
+            address: Some(ip),
+            ..Default::default()
+        };
+        let link: TeamLink = from_value(&post("link-moved", changes, team::TEAM, &patch.body()).unwrap());
+        assert!(link.listening && link.error.is_none() && link_words::moved_to(&link).is_empty());
+        assert_eq!(link.address.as_deref(), Some("10.0.0.5"));
+    }
+
+    #[test]
+    fn a_workspace_where_nobody_is_says_what_helps_to_a_member_and_to_the_admin() {
+        let changes = &mut Changes::new();
+        let shop: Workspace = get("link-lost", changes, &workspace_path("w_shop"));
+        let lost = link_words::lost(&shop).unwrap();
+        assert!(
+            lost.line
+                .contains("Argus looks for Saraa at 192.168.1.24 and Tomo at 192.168.1.31.")
+        );
+        assert!(!lost.admin && lost.help.starts_with("192.168.1.24 does not answer."));
+        let mine: Workspace = get("link-lost", changes, &workspace_path(WS));
+        assert!(link_words::lost(&mine).unwrap().admin);
+    }
+
+    #[test]
+    fn a_request_nobody_answers_says_why_and_can_be_stopped() {
+        let changes = &mut Changes::new();
+        let listed = |changes: &mut Changes| -> Vec<(String, String)> {
+            let link: TeamLink = get("link-silent", changes, team::TEAM);
+            let rows = words::asked_to_join(&link.joining, &BTreeMap::new(), NOW);
+            let row = |one: &&team::Joining| (words::joining_name(one).to_string(), link_words::in_short(one));
+            rows.iter().map(row).collect()
+        };
+        let row = |name: &str, says: &str| (name.to_string(), says.to_string());
+        assert_eq!(
+            listed(changes),
+            [
+                row("docs", "The admin refused."),
+                row("pay-demo", "The admin has not let you in yet."),
+                row("cart-demo", "192.168.1.20 does not answer."),
+            ]
+        );
+        post("link-silent", changes, &stop_joining_path("g_7"), &nothing()).unwrap();
+        assert_eq!(listed(changes).len(), 2);
+        // However often it is tried again, it is one row.
+        for _ in 0..3 {
+            let body = join_body(INVITE_LINK, SILENT_CODE, "Bat");
+            post("link-silent", changes, team::JOIN, &body).unwrap();
+            listed(changes);
+        }
+        assert_eq!(
+            listed(changes)[2..],
+            [row("cart-demo", "192.168.1.20 does not answer.")]
+        );
+        let link: TeamLink = get("link-silent", changes, team::TEAM);
+        let last = link.joining.last().unwrap();
+        assert!(last.can_stop && last.hint.as_deref().is_some_and(|hint| hint.contains("Click Allow.")));
+        // Nobody let this computer in, however long it waits.
+        for _ in 0..8 {
+            listed(changes);
+        }
+        let link: TeamLink = get("link-silent", changes, team::TEAM);
+        assert!(link.workspaces.is_empty() && link.joining.last().unwrap().can_stop);
+        // An engine that does not know why: as it was.
+        let old = &mut Changes::new();
+        post("team-new", old, team::JOIN, &join_body(INVITE_LINK, "123456", "Bat")).unwrap();
+        let link: TeamLink = get("team-new", old, team::TEAM);
+        assert!(!link.joining[0].can_stop && link.joining[0].hint.is_none() && !link.knows_guests());
+    }
+
     const OTHER_PROJECT: &str = "a1b2c3d4e5f60718";
 
     #[test]
     fn a_workspace_is_made_for_a_project_that_has_none() {
         let changes = &mut Changes::new();
-        let body = |project: &str, name: &str| new_workspace_body(name, "Saraa", &[project.to_string()]);
+        let body = |project: &str, name: &str| new_workspace_body(name, "Saraa", &[project.to_string()], None);
         assert_eq!(
             error_of(post(
                 "projects",

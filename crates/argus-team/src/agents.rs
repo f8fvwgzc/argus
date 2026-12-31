@@ -12,6 +12,7 @@ use crate::proto::{AgentTold, Msg, WireRules};
 use crate::records::{author_and_number, post_name, rules_record, PostRec, PullRef, Refs, Rows, WorkRef};
 use crate::team::{complain, Inner, Space, Team, ADMIN, PARTICIPANT, VIEWER};
 use crate::text::{clean_line, NAME_CHARS};
+use crate::there::{Elsewhere, PlaceThere};
 use crate::{act, Fingerprint};
 use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
@@ -93,6 +94,8 @@ pub struct RepoView {
     /// The branch nobody's agent works in: `main`.
     pub default_branch: Option<String>,
     pub folder: FolderSeen,
+    /// Where this computer's agent can work on it when it is not connected here.
+    pub elsewhere: Option<Elsewhere>,
 }
 
 /// A branch of the workspace.
@@ -184,6 +187,8 @@ pub struct BlockAsk {
     /// Repository and folder: what the turn may read, and what it may change.
     pub read: Vec<(String, PathBuf)>,
     pub write: Vec<(String, PathBuf)>,
+    /// The name of a member's computer, and what the turn works on there.
+    pub there: Vec<(String, PlaceThere)>,
     /// Repository and path of each file with a conflict to settle.
     pub settle: Vec<(String, String)>,
 }
@@ -507,13 +512,22 @@ impl Team {
     }
 
     /// Tell the members that a turn of this computer's agent ended before it was done.
-    /// `changes`: it left files in its folder, which are not sent.
-    pub fn agent_ended_early(&self, host: &dyn Host, workspace: &str, lane: Option<&str>, changes: bool) {
+    /// `changes`: it left files in its folder, which are not sent. `there`: the member at whose
+    /// computer that folder is, when it is not this one.
+    pub fn agent_ended_early(
+        &self,
+        host: &dyn Host,
+        workspace: &str,
+        lane: Option<&str>,
+        changes: bool,
+        there: Option<&str>,
+    ) {
         let mut st = self.inner.state();
         if let Ok(space) = act::space_mut(&mut st, workspace) {
             let refs = Refs {
                 lane: lane.map(str::to_string),
                 what: Some(if changes { "stopped" } else { "failed" }.to_string()),
+                member: there.filter(|_| changes).map(str::to_string),
                 ..Refs::default()
             };
             self.inner.fact(host, space, "agent", refs);
@@ -555,6 +569,7 @@ impl Inner {
                     .and_then(|p| known.folders.get(&p.id))
                     .cloned()
                     .unwrap_or_default(),
+                elsewhere: space.elsewhere(&rid),
                 rid,
             }
         });

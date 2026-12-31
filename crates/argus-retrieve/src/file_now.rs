@@ -12,6 +12,7 @@ use crate::definitions::{self, Lines};
 use crate::same::node_of;
 use anyhow::Result;
 use argus_core::inside::read_inside;
+use argus_core::secrets::{leads_to_secret, looks_secret};
 use argus_core::{content_hash, FileInfo, NodeRec, SymbolRec};
 use argus_index::withhold;
 use argus_store::GraphStore;
@@ -46,8 +47,12 @@ struct Definition {
 
 impl FileNow {
     /// `None` when there is no such file any more, or when it cannot be read. One that a link
-    /// leads to out of `root` is none of it.
+    /// leads to out of `root` is none of it, and neither is one that a link with a harmless name
+    /// leads to while it is likely to hold passwords.
     pub fn read(store: &dyn GraphStore, root: &Path, path: &str) -> Result<Option<FileNow>> {
+        if !looks_secret(path) && leads_to_secret(root, path) {
+            return Ok(None);
+        }
         let Ok(bytes) = read_inside(root, path) else {
             return Ok(None);
         };

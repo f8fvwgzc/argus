@@ -10,7 +10,7 @@
 
 pub(crate) mod closed;
 
-use crate::cli::{Fence, Start, GRAPH};
+use crate::cli::{Fence, Start, There, CODE, GRAPH};
 use crate::events::{is_thread_id, Event};
 use crate::follow::{self, Failure, Message};
 use crate::model::Mode;
@@ -85,6 +85,9 @@ pub struct Visit {
     pub write: Vec<PathBuf>,
     /// More to close, in these folders too, each with all that is in it.
     pub closed: Vec<PathBuf>,
+    /// The code is at another member's computer, and these servers reach it. `folder` is an
+    /// empty one then, and `read` and `write` have none.
+    pub there: Option<There>,
     /// The conversation to go on in.
     pub thread: Option<String>,
     pub prompt: String,
@@ -313,6 +316,9 @@ impl Shared {
         let provider = visit.pick.provider;
         since(provider)?;
         let folders = Folders::of(&visit)?;
+        if visit.there.is_some() && !(folders.read.is_empty() && folders.write.is_empty()) {
+            return Err("A turn whose code is at another computer has no folder of this one.".into());
+        }
         // Taken before all that takes time, so that it can be stopped from here on.
         let place = self.runs.visit(&visit.id, &folders.write)?;
         // Removed before the place is free again.
@@ -331,6 +337,7 @@ impl Shared {
                 why: String::new(),
             }
         };
+        let is_there = visit.there.is_some();
         let (what, limit) = (format!("workspace turn {}", visit.id), visit.limit);
         let (start, variables) = start(host, &visit, folders, own.as_ref())?;
         let mode = start.mode;
@@ -346,8 +353,8 @@ impl Shared {
         let mut others = false;
         let mut hear = |event| {
             match event {
-                // It was told of Argus's server only, and must not have another way out.
-                Event::Servers(names) if names.iter().any(|name| name != GRAPH) => {
+                // It was told of Argus's servers only, and must not have another way out.
+                Event::Servers(names) if names.iter().any(|name| name != GRAPH && !(is_there && name == CODE)) => {
                     others = true;
                     let _ = sender.send(Message::Stop(ASKED));
                 }
@@ -487,6 +494,13 @@ fn start(host: &dyn Host, visit: &Visit, folders: Folders, own: Option<&OwnTemp>
         fence.env.push(("CODEX_HOME", codex_home.into()));
     }
     let tells = !codex || !host.codex_starts_graph_tools();
+    // Codex puts its own settings and these together, and one server cannot be a program and
+    // an address. The person's own graph would answer in place of the one over there.
+    if visit.there.is_some() && (!tells || fence.servers.iter().any(|name| codex && name == CODE)) {
+        let name = if tells { CODE } else { GRAPH };
+        let why = format!("The settings of Codex have a tool server `{name}` of their own.");
+        return Err(format!("{why} Remove it there, then your agent can work at another member's computer.").into());
+    }
     let start = Start {
         cli: visit.cli.clone(),
         version: Some((major, minor)),
@@ -610,6 +624,7 @@ fn fence(host: &dyn Host, visit: &Visit, folders: &Folders, codex: bool) -> Resu
         temp,
         servers: Vec::new(),
         env: Vec::new(),
+        there: visit.there.clone(),
     })
 }
 

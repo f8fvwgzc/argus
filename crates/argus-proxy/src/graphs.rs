@@ -7,8 +7,12 @@
 use anyhow::{anyhow, bail, Result};
 use argus_core::stable_id;
 use std::collections::HashSet;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
+
+/// How long the deletion of a graph waits for one that is being closed.
+const CLOSES: Duration = Duration::from_secs(5);
 
 /// The file in a graph folder that names the project folder it was built for.
 pub const ROOT_FILE: &str = "root.txt";
@@ -108,8 +112,24 @@ pub fn delete(data_dir: &Path, name: &str, listed: &HashSet<String>) -> Result<u
         bail!("`{name}` is not a graph folder");
     }
     let bytes = size_of(&path);
-    std::fs::remove_dir_all(&path)?;
+    remove(&path)?;
     Ok(bytes)
+}
+
+/// Remove a graph folder. A graph that was in use until now writes its last file when it is closed:
+/// one that comes while the folder is being emptied keeps it, so it is emptied again.
+fn remove(path: &Path) -> std::io::Result<()> {
+    let began = Instant::now();
+    loop {
+        match std::fs::remove_dir_all(path) {
+            Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty && began.elapsed() < CLOSES => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            // It was gone already when it was emptied once more.
+            Err(error) if error.kind() == ErrorKind::NotFound && !path.exists() => return Ok(()),
+            other => return other,
+        }
+    }
 }
 
 /// When anything in a graph folder was last written: the newest file in it.
@@ -189,6 +209,28 @@ mod tests {
         assert_eq!(delete(data.path(), "api-12345678", &listed).unwrap(), 500);
         assert!(!old.exists());
         assert!(delete(data.path(), "api-12345678", &listed).is_err(), "already gone");
+    }
+
+    #[test]
+    fn a_graph_that_writes_while_it_is_deleted_goes_too() {
+        let data = tempfile::tempdir().unwrap();
+        let graph = data.path().join("graphs/shop-1");
+        std::fs::create_dir_all(&graph).unwrap();
+        std::fs::write(graph.join("graph.lbug"), "x").unwrap();
+        let its = graph.clone();
+        let writes = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_millis(300);
+            for n in 0.. {
+                let gone = std::fs::write(its.join(format!("wal-{}", n % 50)), "x").is_err();
+                if gone || Instant::now() > until {
+                    return;
+                }
+            }
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(delete(data.path(), "shop-1", &HashSet::new()).unwrap() > 0);
+        writes.join().unwrap();
+        assert!(!graph.exists());
     }
 
     #[test]

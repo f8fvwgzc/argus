@@ -268,10 +268,16 @@ impl Space {
             "agent" => {
                 let name = self.name_of(&author);
                 match refs.what.as_deref()? {
-                    "stopped" => Some(format!(
-                        "{name}'s agent stopped before it was done. Its changes stay on {name}'s computer and are \
-                         not sent."
-                    )),
+                    "stopped" => {
+                        // It can work at the computer of another member.
+                        let there = refs.member.as_deref().and_then(Fingerprint::parse);
+                        let there = there.map(|id| self.name_of(&id)).filter(|there| !there.is_empty());
+                        let on = there.as_ref().unwrap_or(&name);
+                        Some(format!(
+                            "{name}'s agent stopped before it was done. Its changes stay on {on}'s computer and \
+                             are not sent."
+                        ))
+                    }
                     "failed" => Some(format!("{name}'s agent could not answer.")),
                     _ => None,
                 }

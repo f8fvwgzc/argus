@@ -12,7 +12,7 @@
 //! connected repository runs it ([`mover`]). People and agents work in copies, folders of
 //! their own ([`copies`]).
 
-mod calls;
+pub(crate) mod calls;
 pub(crate) mod copies;
 mod json;
 pub(crate) mod mover;
@@ -26,11 +26,11 @@ pub(crate) use mover::Movers;
 use crate::agents::{LaneView, PullView};
 use crate::host::{Agent, Host};
 use crate::look::Known;
-use crate::proto::{Msg, WireCopy, WireHead, WireKeeper, WireLane, WireLaneRepo, WirePull, WireStuck};
-use crate::records::{lane_record, LaneRec, Refs, Rows, WorkspaceRec};
+use crate::proto::{Msg, WireCopy, WireGuest, WireHead, WireKeeper, WireLane, WireLaneRepo, WirePull, WireStuck};
+use crate::records::{guests_record, lane_record, LaneRec, Refs, Rows, WorkspaceRec};
 use crate::repos::is_repo_id;
-use crate::rule::{self, short, Keeper, Other, Row, Stuck, View};
-use crate::team::{complain, Inner, Space, Team, ADMIN, PARTICIPANT};
+use crate::rule::{short, Guest, Keeper, Other, Row, Stuck, View, Whose};
+use crate::team::{complain, lock, Inner, Space, Team, ADMIN, PARTICIPANT};
 use crate::text::{clean_line, clean_path};
 use crate::Fingerprint;
 use anyhow::Result;
@@ -64,7 +64,8 @@ const FILES_TOLD: usize = 20;
 /// Longest reason another computer gives, in characters.
 const WHY_CHARS: usize = 300;
 
-/// What only this computer knows of a branch, kept in its record ([`LaneRec::here`]).
+/// What only this computer knows of a branch, kept in its record ([`LaneRec::here`]) but for the
+/// copies of guests, which have a record of their own ([`crate::records::GuestsRec`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LaneHere {
@@ -77,6 +78,10 @@ pub struct LaneHere {
 pub struct RepoHere {
     pub own: Option<CopyRec>,
     pub agent: Option<CopyRec>,
+    /// The copies of the agents of other members, by [`Guest`]. An earlier Argus would lose
+    /// them here, and nobody would know their folders any more.
+    #[serde(skip)]
+    pub guests: BTreeMap<String, CopyRec>,
     /// Turns of the agent in a row that did not settle the conflict here.
     pub tries: u32,
     /// The agent does not settle it any more: the conflict there is now is for the person.
@@ -100,7 +105,26 @@ pub struct CopyRec {
     pub seen: Option<String>,
     /// Files that were not sent for a reason. They are no work that waits.
     pub left_out: Vec<String>,
+    /// Only for the copy of a guest: its turns in a row that did not settle its conflict. With
+    /// [`TRIES`] of them the conflict is for this computer's user, who has the folder.
+    #[serde(skip_serializing_if = "crate::records::nought")]
+    pub tries: u32,
+    /// Only for the copy of a guest: the main folder of its repository, by which the copy can be
+    /// taken away when nothing else is known of it any more.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<PathBuf>,
+    /// Only for the copy of a guest: the name of that member when the copy was made,
+    /// for a list after the member left.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Only for the copy of a guest: git makes it now. When that is still so after a start, a part
+    /// of it can be there, and it is taken away.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub making: bool,
 }
+
+/// So often the agent of a guest tries to settle one conflict.
+pub(crate) const TRIES: u32 = 3;
 
 impl CopyRec {
     pub(crate) fn copy(&self) -> argus_projects::lane::Copy {
@@ -112,18 +136,40 @@ impl CopyRec {
 }
 
 impl RepoHere {
-    pub(crate) fn copy(&self, whose: rule::Whose) -> Option<&CopyRec> {
+    /// None while it is made.
+    pub(crate) fn copy(&self, whose: Whose) -> Option<&CopyRec> {
         match whose {
-            rule::Whose::Own => self.own.as_ref(),
-            rule::Whose::Agent => self.agent.as_ref(),
+            Whose::Own => self.own.as_ref(),
+            Whose::Agent => self.agent.as_ref(),
+            Whose::Guest(guest) => self.guests.get(guest.id()).filter(|copy| !copy.making),
         }
     }
 
-    pub(crate) fn copy_mut(&mut self, whose: rule::Whose) -> &mut Option<CopyRec> {
+    pub(crate) fn copy_mut(&mut self, whose: Whose) -> Option<&mut CopyRec> {
         match whose {
-            rule::Whose::Own => &mut self.own,
-            rule::Whose::Agent => &mut self.agent,
+            Whose::Own => self.own.as_mut(),
+            Whose::Agent => self.agent.as_mut(),
+            Whose::Guest(guest) => self.guests.get_mut(guest.id()),
         }
+    }
+
+    /// The copy is this one from now on, or there is none any more.
+    pub(crate) fn set_copy(&mut self, whose: Whose, copy: Option<CopyRec>) {
+        match (whose, copy) {
+            (Whose::Own, copy) => self.own = copy,
+            (Whose::Agent, copy) => self.agent = copy,
+            (Whose::Guest(guest), Some(copy)) => drop(self.guests.insert(guest.id().to_string(), copy)),
+            (Whose::Guest(guest), None) => drop(self.guests.remove(guest.id())),
+        }
+    }
+
+    /// Every copy of the branch here, the person's first.
+    pub(crate) fn copies(&self) -> impl Iterator<Item = (Whose, &CopyRec)> {
+        let own = self.own.iter().map(|copy| (Whose::Own, copy));
+        let agent = self.agent.iter().map(|copy| (Whose::Agent, copy));
+        let guests = self.guests.iter().filter(|(_, copy)| !copy.making);
+        let guests = guests.filter_map(|(id, copy)| Some((Whose::Guest(Guest::of(id)?), copy)));
+        own.chain(agent).chain(guests)
     }
 }
 
@@ -136,8 +182,8 @@ pub(crate) struct Lanes {
     pub all: BTreeMap<String, LaneRec>,
     /// Where each one stands here, as the last pass of its repository left it.
     pub now: BTreeMap<Key, Now>,
-    /// The copies here, as the looker saw them. `true`: the agent's.
-    pub seen: BTreeMap<(String, String, bool), CopySeen>,
+    /// The copies here, as the looker saw them.
+    pub seen: BTreeMap<(String, String, Whose), CopySeen>,
     /// When everything was told the last time.
     told: Option<Instant>,
     /// The time of the last tick, in Unix seconds.
@@ -153,10 +199,27 @@ pub(crate) struct Now {
     pub behind: u32,
     /// When the last commit of the line was made, in Unix seconds.
     pub at: i64,
-    pub own: Option<CopyAt>,
-    pub agent: Option<CopyAt>,
+    /// Where the copies here stand.
+    pub copies: BTreeMap<Whose, CopyAt>,
+    /// The commits that come from copies of guests and are not in the line yet.
+    pub of_guests: Vec<OfGuest>,
+    /// The conflicts in [`WireHead::stuck`] by who has to settle them: files, and whether an agent
+    /// does it.
+    pub waits: BTreeMap<Whom, (u32, bool)>,
     /// Why this computer cannot bring the branch up to date: a sentence for its user.
     pub trouble: Option<String>,
+}
+
+/// The member under whose name a commit hangs, and the one whose agent made it there as a guest.
+pub(crate) type Whom = (String, Option<Fingerprint>);
+
+/// A commit that the agent of another member made here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OfGuest {
+    pub commit: String,
+    pub guest: Guest,
+    /// Its agent tried it often enough: a conflict of this commit is for this computer's user.
+    pub gave_up: bool,
 }
 
 /// Where a copy stands to the line.
@@ -346,7 +409,11 @@ fn clean_head(head: WireHead) -> Option<WireHead> {
             .filter(|why| !why.is_empty()),
         ..stuck
     });
+    let mut guests = head.guests;
+    guests.retain(|(commit, id)| is_commit_id(commit) && (id.is_empty() || member(id)));
+    guests.truncate(OPEN_TOLD);
     Some(WireHead {
+        guests,
         line: head.line.filter(|line| is_commit_id(line)),
         open,
         stuck: stuck.collect(),
@@ -354,6 +421,18 @@ fn clean_head(head: WireHead) -> Option<WireHead> {
         ahead: head.ahead.min(1_000_000),
         ..head
     })
+}
+
+/// Who has to settle a conflict of a commit that hangs under the name of a member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Settler {
+    /// That member: its agent or its person.
+    Itself,
+    /// The agent of this other member, which made the commit on the first one's computer.
+    Guest(Fingerprint),
+    /// It is of such a guest, whose agent gave it up or cannot do it any more. The person who has
+    /// the folder settles it.
+    Person,
 }
 
 /// `rows` in as few messages as the link takes.
@@ -496,16 +575,79 @@ impl Space {
         matches!(level, Some("changes" | "pulls")) && !gave_up
     }
 
+    /// Whether the computer of `member` is there now.
+    pub(crate) fn is_connected(&self, member: &Fingerprint) -> bool {
+        self.live.get(member).is_some_and(|live| live.connected)
+    }
+
+    /// Whether the agent of `member` can settle a conflict on another computer.
+    fn settles_there(&self, member: &Fingerprint) -> bool {
+        let level = self.agent_of(member).map(|agent| agent.level.as_str());
+        self.has_a_part(member) && matches!(level, Some("changes" | "pulls"))
+    }
+
+    /// Who settles a conflict of `commit`, which `member` offers.
+    pub(crate) fn settler(&self, rid: &str, lid: &str, member: &Fingerprint, commit: &str) -> Settler {
+        let of_guest = match *member == self.me {
+            true => {
+                let now = self.lanes.now.get(&(rid.to_string(), lid.to_string()));
+                let mut all = now.into_iter().flat_map(|now| &now.of_guests);
+                let of = all.find(|of| of.commit == commit);
+                of.map(|of| if of.gave_up { "" } else { of.guest.id() })
+            }
+            false => {
+                let mut all = self.head_of(member, rid, lid).into_iter().flat_map(|head| &head.guests);
+                all.find(|(one, _)| one == commit).map(|(_, id)| id.as_str())
+            }
+        };
+        match of_guest {
+            None => Settler::Itself,
+            Some(id) => match self.member_of(id).filter(|id| self.settles_there(id)) {
+                Some(guest) => Settler::Guest(guest),
+                None => Settler::Person,
+            },
+        }
+    }
+
     /// Commit and files of each conflict that waits for this computer. `by_agent`: only those
     /// that its agent settles, or only those for the person.
     pub(crate) fn conflicts_of_mine(&self, rid: &str, lid: &str, by_agent: bool) -> Vec<(String, Vec<String>)> {
         let me = self.me.hex();
-        if self.settles_itself(&self.me, rid, lid) != by_agent {
-            return Vec::new();
-        }
         let mine = self.stuck_now(rid, lid).iter();
         let mine = mine.filter(|stuck| stuck.member == short(&me) && stuck.why.is_none());
+        let mine = mine.filter(|stuck| match self.settler(rid, lid, &self.me, &stuck.commit) {
+            Settler::Itself => self.settles_itself(&self.me, rid, lid) == by_agent,
+            Settler::Guest(_) => false,
+            Settler::Person => !by_agent,
+        });
         mine.map(|stuck| (stuck.commit.clone(), stuck.files.clone())).collect()
+    }
+
+    /// The computer on which the agent of `guest` has its copy of a branch.
+    pub(crate) fn host_of(&self, rid: &str, lid: &str, guest: Guest) -> Option<Fingerprint> {
+        if self
+            .repo_here(rid, lid)
+            .is_some_and(|here| here.copy(Whose::Guest(guest)).is_some())
+        {
+            return Some(self.me);
+        }
+        let has_it = |id: &Fingerprint| {
+            let live = self.live.get(id).filter(|live| live.connected);
+            let place = live.and_then(|live| live.places.get(rid));
+            let is_it = |one: &WireGuest| one.copy.lid == lid && Guest::of(&one.member) == Some(guest);
+            place.is_some_and(|place| place.guests.iter().any(is_it))
+        };
+        self.others().map(|(id, _)| *id).find(has_it)
+    }
+
+    /// The files of each conflict that this computer's agent has to settle on another one.
+    pub(crate) fn conflicts_there(&self, rid: &str, lid: &str) -> Vec<Vec<String>> {
+        let others = self.stuck_now(rid, lid).iter().filter(|stuck| stuck.why.is_none());
+        let mine = others.filter(|stuck| {
+            let member = self.member_of(&stuck.member).filter(|id| *id != self.me);
+            member.is_some_and(|id| self.settler(rid, lid, &id, &stuck.commit) == Settler::Guest(self.me))
+        });
+        mine.map(|stuck| stuck.files.clone()).collect()
     }
 
     /// The sentence of a fact of the kind `branch`, `pull` or `conflict` that `author` posted,
@@ -583,29 +725,36 @@ impl Space {
         (open.len(), open.iter().map(|lane| of(lane)).sum())
     }
 
-    /// This computer's copies in the repository `rid`, for the others.
-    pub(crate) fn copies_told(&self, rid: &str) -> Vec<WireCopy> {
-        let mut out = Vec::new();
+    /// This computer's copies in the repository `rid`, for the others: its own, and those of the
+    /// guests.
+    pub(crate) fn copies_told(&self, rid: &str) -> (Vec<WireCopy>, Vec<WireGuest>) {
+        let (mut out, mut guests) = (Vec::new(), Vec::new());
         for lane in self.lanes.all.values().filter(|lane| lane.told.open) {
             let Some(here) = lane.here.repos.get(rid) else {
                 continue;
             };
-            for (whose, rec) in [(false, &here.own), (true, &here.agent)] {
+            for (whose, _) in here.copies() {
                 let lid = lane.told.lid.clone();
-                let key = (rid.to_string(), lid.clone(), whose);
-                let Some(seen) = self.lanes.seen.get(&key).filter(|_| rec.is_some()) else {
+                let Some(seen) = self.lanes.seen.get(&(rid.to_string(), lid.clone(), whose)) else {
                     continue;
                 };
-                out.push(WireCopy {
+                let copy = WireCopy {
                     lid,
-                    agent: whose,
+                    agent: whose.is_agents(),
                     state: seen.state().to_string(),
                     files: seen.dirty,
                     paths: seen.paths.clone(),
-                });
+                };
+                match whose.guest() {
+                    None => out.push(copy),
+                    Some(guest) => guests.extend(self.member_of(guest.id()).map(|member| WireGuest {
+                        member: member.hex(),
+                        copy,
+                    })),
+                }
             }
         }
-        out
+        (out, guests)
     }
 
     /// The branches for a turn of this computer's agent, the newest first.
@@ -632,6 +781,10 @@ impl Space {
                 let mine = self.conflicts_of_mine(&repo.rid, &told.lid, true);
                 view.conflicts
                     .extend(mine.into_iter().map(|(_, files)| (repo.rid.clone(), files)));
+                if self.project_of(&repo.rid).is_none() {
+                    let there = self.conflicts_there(&repo.rid, &told.lid).into_iter();
+                    view.conflicts.extend(there.map(|files| (repo.rid.clone(), files)));
+                }
             }
             view
         };
@@ -731,8 +884,25 @@ impl Inner {
             Vec::new()
         });
         let all = stored.into_iter().map(|lane| (lane.told.lid.clone(), lane));
+        let mut all: BTreeMap<String, LaneRec> = all.collect();
+        let guests = Rows(host.store()).guests().unwrap_or_else(|_| {
+            complain("the copies of guests could not be read");
+            Vec::new()
+        });
+        let made = guests.iter().flat_map(|(_, rec)| rec.repos.values());
+        let made = made.flat_map(|copies| copies.values().map(|copy| copy.path.clone()));
+        lock(&self.core.folders).extend(made);
+        for (_, rec) in guests.into_iter().filter(|(life, _)| *life == rec.life()) {
+            // Those of a branch that is not known here are taken away with the ones of a life that
+            // is over.
+            if let Some(lane) = all.get_mut(&rec.lid) {
+                for (rid, copies) in rec.repos {
+                    lane.here.repos.entry(rid).or_default().guests = copies;
+                }
+            }
+        }
         Lanes {
-            all: all.collect(),
+            all,
             clock: host.now(),
             ..Lanes::default()
         }
@@ -755,8 +925,23 @@ impl Inner {
         if next == *lane {
             return Ok(());
         }
-        let record = lane_record(&space.rec.life(), &next, host.now())?;
-        Rows(host.store()).put(&[record])?;
+        let (life, now) = (space.rec.life(), host.now());
+        let mut records = vec![lane_record(&life, &next, now)?];
+        let of = |lane: &LaneRec| -> Vec<BTreeMap<String, CopyRec>> {
+            let all = lane.here.repos.values().map(|here| here.guests.clone());
+            all.filter(|guests| !guests.is_empty()).collect()
+        };
+        let guests = of(&next);
+        if guests != of(lane) {
+            records.push(guests_record(&life, &next, now)?);
+            let made = next.here.repos.values().flat_map(|here| here.guests.values());
+            lock(&self.core.folders).extend(made.map(|copy| copy.path.clone()));
+        }
+        Rows(host.store()).put(&records)?;
+        if guests.is_empty() && records.len() > 1 {
+            // It says that there is none. When it stays, it only takes room.
+            let _ = Rows(host.store()).delete_guests(&life, lid);
+        }
         space.lanes.all.insert(lid.to_string(), next);
         Ok(())
     }
@@ -905,20 +1090,41 @@ impl Inner {
     /// sides. The next one is a new one: the agent may try it again.
     pub(crate) fn conflict_over(&self, host: &dyn Host, space: &mut Space, rid: &str, lid: &str) {
         let me = space.me.hex();
-        let counted = |here: &RepoHere| {
-            let begun = [&here.own, &here.agent]
-                .into_iter()
-                .flatten()
-                .any(|copy| copy.settle.is_some());
-            (here.tries > 0 || here.by_hand) && !begun
+        // By whose conflict it is: the ones of this computer's user and agent, or of a guest.
+        let waits: Vec<Option<Guest>> = {
+            let mine = space
+                .stuck_now(rid, lid)
+                .iter()
+                .filter(|stuck| stuck.member == short(&me));
+            let now = space.lanes.now.get(&(rid.to_string(), lid.to_string()));
+            let guest = |commit: &str| {
+                let mut all = now.into_iter().flat_map(|now| &now.of_guests);
+                all.find(|of| of.commit == commit).map(|of| of.guest)
+            };
+            mine.map(|stuck| guest(&stuck.commit)).collect()
         };
-        let waits = space.stuck_now(rid, lid).iter().any(|stuck| stuck.member == short(&me));
-        if waits || !space.repo_here(rid, lid).is_some_and(counted) {
+        let Some(here) = space.repo_here(rid, lid) else {
+            return;
+        };
+        let begun = here.own.iter().chain(&here.agent).any(|copy| copy.settle.is_some());
+        let is_over = (here.tries > 0 || here.by_hand) && !begun && !waits.contains(&None);
+        let guests = here.copies().filter(|(whose, copy)| {
+            whose.guest().is_some() && copy.tries > 0 && copy.settle.is_none() && !waits.contains(&whose.guest())
+        });
+        let guests: Vec<Whose> = guests.map(|(whose, _)| whose).collect();
+        if !is_over && guests.is_empty() {
             return;
         }
         let noted = self.change_lane(host, space, lid, |lane| {
             let here = lane.here.repos.entry(rid.to_string()).or_default();
-            (here.tries, here.by_hand) = (0, false);
+            if is_over {
+                (here.tries, here.by_hand) = (0, false);
+            }
+            for whose in guests {
+                if let Some(copy) = here.copy_mut(whose) {
+                    copy.tries = 0;
+                }
+            }
         });
         copies::note_failed(noted);
     }
@@ -961,8 +1167,8 @@ impl Inner {
     }
 }
 
-/// The copies a turn of this computer's agent works in. While it lives nothing else moves
-/// them. Dropped without [`Team::end_work`], it leaves the files as they are.
+/// The copies a turn of an agent works in, of this computer's own or of a guest. While it lives
+/// nothing else moves them. Dropped without [`Team::end_work`], it leaves the files as they are.
 pub struct Work {
     /// The first one is where the turn runs.
     pub copies: Vec<WorkCopy>,
@@ -970,9 +1176,10 @@ pub struct Work {
     pub cut: bool,
     workspace: String,
     lid: String,
+    whose: Whose,
     write: bool,
     /// The heads of the copies as the turn began.
-    began: Vec<String>,
+    pub(crate) began: Vec<String>,
     /// Keep everybody else out of the copies.
     held: Vec<copies::InUse>,
 }
@@ -1065,7 +1272,8 @@ impl Team {
         rids: &[String],
         write: bool,
     ) -> Result<Work, NoWork> {
-        self.inner.begin_work(host, workspace, lid, rids, write)
+        let whose = Whose::Agent;
+        self.inner.begin_work(host, workspace, lid, rids, whose, write)
     }
 
     /// The turn is over. When it ended well, what it changed is committed and sent; else its
@@ -1107,9 +1315,14 @@ impl Team {
 
 /// A conflict or a refusal of the rule as it is told.
 pub(crate) fn wire_stuck(space: &Space, rid: &str, lid: &str, stuck: &Stuck) -> WireStuck {
-    let agent = space
-        .member_of(&stuck.member)
-        .is_some_and(|member| space.settles_itself(&member, rid, lid));
+    let agent =
+        space
+            .member_of(&stuck.member)
+            .is_some_and(|member| match space.settler(rid, lid, &member, &stuck.commit) {
+                Settler::Itself => space.settles_itself(&member, rid, lid),
+                Settler::Guest(_) => true,
+                Settler::Person => false,
+            });
     WireStuck {
         member: stuck.member.clone(),
         commit: stuck.commit.clone(),

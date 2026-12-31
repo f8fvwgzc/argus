@@ -1,7 +1,7 @@
 //! What a workspace keeps in the daemon's database, as [`AppRecord`]s: `team_workspace`,
 //! `team_member`, `team_post`, `team_draft` and `team_shared`, and what came with a workspace
-//! of several repositories: `team_repo`, `team_lane` and `team_rules`. Every field has a
-//! default, so a later version can add one.
+//! of several repositories: `team_repo`, `team_lane`, `team_rules` and `team_guests`. Every field
+//! has a default, so a later version can add one.
 //!
 //! An earlier version of Argus writes a record back without the fields it does not know, and
 //! leaves the records of the later kinds alone, also when its user leaves the workspace.
@@ -25,6 +25,9 @@ pub const SHARED: &str = "team_shared";
 pub const REPO: &str = "team_repo";
 pub const LANE: &str = "team_lane";
 pub const RULES: &str = "team_rules";
+/// The copies of guests. These too belong to a life of a workspace, and they are not among
+/// [`OF_A_LIFE`]: each names folders, and it goes when those are gone.
+pub const GUESTS: &str = "team_guests";
 /// The kinds whose records belong to one life of a workspace. The last three are written by
 /// the crate that runs this computer's agent; they end with the workspace like the others.
 pub const OF_A_LIFE: [&str; 6] = [REPO, LANE, RULES, "agent_rights", "agent_turn", "agent_talk"];
@@ -58,6 +61,10 @@ pub struct WorkspaceRec {
     /// version of Argus loses this field, and then nobody may.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub show_open: bool,
+    /// The user lets the agents of members work on the repositories that are connected here.
+    /// Without a word it was not decided, which is no. An earlier version loses this one too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agents_here: Option<bool>,
     /// The user's name as it was typed on this computer. The admin's list can have another one.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub my_name: String,
@@ -91,7 +98,7 @@ pub struct MemberRec {
     pub version: u32,
 }
 
-fn nought(n: &u32) -> bool {
+pub(crate) fn nought(n: &u32) -> bool {
     *n == 0
 }
 
@@ -279,6 +286,15 @@ pub struct LaneRec {
     pub here: crate::lanes::LaneHere,
 }
 
+/// The copies in which the agents of other members work here on the branch `lid`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuestsRec {
+    pub lid: String,
+    /// By repository and by the short name of the member ([`crate::rule::Guest`]).
+    pub repos: BTreeMap<String, BTreeMap<String, crate::lanes::CopyRec>>,
+}
+
 /// The records of the team in the daemon's database.
 pub struct Rows<'a>(pub &'a dyn GraphStore);
 
@@ -339,6 +355,16 @@ pub fn repo_record(life: &str, repo: &RepoRec, now: i64) -> Result<AppRecord> {
 
 pub fn lane_record(life: &str, lane: &LaneRec, now: i64) -> Result<AppRecord> {
     of_life(LANE, life, &lane.told.lid, now, lane)
+}
+
+/// The copies of guests in `lane`. One without any is written too: it replaces what was there.
+pub fn guests_record(life: &str, lane: &LaneRec, now: i64) -> Result<AppRecord> {
+    let repos = lane.here.repos.iter().filter(|(_, here)| !here.guests.is_empty());
+    let rec = GuestsRec {
+        lid: lane.told.lid.clone(),
+        repos: repos.map(|(rid, here)| (rid.clone(), here.guests.clone())).collect(),
+    };
+    of_life(GUESTS, life, &rec.lid, now, &rec)
 }
 
 pub fn rules_record(life: &str, rules: &WireRules, now: i64) -> Result<AppRecord> {
@@ -409,6 +435,23 @@ impl Rows<'_> {
     pub fn lanes(&self, life: &str) -> Result<Vec<LaneRec>> {
         let records = self.0.list_records(LANE, life, i64::MIN)?;
         Ok(records.iter().filter_map(read).collect())
+    }
+
+    /// The copies of guests of every life of a workspace, each with that life.
+    pub fn guests(&self) -> Result<Vec<(String, GuestsRec)>> {
+        let records = self.0.list_records(GUESTS, "", i64::MIN)?;
+        Ok(records
+            .iter()
+            .filter_map(|one| Some((one.owner.clone(), read(one)?)))
+            .collect())
+    }
+
+    pub fn put_guests(&self, life: &str, rec: &GuestsRec, now: i64) -> Result<()> {
+        self.put(&[of_life(GUESTS, life, &rec.lid, now, rec)?])
+    }
+
+    pub fn delete_guests(&self, life: &str, lid: &str) -> Result<()> {
+        self.0.delete_record(GUESTS, &format!("{life}:{lid}"))
     }
 
     pub fn delete_lane(&self, life: &str, lid: &str) -> Result<()> {

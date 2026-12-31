@@ -1,15 +1,14 @@
 //! `POST ask` and `GET ask/forms` of the daemon (desktop/DESIGN.md section 4),
 //! through a real socket.
 
-use argus_proxy::server::{bind, Config, Daemon, ASK_GONE_FOLDER, ASK_UNKNOWN_FOLDER};
+use argus_proxy::server::{serve as serve_here, Config, Daemon, Serving, ASK_GONE_FOLDER, ASK_UNKNOWN_FOLDER};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 struct Served {
-    server: Arc<tiny_http::Server>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    serving: Serving,
     daemon: Arc<Daemon>,
     base: String,
     agent: ureq::Agent,
@@ -20,10 +19,7 @@ struct Served {
 
 impl Drop for Served {
     fn drop(&mut self) {
-        self.server.unblock();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        self.serving.end();
     }
 }
 
@@ -53,18 +49,10 @@ fn serve() -> Served {
     cfg.port = 0;
     cfg.codex_home = Some(root.join("codex"));
     let daemon = Daemon::open(cfg).unwrap();
-    let (server, addr) = bind(&daemon).unwrap();
-    let server = Arc::new(server);
-    let (listening, answering) = (server.clone(), daemon.clone());
-    let thread = std::thread::spawn(move || {
-        for request in listening.incoming_requests() {
-            let daemon = answering.clone();
-            std::thread::spawn(move || daemon.handle(request));
-        }
-    });
+    let serving = serve_here(&daemon).unwrap();
+    let addr = serving.address;
     Served {
-        server,
-        thread: Some(thread),
+        serving,
         daemon,
         base: format!("http://{addr}/argus/api/"),
         agent: ureq::Agent::new_with_config(ureq::Agent::config_builder().http_status_as_error(false).build()),

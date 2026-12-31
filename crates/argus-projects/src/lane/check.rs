@@ -201,7 +201,7 @@ impl Files {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = command.spawn().context("cannot run git")?;
+        let mut child = argus_core::process::spawn(&mut command).context("cannot run git")?;
         let said = Collected::of(child.stderr.take(), 64 * 1024);
         let out = child.stdout.take().ok_or_else(|| anyhow!("git says nothing"))?;
         let group = i32::try_from(child.id()).unwrap_or(0);

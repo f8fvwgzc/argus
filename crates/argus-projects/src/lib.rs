@@ -31,6 +31,7 @@ pub mod checkout;
 mod codex;
 pub mod commit;
 mod git;
+pub mod hands;
 pub mod lane;
 pub mod live;
 mod lock;

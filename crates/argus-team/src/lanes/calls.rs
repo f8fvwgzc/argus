@@ -1,14 +1,14 @@
 //! The calls of the local API below `team/workspaces/<w>/branches`: each is a click of this
 //! computer's user. They run on the thread of the call, which may wait for git.
 
-use super::copies::{whose, At};
+use super::copies::At;
 use super::sentence;
 use super::{lane_id, wire_keeper, CLOSED, KEPT_MAX, OPEN_MAX, REPOS_MAX};
 use crate::handles::without_names;
 use crate::host::Host;
 use crate::proto::{WireLane, WireLaneRepo};
 use crate::records::{lane_record, LaneRec, Refs, Rows};
-use crate::rule::Keeper;
+use crate::rule::{Guest, Keeper, Whose};
 use crate::team::{complain_of, Inner, Space};
 use crate::text::clean_line;
 use anyhow::{anyhow, bail, Result};
@@ -70,6 +70,20 @@ fn is_set(body: &Value, key: &str) -> bool {
     body.get(key).and_then(Value::as_bool) == Some(true)
 }
 
+/// Which copy a click is about: the user's own, with `agent` the one of its agent, and with
+/// `whose` as `guest:<member>` the one in which the agent of that member works.
+fn whose_of(body: &Value) -> Result<Whose> {
+    match text_of(body, "whose").as_deref() {
+        None | Some("") if is_set(body, "agent") => Ok(Whose::Agent),
+        None | Some("" | "own") => Ok(Whose::Own),
+        Some("agent") => Ok(Whose::Agent),
+        Some(other) => {
+            let guest = other.strip_prefix("guest:").and_then(Guest::of);
+            guest.map(Whose::Guest).ok_or_else(|| anyhow!("`whose` names no copy."))
+        }
+    }
+}
+
 fn list_of(body: &Value, key: &str) -> Vec<String> {
     let list = body.get(key).and_then(Value::as_array).into_iter().flatten();
     list.filter_map(Value::as_str).map(str::to_string).collect()
@@ -115,12 +129,12 @@ impl Inner {
 
     fn click_in(self: &Arc<Self>, host: &Arc<dyn Host>, at: At, what: &str, body: &Value) -> Result<Value> {
         let workspace = at.workspace.clone();
-        let agent = whose(is_set(body, "agent"));
+        let whose = whose_of(body)?;
         match what {
             "copy" => return self.click_copy(host, &at),
             "send" => {
                 let message = text_of(body, "message").unwrap_or_default();
-                return self.click_send(host, &at, agent, &clean_message(&message));
+                return self.click_send(host, &at, whose, &clean_message(&message));
             }
             "settle" => {
                 return match text_of(body, "do").as_deref() {
@@ -130,10 +144,10 @@ impl Inner {
                     _ => bail!("`do` is `start`, `done` or `stop`."),
                 };
             }
-            "remove_copy" => self.click_remove(host, &at, agent)?,
+            "remove_copy" => self.click_remove(host, &at, whose)?,
             // Files a person changed are given up with git or in the editor, never here.
-            "undo" if !is_set(body, "agent") => bail!("Only changes of your agent can be undone here."),
-            "undo" => self.click_undo(host, &at)?,
+            "undo" if !whose.is_agents() => bail!("Only changes of your agent can be undone here."),
+            "undo" => self.click_undo(host, &at, whose)?,
             _ => self.click_push(host, at)?,
         }
         self.workspace_json(&**host, &workspace)
@@ -466,7 +480,7 @@ fn may_open(space: &Space) -> Result<()> {
 }
 
 /// The text of a commit: its first line short, the rest as it was typed.
-fn clean_message(typed: &str) -> String {
+pub(crate) fn clean_message(typed: &str) -> String {
     let typed = crate::text::clean_text(typed);
     typed.chars().take(BODY_CHARS).collect::<String>().trim().to_string()
 }

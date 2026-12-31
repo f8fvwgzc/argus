@@ -6,8 +6,12 @@
 //!      For 11 people until tomorrow …      Code   K7M 2QX                         [Copy]
 //!  ( ) One person                          Send the link and the code in two different ways.
 //!      Once, for 10 minutes …              3 joined so far. It ends tomorrow, 14:02.
-//!               Cancel  Make invite        End this invite                          Done
+//!               Cancel  Make invite        192.168.1.20 reached this computer at 17:26.
+//!                                          End this invite                          Done
 //! ```
+//!
+//! What keeps the others from reaching this computer (its firewall) stands first in both. While
+//! members' agents may work on this computer, both say so: whoever comes in can send one.
 //!
 //! While an invite is open the dialog begins at the second half: the engine gives the open one
 //! to its admin again. The link and the code live in this dialog only: they are in no other
@@ -28,11 +32,11 @@ use gpui_component::{Disableable as _, Sizable as _, WindowExt as _, h_flex, v_f
 use super::data::TeamData;
 use super::dialogs::{label, mono_box, notice, plain, quiet, refused};
 use super::form_parts::one_of;
-use super::{calls, words};
+use super::{calls, core_words, link_words, words};
 use crate::api::team::{self, Invite, InviteState, InviteTerms, Workspace, unix_of};
 use crate::theme::{self, Palette};
 use crate::ui::overlay::{self, Width};
-use crate::ui::widgets::{Tone, local_time, unix_now};
+use crate::ui::widgets::{self, Tone, local_time, unix_now};
 
 /// How the link and the code should travel.
 pub const TWO_WAYS: &str = "Send the link and the code in two different ways.";
@@ -347,6 +351,21 @@ impl InviteView {
             .into_any_element()
     }
 
+    /// What keeps the others from reaching this computer.
+    fn warnings(&self, p: &Palette, cx: &App) -> Vec<AnyElement> {
+        let link = self.data.read(cx).link.as_deref();
+        let warnings = link.map(link_words::warnings).unwrap_or_default();
+        let warnings = warnings.into_iter();
+        warnings.map(|why| widgets::text_banner(Tone::Warn, why, p)).collect()
+    }
+
+    /// Who comes in can let an agent work on this computer.
+    fn comes_in(&self, p: &Palette, cx: &App) -> Option<AnyElement> {
+        let workspace = self.data.read(cx).workspace(&self.workspace)?;
+        let open = workspace.core.as_ref().and_then(|core| core.open) == Some(true);
+        open.then(|| quiet(core_words::COMES_IN, p))
+    }
+
     /// For whom the invite is, before it is made.
     fn choose_body(&self, free: i64, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         if free <= 0 {
@@ -363,8 +382,10 @@ impl InviteView {
         ));
         v_flex()
             .gap(theme::MD)
+            .children(self.warnings(p, cx))
             .child(choice)
             .when(self.whom == 0, |s| s.child(notice(WHOLE_TEAM, p)))
+            .children(self.comes_in(p, cx))
             .children(self.refusal.clone().map(|why| refused(why, p)))
             .into_any_element()
     }
@@ -385,8 +406,12 @@ impl InviteView {
                     .child(spoken(&invite.code)),
             )
             .child(div().flex_none().child(self.copy_button(Copied::Code, cx)));
+        // Whether anybody came near is of interest while the invite can be used.
+        let status = self.data.read(cx).link.as_deref().filter(|_| stands.is_some());
+        let reached = status.and_then(|link| link_words::reached(link, unix_now(), &|at| local_time(at as f64)));
         v_flex()
             .gap(theme::MD)
+            .children(self.warnings(p, cx))
             .child(
                 v_flex()
                     .w_full()
@@ -420,8 +445,14 @@ impl InviteView {
                     .child(quiet(TWO_WAYS_WHY, p)),
             )
             .when(invite.admit.is_some(), |s| s.child(notice(WHOLE_TEAM, p)))
+            .children(self.comes_in(p, cx))
             .child(match stands {
-                Some(stands) => plain(stands, p),
+                Some(stands) => v_flex()
+                    .w_full()
+                    .gap(theme::XS)
+                    .child(plain(stands, p))
+                    .children(reached.map(|reached| quiet(reached, p)))
+                    .into_any_element(),
                 None => refused(
                     "This invite has ended. Close it, and make a new one when you need it.",
                     p,

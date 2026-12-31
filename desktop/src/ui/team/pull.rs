@@ -33,10 +33,10 @@ use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_component::{Disableable as _, WindowExt as _, h_flex, v_flex};
 
 use super::branches::one::web_address;
-use super::calls;
 use super::data::TeamData;
 use super::dialogs::{field, notice, plain_refusal, quiet, refused};
 use super::words::files;
+use super::{calls, core_words};
 use crate::api::team::Workspace;
 use crate::api::workspace::{Branch, BranchRepo, Pull, copy, pull};
 use crate::theme::{self, Palette};
@@ -50,11 +50,22 @@ pub const MEANS: &str = "Argus pushes the branch with your GitHub account. Nobod
 pub const NO_REPOSITORY: &str = "Tick at least one repository.";
 pub const NOTHING_YET: &str =
     "There is nothing to open yet: this branch has no commits in a repository of this computer.";
+/// All repositories of the branch are on the computer of another member.
+pub const NONE_HERE: &str = "The repositories of this branch are not on this computer. A person on a computer \
+                             that has them opens the pull request.";
 const WENT_WRONG: &str = "it did not work";
 
 /// Why no repository can be ticked while nothing is missing: the pull requests are there already,
-/// or there is nothing to put into one.
-pub fn nothing_to_open(branch: &Branch) -> &'static str {
+/// there is nothing to put into one, or the repositories are on another computer.
+pub fn nothing_to_open(workspace: &Workspace, branch: &Branch) -> &'static str {
+    let is_there = |repo: &BranchRepo| {
+        workspace
+            .repo(&repo.repo)
+            .is_some_and(|known| known.elsewhere.is_some())
+    };
+    if !branch.repos.is_empty() && branch.repos.iter().all(|repo| !repo.connected && is_there(repo)) {
+        return NONE_HERE;
+    }
     let is_open = |repo: &&BranchRepo| repo.pull.as_ref().is_some_and(|pull| pull.state == pull::OPEN);
     match branch.repos.iter().filter(is_open).count() {
         0 => NOTHING_YET,
@@ -98,6 +109,11 @@ pub struct Row {
 }
 
 pub fn rows(workspace: &Workspace, branch: &Branch) -> Vec<Row> {
+    let is_there = |repo: &BranchRepo| {
+        workspace
+            .repo(&repo.repo)
+            .is_some_and(|known| known.elsewhere.is_some())
+    };
     let row = |repo: &BranchRepo| {
         let ready = repo.pull_ready.as_ref();
         let commits = counted(repo.ahead, "commit");
@@ -113,6 +129,8 @@ pub fn rows(workspace: &Workspace, branch: &Branch) -> Vec<Row> {
         let before = repo.pull.as_ref();
         let (can, note) = match (before.filter(|pull| pull.state == pull::OPEN), &why) {
             (Some(pull), _) => (false, format!("#{} is open already", pull.number)),
+            // Who has it opens it: with the account of that person, or by the agent there.
+            (None, _) if !repo.connected && is_there(repo) => (false, core_words::PULLS_THERE.into()),
             (None, _) if !repo.connected => (false, "not on this computer".into()),
             (None, _) if repo.ahead <= 0 => (false, "no commits yet".into()),
             (None, Some(why)) => (false, plain_refusal(why, &[])),
@@ -465,7 +483,7 @@ impl Render for PullForm {
         if !rows.iter().any(|row| row.can) {
             let body = v_flex()
                 .gap(theme::MD)
-                .child(quiet(nothing_to_open(&branch), &p))
+                .child(quiet(nothing_to_open(&workspace, &branch), &p))
                 .child(self.repositories(&rows, &p, cx));
             return overlay::inside(body, close("Close"), window).into_any_element();
         }
@@ -591,13 +609,14 @@ mod tests {
     #[test]
     fn a_branch_whose_pull_requests_are_open_is_not_called_empty() {
         let open = json!({"pull": {"number": 12, "state": "open"}});
-        let (_, mut branch) = shop(open.clone());
-        assert!(nothing_to_open(&branch).starts_with("The pull request of this branch is open already."));
+        let (workspace, mut branch) = shop(open.clone());
+        assert!(nothing_to_open(&workspace, &branch).starts_with("The pull request of this branch is open already."));
         branch.repos[1].pull = branch.repos[0].pull.clone();
-        assert!(nothing_to_open(&branch).starts_with("The pull requests of this branch are open already."));
+        assert!(nothing_to_open(&workspace, &branch).starts_with("The pull requests of this branch are open already."));
         // One that is over is none that is open.
         let over = json!({"ahead": 0, "pull": {"number": 12, "state": "merged"}});
-        assert_eq!(nothing_to_open(&shop(over).1), NOTHING_YET);
+        let (workspace, branch) = shop(over);
+        assert_eq!(nothing_to_open(&workspace, &branch), NOTHING_YET);
     }
 
     #[test]

@@ -1,0 +1,92 @@
+{
+  "now": "2026-12-29T10:45:00Z",
+  "posts": [
+    {
+      "seq": 1,
+      "id": "p_5d17c0be94a2_1",
+      "at": "2026-12-29T09:02:00Z",
+      "kind": "joined",
+      "text": "Saraa joined.",
+      "author": {
+        "member": "5d17c0be94a2386f71e5d3084bc9a6f2e80d47b1365c92fa0e8b7d4163c5f29a",
+        "name": "Bat",
+        "kind": "argus",
+        "agent": null,
+        "me": false
+      },
+      "refs": {},
+      "mentions": [],
+      "chain": 0,
+      "branches": []
+    },
+    {
+      "seq": 2,
+      "id": "p_5d17c0be94a2_2",
+      "at": "2026-12-29T09:05:00Z",
+      "kind": "say",
+      "text": "Good morning. After a wrong password the login page says so twice. We look at it today.",
+      "author": {
+        "member": "5d17c0be94a2386f71e5d3084bc9a6f2e80d47b1365c92fa0e8b7d4163c5f29a",
+        "name": "Bat",
+        "kind": "person",
+        "agent": null,
+        "me": false
+      },
+      "refs": {},
+      "mentions": [],
+      "chain": 0,
+      "branches": []
+    },
+    {
+      "seq": 3,
+      "id": "p_5d17c0be94a2_3",
+      "at": "2026-12-29T10:30:00Z",
+      "kind": "joined",
+      "text": "Tomo joined.",
+      "author": {
+        "member": "5d17c0be94a2386f71e5d3084bc9a6f2e80d47b1365c92fa0e8b7d4163c5f29a",
+        "name": "Bat",
+        "kind": "argus",
+        "agent": null,
+        "me": false
+      },
+      "refs": {},
+      "mentions": [],
+      "chain": 0,
+      "branches": []
+    },
+    {
+      "seq": 4,
+      "id": "p_d09b5f37a2e8_4",
+      "at": "2026-12-29T10:40:30Z",
+      "kind": "say",
+      "text": "@tomo-agent please fix #fix-login: the message comes twice.",
+      "author": {
+        "member": "d09b5f37a2e84c16b3f70d9e15c8a42670e3b1f9d4a86c2507b9e1d38f4a6c52",
+        "name": "Tomo",
+        "kind": "person",
+        "agent": null,
+        "me": false
+      },
+      "refs": {},
+      "mentions": [
+        {
+          "at": 0,
+          "len": 11,
+          "member": "d09b5f37a2e84c16b3f70d9e15c8a42670e3b1f9d4a86c2507b9e1d38f4a6c52",
+          "agent": true,
+          "all": false
+        }
+      ],
+      "chain": 0,
+      "branches": [
+        {
+          "at": 23,
+          "len": 10,
+          "id": "b_0000000000000001"
+        }
+      ]
+    }
+  ],
+  "last_seq": 4
+}

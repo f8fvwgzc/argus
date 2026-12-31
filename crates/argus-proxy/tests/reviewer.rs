@@ -3,7 +3,7 @@
 //! database, real git repositories, a stand-in for the provider and a `gh`
 //! that answers from files. The real `gh` and the real provider are never used.
 
-use argus_proxy::server::{bind, Config, Daemon};
+use argus_proxy::server::{serve as serve_here, Config, Daemon, Serving};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -63,8 +63,7 @@ fn session(home: &Path, number: usize, cwd: &Path) {
 
 /// A daemon that serves on its own port until it is dropped.
 struct Served {
-    server: Arc<tiny_http::Server>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    serving: Serving,
     daemon: Option<Arc<Daemon>>,
     agent: ureq::Agent,
     base: String,
@@ -76,18 +75,10 @@ impl Served {
         cfg.port = 0;
         cfg.codex_home = Some(root.join("codex"));
         let daemon = Daemon::open(cfg).unwrap();
-        let (server, addr) = bind(&daemon).unwrap();
-        let server = Arc::new(server);
-        let (listening, serving) = (server.clone(), daemon.clone());
-        let thread = std::thread::spawn(move || {
-            for request in listening.incoming_requests() {
-                let daemon = serving.clone();
-                std::thread::spawn(move || daemon.handle(request));
-            }
-        });
+        let serving = serve_here(&daemon).unwrap();
+        let addr = serving.address;
         Served {
-            server,
-            thread: Some(thread),
+            serving,
             daemon: Some(daemon),
             agent: ureq::Agent::new_with_config(ureq::Agent::config_builder().http_status_as_error(false).build()),
             base: format!("http://{addr}/argus/api"),
@@ -158,10 +149,7 @@ impl Served {
 
 impl Drop for Served {
     fn drop(&mut self) {
-        self.server.unblock();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.serving.end();
         // The databases close with the last holder of the daemon.
         if let Some(daemon) = self.daemon.take() {
             let until = Instant::now() + Duration::from_secs(20);

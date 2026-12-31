@@ -3,7 +3,7 @@
 
 use argus_core::codex_setup::{CodexRoute, CodexSetup};
 use argus_proxy::enhance::{enhance, Templates};
-use argus_proxy::server::{bind, Config, Daemon, ReadSetup};
+use argus_proxy::server::{serve as serve_here, Config, Daemon, ReadSetup, Serving};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::Path;
@@ -76,36 +76,26 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 struct Served {
-    server: Arc<tiny_http::Server>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    serving: Serving,
+    _daemon: Arc<Daemon>,
     base: String,
     agent: ureq::Agent,
 }
 
 impl Drop for Served {
     fn drop(&mut self) {
-        self.server.unblock();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        self.serving.end();
     }
 }
 
 fn serve(daemon: Arc<Daemon>) -> Served {
-    let (server, addr) = bind(&daemon).unwrap();
-    let server = Arc::new(server);
-    let listening = server.clone();
-    let thread = std::thread::spawn(move || {
-        for request in listening.incoming_requests() {
-            let daemon = daemon.clone();
-            std::thread::spawn(move || daemon.handle(request));
-        }
-    });
+    let serving = serve_here(&daemon).unwrap();
+    let addr = serving.address;
     let config = ureq::Agent::config_builder().http_status_as_error(false);
     let config = config.timeout_global(Some(Duration::from_secs(60))).build();
     Served {
-        server,
-        thread: Some(thread),
+        serving,
+        _daemon: daemon,
         base: format!("http://{addr}/argus/api/"),
         agent: ureq::Agent::new_with_config(config),
     }

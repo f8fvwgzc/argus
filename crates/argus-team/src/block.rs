@@ -13,6 +13,7 @@ use crate::host::Host;
 use crate::records::{author_and_number, post_name, PostRec, Rows};
 use crate::team::{Space, Team, VIEWER};
 use crate::text::{clean_line, local_offset, moment, NAME_CHARS};
+use crate::there::Open;
 use crate::Fingerprint;
 use std::path::Path;
 
@@ -249,8 +250,15 @@ fn body(
                 true => String::new(),
                 false => format!(" ({})", repo.kind),
             };
-            let not = if repo.project_id.is_some() { "" } else { "not " };
-            format!("- {}{kind}, {not}on this computer", repo.name)
+            // Where the agent works then is known, and a folder of this computer is not there.
+            let where_ = match (&repo.project_id, &repo.elsewhere) {
+                (Some(_), _) => "on this computer".to_string(),
+                (None, Some(there)) if there.state == Open::Yes => {
+                    format!("on {}'s computer", clean_line(&there.name, NAME_CHARS))
+                }
+                (None, _) => "not on this computer".to_string(),
+            };
+            format!("- {}{kind}, {where_}", repo.name)
         };
         part("Repositories:", view.repos.iter().map(line).collect());
     }
@@ -262,7 +270,17 @@ fn body(
         .read
         .iter()
         .map(|(rid, path)| folder_line(view, ask, rid, path, false));
+    let there = ask.there.iter().map(|(on, place)| {
+        let on = clean_line(on, NAME_CHARS);
+        let at = match place.at.strip_prefix('#') {
+            Some(_) => format!("branch {}", place.at),
+            None => place.at.clone(),
+        };
+        let may = if place.write { "write" } else { "read only" };
+        format!("- {}: on {on}'s computer, {at}, {may}", repo_name(view, &place.rid))
+    });
     part("Your folders:", write.chain(read).collect());
+    part("The code of this turn:", there.collect());
     let mut lanes: Vec<&LaneView> = view.lanes.iter().filter(|lane| lane.open).collect();
     let is_this = |lane: &LaneView| Some(&lane.lid) == ask.lane.as_ref();
     lanes.sort_by_key(|lane| !is_this(lane));
@@ -391,7 +409,14 @@ impl Space {
     /// The files the members that are here change now in the repositories of a turn, but for
     /// those that the turn itself has to settle.
     fn files_of_others(&self, ask: &BlockAsk, view: &SpaceView) -> Vec<Changed> {
-        let mut rids: Vec<&String> = ask.write.iter().chain(&ask.read).map(|(rid, _)| rid).collect();
+        let there = ask.there.iter().map(|(_, place)| &place.rid);
+        let mut rids: Vec<&String> = ask
+            .write
+            .iter()
+            .chain(&ask.read)
+            .map(|(rid, _)| rid)
+            .chain(there)
+            .collect();
         rids.dedup();
         let mut out: Vec<Changed> = Vec::new();
         for rid in rids {
@@ -426,6 +451,17 @@ impl Space {
                     };
                     for path in &tree.changed_files {
                         add(path, format!("{name}{on}"));
+                    }
+                }
+            }
+            for guest in self.guests_changes(rid) {
+                let name = clean_line(&self.name_of(&guest.member), NAME_CHARS);
+                for path in guest.paths {
+                    let known = |(r, p, w): &Changed| r == rid && p == path && w.starts_with(&name);
+                    let settles = ask.settle.iter().any(|(r, p)| r == rid && p == path);
+                    if !settles && !out.iter().any(known) {
+                        let who = format!("{name}'s agent in #{}", guest.branch);
+                        out.push((rid.clone(), path.clone(), who));
                     }
                 }
             }
@@ -549,6 +585,7 @@ mod tests {
                 behind: 12,
                 dirty: 3,
             },
+            elsewhere: None,
         };
         let lane = |lid: &str, name: &str, repos: &[&str], commits: u32, made_by: &str| LaneView {
             lid: lid.into(),

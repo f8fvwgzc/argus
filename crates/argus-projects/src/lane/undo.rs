@@ -67,6 +67,7 @@ pub fn undo(project: &ProjectInfo, copy: &Copy, commits_go: bool) -> Result<Vec<
             name: "Argus".to_string(),
             email: "argus@argus.invalid".to_string(),
             agent: false,
+            always: false,
         };
         let make = ["commit-tree", &files_id, "-p", &head, "-m", "Given up in a copy"];
         let kept = with_name(&git, &by).text(&make)?;

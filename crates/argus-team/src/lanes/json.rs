@@ -3,7 +3,7 @@
 use super::copies::{Key, Use};
 use super::mover::lock;
 use super::pulls::{remote_of, url_of};
-use super::{sentence, CopyAt, CopySeen, Lanes, Now, CLOSED_FOR};
+use super::{sentence, CopyAt, CopySeen, Lanes, Now, Settler, CLOSED_FOR};
 use crate::look::Known;
 use crate::proto::{WireLane, WireLaneRepo, WirePull};
 use crate::rule::{short, Whose};
@@ -31,7 +31,7 @@ impl Inner {
             // One that was taken out of the workspace is over, but a copy here can have work in it.
             let is_shown = |repo: &&WireLaneRepo| {
                 let here = space.repo_here(&repo.rid, &lane.lid);
-                !space.is_gone(&repo.rid) || here.is_some_and(|here| here.own.is_some() || here.agent.is_some())
+                !space.is_gone(&repo.rid) || here.is_some_and(|here| here.copies().next().is_some())
             };
             let repos = lane
                 .repos
@@ -63,21 +63,45 @@ impl Inner {
         let told = || space.keeper_now(rid, lid).and_then(|(_, head)| head.line.clone());
         let line = mine.or_else(told);
         let (files, ahead) = space.numbers_of(rid, lid);
+        // Whose agent made a commit of this computer here, as a guest.
+        let made_by = |on: &Fingerprint, commit: &str| {
+            let mut made = now.filter(|_| *on == space.me)?.of_guests.iter();
+            let guest = made.find(|of| of.commit == commit)?.guest;
+            // Somebody who left has the name that was kept with the copy.
+            let kept = || space.repo_here(rid, lid)?.copy(Whose::Guest(guest))?.name.clone();
+            space
+                .member_of(guest.id())
+                .map(|member| space.name_of(&member))
+                .or_else(kept)
+        };
         let conflicts: Vec<Value> = space
             .stuck_now(rid, lid)
             .iter()
             .filter(|stuck| stuck.why.is_none())
             .filter_map(|stuck| {
-                let member = space.member_of(&stuck.member)?;
+                let on = space.member_of(&stuck.member)?;
+                // The agent of another member works there, and what it made does not fit.
+                let guest = match space.settler(rid, lid, &on, &stuck.commit) {
+                    Settler::Guest(guest) => Some(guest),
+                    Settler::Itself | Settler::Person => None,
+                };
+                let member = guest.unwrap_or(on);
                 let mine = member == space.me;
-                // Of this computer's own agent it knows more than what it told.
                 let by_agent = match mine {
-                    true => space.settles_itself(&member, rid, lid),
+                    _ if guest.is_some() => true,
+                    // Of this computer's own agent it knows more than what it told.
+                    true => {
+                        space.settler(rid, lid, &on, &stuck.commit) == Settler::Itself
+                            && space.settles_itself(&member, rid, lid)
+                    }
                     false => stuck.agent,
                 };
                 Some(json!({
                     "member": member.hex(),
                     "name": space.name_of(&member),
+                    "on": guest.map(|_| on.hex()),
+                    "on_name": guest.map(|_| space.name_of(&on)),
+                    "from_name": made_by(&on, &stuck.commit).filter(|_| guest.is_none()),
                     "agent": by_agent,
                     "files": stuck.files,
                     "mine": mine,
@@ -91,7 +115,13 @@ impl Inner {
             .filter_map(|stuck| {
                 let member = space.member_of(&stuck.member)?;
                 let why = stuck.why.as_ref()?;
-                Some(json!({ "member": member.hex(), "name": space.name_of(&member), "agent": false, "why": sentence(why) }))
+                Some(json!({
+                    "member": member.hex(),
+                    "name": space.name_of(&member),
+                    "from_name": made_by(&member, &stuck.commit),
+                    "agent": false,
+                    "why": sentence(why),
+                }))
             })
             .collect();
         let ready = project.map(|project| {
@@ -116,6 +146,7 @@ impl Inner {
             "copy": self.copy_json(space, now, lid, rid, Whose::Own),
             "agent_copy": self.copy_json(space, now, lid, rid, Whose::Agent),
             "others": others(space, rid, lid),
+            "guests": self.guests_json(space, now, rid, lid),
             "conflicts": conflicts,
             "stuck": stuck,
             "pull": repo.p.as_ref().map(|pull| pull_json(space, rid, pull, now)),
@@ -124,14 +155,57 @@ impl Inner {
         })
     }
 
+    /// The copies in which the agents of members work on another computer than their own: those
+    /// here, and those the others tell of.
+    fn guests_json(&self, space: &Space, now: Option<&Now>, rid: &str, lid: &str) -> Vec<Value> {
+        let mut out = Vec::new();
+        let kind = |member: &Fingerprint| space.agent_of(member).and_then(|agent| agent.by.clone());
+        let here = space.repo_here(rid, lid);
+        for guest in here
+            .into_iter()
+            .flat_map(|here| here.copies())
+            .filter_map(|(whose, _)| whose.guest())
+        {
+            let Some(mut copy) = self.copy_json(space, now, lid, rid, Whose::Guest(guest)) else {
+                continue;
+            };
+            // Somebody who left can have work here too.
+            let member = space.member_of(guest.id());
+            copy["member"] = json!(member.map(|id| id.hex()).unwrap_or_else(|| guest.id().to_string()));
+            let kept = || here?.copy(Whose::Guest(guest))?.name.clone();
+            copy["name"] = json!(member.map(|id| space.name_of(&id)).or_else(kept).unwrap_or_default());
+            copy["agent"] = json!(member.and_then(|id| kind(&id)));
+            copy["on"] = json!(space.me.hex());
+            copy["on_name"] = json!(space.name_of(&space.me));
+            out.push(copy);
+        }
+        for (id, _) in space.others() {
+            let live = space.live.get(id).filter(|live| live.connected);
+            let place = live.and_then(|live| live.places.get(rid));
+            for guest in place.into_iter().flat_map(|place| &place.guests) {
+                let member = Fingerprint::parse(&guest.member);
+                let Some(member) = member.filter(|_| guest.copy.lid == lid) else {
+                    continue;
+                };
+                out.push(json!({
+                    "member": guest.member,
+                    "name": space.name_of(&member),
+                    "agent": kind(&member),
+                    "on": id.hex(),
+                    "on_name": space.name_of(id),
+                    "state": guest.copy.state,
+                    "files": guest.copy.files,
+                }));
+            }
+        }
+        out
+    }
+
     fn copy_json(&self, space: &Space, now: Option<&Now>, lid: &str, rid: &str, whose: Whose) -> Option<Value> {
         let rec = space.repo_here(rid, lid)?.copy(whose)?;
-        let key = (rid.to_string(), lid.to_string(), whose == Whose::Agent);
+        let key = (rid.to_string(), lid.to_string(), whose);
         let seen = space.lanes.seen.get(&key).cloned().unwrap_or_default();
-        let at = now.and_then(|now| match whose {
-            Whose::Own => now.own.as_ref(),
-            Whose::Agent => now.agent.as_ref(),
-        });
+        let at = now.and_then(|now| now.copies.get(&whose));
         let use_of = self.movers.uses.of(&Key {
             workspace: space.id().to_string(),
             lid: lid.to_string(),
@@ -196,8 +270,7 @@ fn has_conflict(space: &Space, now: Option<&Now>, rid: &str, lid: &str, at: &Cop
     }
     let heads: Vec<&str> = now
         .into_iter()
-        .flat_map(|now| [&now.own, &now.agent])
-        .flatten()
+        .flat_map(|now| now.copies.values())
         .map(|copy| copy.head.as_str())
         .collect();
     // A newer commit of the copy: the one that waits is under it.

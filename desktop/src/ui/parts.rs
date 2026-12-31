@@ -258,6 +258,8 @@ pub struct SidebarRow {
     pub count: Option<i64>,
     /// A dot or a word before the number.
     pub mark: Option<AnyElement>,
+    /// A quiet sentence under the label, as long as it is: why something waits.
+    pub note: Option<SharedString>,
 }
 
 impl SidebarRow {
@@ -269,6 +271,7 @@ impl SidebarRow {
             sub: false,
             count: None,
             mark: None,
+            note: None,
         }
     }
 
@@ -288,6 +291,11 @@ impl SidebarRow {
         self
     }
 
+    pub fn note(mut self, note: impl Into<SharedString>) -> Self {
+        self.note = Some(note.into());
+        self
+    }
+
     /// The row; add `on_click` and a tooltip.
     pub fn build(self, id: impl Into<ElementId>, p: &Palette) -> Stateful<Div> {
         let Self {
@@ -297,6 +305,7 @@ impl SidebarRow {
             sub,
             count,
             mark,
+            note,
         } = self;
         let (fill, hover) = (
             p.sidebar_active,
@@ -306,22 +315,11 @@ impl SidebarRow {
             },
         );
         let inset = axis_inset(LEAD_BOX, SIDEBAR_EDGE) + px(if sub { SUB_INDENT } else { 0. });
-        h_flex()
-            .id(id)
+        let line = h_flex()
             .h(px(if sub { 26. } else { 32. }))
             .flex_none()
             .w_full()
-            .pl(inset)
-            .pr(px(SIDEBAR_EDGE))
             .gap(theme::ICON_GAP)
-            .rounded(theme::RADIUS_ROW)
-            .cursor_pointer()
-            .when(active, |s| s.bg(fill).text_color(p.sidebar_active_ink))
-            .when(!active, |s| {
-                s.text_color(p.sidebar_ink)
-                    .hover(move |s| s.bg(hover))
-                    .active(move |s| s.bg(fill))
-            })
             .child(h_flex().flex_none().w(px(LEAD_BOX)).justify_center().child(
                 icon.size(px(if sub { 14. } else { NAV_ICON })).text_color(if active {
                     p.sidebar_active_ink
@@ -346,6 +344,31 @@ impl SidebarRow {
                     .text_color(p.dim)
                     .font_features(theme::tabular())
                     .child(super::widgets::n(n))
+            }));
+        v_flex()
+            .id(id)
+            .flex_none()
+            .w_full()
+            .pl(inset)
+            .pr(px(SIDEBAR_EDGE))
+            .rounded(theme::RADIUS_ROW)
+            .cursor_pointer()
+            .when(active, |s| s.bg(fill).text_color(p.sidebar_active_ink))
+            .when(!active, |s| {
+                s.text_color(p.sidebar_ink)
+                    .hover(move |s| s.bg(hover))
+                    .active(move |s| s.bg(fill))
+            })
+            .child(line)
+            .children(note.map(|note| {
+                // Under the label, not under the icon.
+                div()
+                    .w_full()
+                    .pl(px(LEAD_BOX) + theme::ICON_GAP)
+                    .pb(theme::ICON_GAP)
+                    .text_size(theme::LABEL)
+                    .text_color(p.dim)
+                    .child(note)
             }))
     }
 }

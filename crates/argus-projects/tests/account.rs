@@ -4,7 +4,7 @@
 
 use argus_projects::checkout::{add_worktree, changed_files};
 use argus_projects::commit::{commit_all, Author};
-use argus_projects::lane::Copy;
+use argus_projects::lane::{look_sorted, make_guest_copy, ready_to_read, Copy, Whose};
 use argus_projects::ProjectInfo;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -125,6 +125,7 @@ fn a_commit_has_the_name_and_the_filters_of_the_account() {
         name: "Bat".into(),
         email: "bat@argus.invalid".into(),
         agent: false,
+        always: false,
     };
     let copy = Copy {
         path: made.path.clone(),
@@ -146,4 +147,37 @@ fn a_commit_has_the_name_and_the_filters_of_the_account() {
     commit_all(&project, &copy, &data, "Third", &bat).unwrap();
     let said = git(&made.path, &["log", "-1", "--format=%an <%ae>"]);
     assert_eq!(said, "Dev at work <dev@example.com>");
+}
+
+/// The agent of another member writes `.gitattributes` too, and so it would say for which file a
+/// program of this account runs.
+#[test]
+fn no_filter_of_the_account_runs_for_a_guest() {
+    let dir = tempfile::tempdir().unwrap();
+    let (project, root) = repository(dir.path());
+    let data = dir.path().join("data");
+    let start = git(&root, &["rev-parse", "HEAD"]);
+    let copy = make_guest_copy(&project, &data, "fix-login", "bat", &start, &|_| Ok(())).unwrap();
+    let read = |file: &str| std::fs::read_to_string(copy.path.join(file)).unwrap();
+    assert_eq!(read("a.raw"), "clean\n", "what git has of it");
+    let seen = || {
+        let (seen, stays) = look_sorted(&project, &copy, Whose::Agent).unwrap();
+        (seen.paths, stays.into_iter().map(|left| left.path).collect::<Vec<_>>())
+    };
+    assert_eq!(seen(), (vec![], vec![]));
+    std::fs::write(copy.path.join("a.raw"), "raw 2\n").unwrap();
+    std::fs::write(copy.path.join("b.txt"), "raw 3\n").unwrap();
+    assert_eq!(seen(), (vec!["b.txt".to_string()], vec!["a.raw".to_string()]));
+    let bat = Author {
+        name: "Bat".into(),
+        email: "bat@argus.invalid".into(),
+        agent: true,
+        always: true,
+    };
+    let done = commit_all(&project, &copy, &data, "Second", &bat).unwrap();
+    assert_eq!((done.files, done.left_out.len()), (1, 1));
+    assert!(done.left_out[0].why.contains("name a program for it"), "{done:?}");
+    assert_eq!(git(&root, &["show", &format!("{}:b.txt", copy.branch)]), "raw 3");
+    let reading = ready_to_read(&project, &data, "r1", &start).unwrap();
+    assert_eq!(std::fs::read_to_string(reading.join("a.raw")).unwrap(), "clean\n");
 }

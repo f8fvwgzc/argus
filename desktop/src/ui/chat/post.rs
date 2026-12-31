@@ -23,7 +23,7 @@ use gpui::{
 use gpui_component::text::TextView;
 use gpui_component::{h_flex, v_flex};
 
-use super::{BUBBLE_WIDTH, ChatView, as_written, parsed, verbatim};
+use super::{BUBBLE_PAD, ChatView, as_written, bubble_width, parsed, verbatim};
 use crate::theme::{self, Palette};
 use crate::ui::icons;
 use crate::ui::widgets::wide_tip;
@@ -160,6 +160,26 @@ pub fn marked(text: &str, names: &[Name], markdown: bool) -> String {
     out.trim_end_matches(['\\', '\n']).to_string()
 }
 
+/// The text of a person as it reads: what [`marked`] wrote (without `markdown`) with neither its
+/// signs nor the addresses of the names.
+fn plain(marked: &str) -> String {
+    let mut out = String::with_capacity(marked.len());
+    let mut letters = marked.chars();
+    while let Some(letter) = letters.next() {
+        match letter {
+            // A sign of the text itself, or a break.
+            '\\' => out.extend(letters.next()),
+            '[' => {}
+            // Every other bracket has a stroke before it: this one ends a name.
+            ']' => {
+                letters.by_ref().find(|letter| *letter == ')');
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// The first lines of a long text, or `None` when it is short enough to show whole.
 fn first_lines(text: &str) -> Option<String> {
     let by_lines = text.match_indices('\n').nth(LINES - 1).map(|(at, _)| at);
@@ -210,6 +230,7 @@ impl ChatView {
         id: u64,
         post: &TeamPost,
         p: &Palette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let short = first_lines(&post.text);
@@ -218,6 +239,16 @@ impl ChatView {
             Some(short) if !whole => short.clone().into(),
             _ => post.text.clone(),
         };
+        // An agent's answer takes the whole reading width: its lines are longer than one, and a list
+        // or a block of code in it needs the room. What a person wrote is as wide as its words.
+        let wide = (!post.agent).then(|| {
+            let text = if post.markdown {
+                plain(&shown)
+            } else {
+                shown.to_string()
+            };
+            bubble_width(&text, theme::MESSAGE_USER, window.text_system())
+        });
         let shown = if post.markdown { shown } else { as_written(&shown) };
         let state = parsed(&mut self.others, id, &shown, cx);
         let size = if post.agent {
@@ -262,8 +293,11 @@ impl ChatView {
         });
         let bubble = v_flex()
             .min_w_0()
-            .max_w(if post.agent { theme::READING_WIDTH } else { BUBBLE_WIDTH })
-            .px(px(14.))
+            .map(|s| match wide {
+                Some(wide) => s.w(wide).max_w_full(),
+                None => s.w_full().max_w(theme::READING_WIDTH),
+            })
+            .px(BUBBLE_PAD)
             .py(theme::SM)
             .gap(theme::XS)
             .rounded(theme::RADIUS_CARD)
@@ -400,6 +434,16 @@ mod tests {
         for address in ["https://x.dev", "file:///etc/hosts", "argus:other", "javascript:x"] {
             assert_eq!(Go::of(address), None, "{address}");
         }
+    }
+
+    #[test]
+    fn the_width_of_a_text_is_that_of_its_words_alone() {
+        let text = "@saraa-agent, see [#fix-login] (now)\n  a\\b";
+        let names = [(0, 12, Go::People), (19, 10, Go::Branch("b_1".into()))];
+        assert_eq!(
+            plain(&marked(text, &names, false)),
+            "@saraa-agent, see [#fix-login] (now)\n\u{a0}\u{a0}a\\b"
+        );
     }
 
     #[test]

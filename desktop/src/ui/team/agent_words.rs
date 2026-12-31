@@ -5,10 +5,11 @@
 //! (why the own agent cannot run) is said about the own one only; about others the engine tells
 //! a state, a branch and a time.
 
-use super::branches::words::listed;
+use super::branches::words::{listed, sentence};
+use super::core_words;
 use super::words::{Local, moment};
 use crate::api::team::{self, Member, Post, Workspace, unix_of};
-use crate::api::workspace::{MyAgent, Repo, Turn, TurnNow, Who, agent, level, waits};
+use crate::api::workspace::{MyAgent, Repo, Turn, TurnNow, Who, agent, elsewhere, level, waits};
 use crate::ui::widgets::DotState;
 
 /// How long a post waits for an agent whose computer is away, in seconds.
@@ -17,6 +18,11 @@ pub const WAITS: i64 = 4 * 3_600;
 const SOON: i64 = 180;
 /// How many status rows stand under the posts; the others are counted.
 const ROWS: usize = 4;
+/// From this version on ([`Member::version`]) an agent works on the computer of another member
+/// when its own does not have the repository.
+const AT_A_MEMBER: i64 = 3;
+/// What the engine says of a run that this person stopped.
+const STOPPED: &str = "You stopped it.";
 
 /// The four things an agent may do by itself when somebody asks it, in the order they add up:
 /// the word of the engine, its name, and what it means.
@@ -40,6 +46,27 @@ pub const LEVELS: [(&str, &str, &str); 4] = [
         "Argus also pushes such a branch and opens a pull request with your GitHub sign-in. A person merges it.",
     ),
 ];
+
+/// What a level means. `there`: no repository is connected here, and the agent works on the
+/// computer of this member.
+pub fn level_text(at: usize, there: Option<&str>) -> String {
+    let (word, _, text) = LEVELS[at];
+    let Some(name) = there else { return text.into() };
+    match word {
+        level::ANSWERS => {
+            format!("It reads the code on {name}'s computer, and answers in the chat when somebody names it.")
+        }
+        level::CHANGES => format!(
+            "It also changes code in branches of this workspace, in folders of its own on {name}'s computer. Argus \
+             commits its changes there and sends them to the members."
+        ),
+        level::PULLS => format!(
+            "It also opens pull requests for repositories that are connected here. For those on {name}'s computer, a \
+             person there opens them."
+        ),
+        _ => text.into(),
+    }
+}
 
 /// A name to speak of a member with.
 pub fn person(name: &str) -> &str {
@@ -86,19 +113,31 @@ pub fn branch_name(workspace: &Workspace, id: Option<&str>) -> Option<String> {
     Some(format!("#{}", branch.name))
 }
 
-/// "deploy is not connected on Tomo's computer.", when a branch is in no repository that this
-/// member has connected: no run of its agent starts there. `None`: it has one of them, or the
-/// branch or its repositories are not known here.
+/// "deploy is not connected on Tomo's computer.", when a branch is in no repository that the agent
+/// of this member can work on: no run of it starts there. `None`: it has one of them, here or on
+/// the computer of another member, or the branch or its repositories are not known here.
 pub fn has_none_of(member: &Member, workspace: &Workspace, branch: Option<&str>) -> Option<String> {
     let branch = workspace.branch(branch?)?;
     let of = |id: &str| workspace.repos.iter().find(|repo| repo.id == id);
     let repos: Vec<_> = branch.repos.iter().filter_map(|repo| of(&repo.repo)).collect();
+    let there = |repo: &Repo| match member.me {
+        true => repo
+            .elsewhere
+            .as_ref()
+            .is_some_and(|there| there.state == elsewhere::OPEN),
+        // Whether the computer that has it lets the agent in is told by the state of the agent.
+        false => member.version >= AT_A_MEMBER && !repo.here.is_empty(),
+    };
     let has = |repo: &&Repo| match member.me {
-        true => repo.project_id.is_some(),
-        false => repo.here.contains(&member.id),
+        true => repo.project_id.is_some() || there(repo),
+        false => repo.here.contains(&member.id) || there(repo),
     };
     if repos.is_empty() || repos.iter().any(has) {
         return None;
+    }
+    let closed = |repo: &&Repo| Some(core_words::place(repo.elsewhere.as_ref()?, true));
+    if let Some(why) = repos.iter().find_map(closed).filter(|_| member.me) {
+        return Some(why);
     }
     let names: Vec<String> = repos.iter().map(|repo| repo.name.clone()).collect();
     let are = if names.len() == 1 { "is" } else { "are" };
@@ -207,6 +246,11 @@ fn turn_words(turn: &TurnNow, workspace: &Workspace, now: i64, local: Local) -> 
     let at = at
         .map(|at| format!(", since {}", at.trim_start_matches("at ")))
         .unwrap_or_default();
+    let there = turn.there.as_ref().map(|there| person(&there.name));
+    let at = match there {
+        Some(name) => format!(" on {name}'s computer{at}"),
+        None => at,
+    };
     match (turn.kind.as_str(), place.is_empty()) {
         ("settle", false) => format!("Fixes a conflict in {place}{at}."),
         ("work", false) => format!("Works in {place} for {}{at}.", askers(&turn.asked_by)),
@@ -219,6 +263,8 @@ fn turn_words(turn: &TurnNow, workspace: &Workspace, now: i64, local: Local) -> 
 pub fn my_state(mine: &MyAgent, workspace: &Workspace, now: i64, local: Local) -> String {
     // What the engine says about it is a finished sentence.
     let why = mine.why.as_deref().map(str::trim).filter(|why| !why.is_empty());
+    let why = why.map(|why| core_words::why_not(why, workspace));
+    let why = why.as_deref();
     let handle = workspace
         .own()
         .and_then(|me| me.agent.as_ref())
@@ -240,7 +286,8 @@ pub fn my_state(mine: &MyAgent, workspace: &Workspace, now: i64, local: Local) -
             };
             let first = mine.waiting.first().map(|waiting| waiting.why.trim());
             let first = first.filter(|why| !why.is_empty());
-            format!("{posts}{}", first.unwrap_or("It goes on by itself."))
+            let first = first.map(|why| core_words::why_not(why, workspace));
+            format!("{posts}{}", first.as_deref().unwrap_or("It goes on by itself."))
         }
         agent::PAUSED => match &workspace.agents_paused {
             Some(paused) if workspace.own().is_some_and(|me| me.id == paused.by) => {
@@ -272,7 +319,10 @@ pub fn my_state(mine: &MyAgent, workspace: &Workspace, now: i64, local: Local) -
         agent::ROUNDS => {
             "The agents answered each other 10 times without a person. Yours goes on when a person writes to it.".into()
         }
-        agent::NOT_READY => why.unwrap_or("It cannot run on this computer now.").into(),
+        agent::NOT_READY => match why {
+            Some(why) => core_words::why_not(why, workspace),
+            None => "It cannot run on this computer now.".into(),
+        },
         _ => match handle {
             Some(handle) => format!("Ready. It starts when somebody writes @{handle} or @agents."),
             None => "Ready. It starts when somebody asks it in the chat.".into(),
@@ -302,9 +352,17 @@ pub fn turn_line(turn: &Turn, workspace: &Workspace) -> String {
         "worked" if turn.kind == "settle" => format!("fixed a conflict{place} · {took}{undone}"),
         "worked" if turn.files > 0 => format!("changed {}{place} · {took}{undone}", super::words::files(turn.files)),
         "worked" => format!("worked{place} · {took}{undone}"),
-        "nothing" => format!("had nothing to add for {} · {took}", askers(&turn.asked_by)),
-        "stopped" => format!("was stopped{place} after {took}"),
-        "failed" | "cut" if turn.kind == "settle" => match why {
+        "nothing" if turn.kind != "settle" => format!("had nothing to add for {} · {took}", askers(&turn.asked_by)),
+        // Who pressed Stop knows it. Another reason is said, and that the post waits for nobody.
+        "stopped" => match why.filter(|why| *why != STOPPED) {
+            Some(why) => format!(
+                "was stopped{place} after {took} · {} It does not start again by itself.",
+                sentence(why)
+            ),
+            None => format!("was stopped{place} after {took}"),
+        },
+        // An answer without a settled conflict: it wrote why, or the marks are still there.
+        "failed" | "cut" | "answered" | "nothing" if turn.kind == "settle" => match why {
             Some(why) => format!("fixed no conflict{place}: {why}"),
             None => format!("fixed no conflict{place} · {took}"),
         },
@@ -362,7 +420,13 @@ pub fn beside_name(member: &Member, workspace: &Workspace, now: i64, local: Loca
         ),
         // Whether it could run says nothing: nobody can ask it.
         agent::NOT_READY if member.role == team::VIEWER => (DotState::Idle, "a viewer's agent is not used".into()),
-        agent::NOT_READY => (DotState::Idle, "agent cannot run now".into()),
+        agent::NOT_READY => (
+            DotState::Idle,
+            match core_words::other_waits_short(told.why.as_deref()) {
+                Some(why) => format!("agent {why}"),
+                None => "agent cannot run now".into(),
+            },
+        ),
         _ => (DotState::Idle, format!("agent {}", may(&told.level))),
     })
 }
@@ -477,10 +541,28 @@ fn status_of(member: &Member, workspace: &Workspace, posts: &[Post], now: i64, l
             ..plain("The agents answered each other 10 times. They go on when a person writes to one of them.".into())
         },
         agent::PAUSED => plain(format!("{who} is paused.")),
+        // Another computer has the code: who asked reads here what it waits for.
+        agent::NOT_READY | agent::WAITING if member.me && core_words::other_waits(Some(word)).is_some() => {
+            plain(format!("Your agent waits. {}", core_words::why_not(word, workspace)))
+        }
         agent::NOT_READY if member.me => plain("Your agent cannot run now. The button over the chat says why.".into()),
-        agent::NOT_READY => plain(format!("{who} cannot start on that computer now. {name} sees why.")),
+        agent::NOT_READY => plain(match core_words::other_waits(Some(word)) {
+            Some(why) => format!("{who} {why}."),
+            None => format!("{who} cannot start on that computer now. {name} sees why."),
+        }),
         agent::WAITING => plain(match word {
-            "order" => format!("{who} waits for the agents that were named before it."),
+            word if core_words::other_waits(Some(word)).is_some() => {
+                format!("{who} {}.", core_words::other_waits(Some(word)).unwrap_or_default())
+            }
+            // Only Argus 0.9.0 lets them wait for each other.
+            "order" => format!(
+                "{who} waits for the agents that were named before it. With Argus 0.9.1 on {} they start at the \
+                 same time.",
+                match member.me {
+                    true => "this computer".to_string(),
+                    false => format!("{name}'s computer"),
+                }
+            ),
             "next" => format!("{who} waits: two runs go on there already. This one is next."),
             waits::HELD | "conflict" => format!("{who} waits: files in its folder have to be looked at first."),
             waits::REPOSITORY => {

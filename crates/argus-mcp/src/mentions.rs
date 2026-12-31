@@ -5,8 +5,8 @@ use crate::{Server, MENTIONS_TIME};
 use anyhow::Result;
 use argus_core::inside::{is_file_inside, open_inside};
 use argus_core::names::is_own_dir;
+use argus_core::secrets::{leads_to_secret, looks_secret};
 use argus_core::{kind, NodeLabel, NodeRec};
-use argus_projects::commit::looks_secret;
 use argus_retrieve::names::clean_target;
 use argus_retrieve::{is_constructor, is_document, is_property, lang_of, withhold, Impact, Later};
 use std::collections::BTreeSet;
@@ -61,7 +61,7 @@ impl Server {
             if rel.split('/').next().is_some_and(is_own_dir) {
                 continue;
             }
-            if self.for_others && looks_secret(rel) {
+            if self.for_others && looks_secret(rel) || !looks_secret(rel) && leads_to_secret(&self.root, rel) {
                 // It can have the name: nobody may read that no file has it.
                 read = read.min(Looked::AllCode);
                 continue;

@@ -5,7 +5,7 @@ use std::io::{Error, ErrorKind, Read, Result};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{channel, Receiver};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 /// How long a child asked to end may take before it is killed, and how long
@@ -72,6 +72,23 @@ pub fn own_group(command: &mut Command) {
     }
     #[cfg(not(unix))]
     let _ = command;
+}
+
+/// Held by who starts a program, and alone by a helper that looks at the open files of others.
+///
+/// macOS gives a program that is started a copy of every open file and closes most copies in the
+/// same call. When somebody looks at the copy of a socket in that moment, as `lsof` does, macOS
+/// marks the socket itself as closing, and it is the one that this process has too. The
+/// descriptor stays open, but whoever waits at the socket gets an error, now and each time
+/// after: "Bad file descriptor" for who reads, "Software caused connection abort" for who takes
+/// connections. No code of this process closes anything there.
+static STARTS: RwLock<()> = RwLock::new(());
+
+/// Start `command`, but not while a helper of [`output_alone`] looks. Everything that the
+/// daemon starts is started here.
+pub fn spawn(command: &mut Command) -> Result<Child> {
+    let _starts = STARTS.read().unwrap_or_else(PoisonError::into_inner);
+    command.spawn()
 }
 
 /// Send `signal` to every process of the group `group`.
@@ -150,15 +167,25 @@ pub struct Output {
 }
 
 /// Run a helper command to its end, `limit` at most.
-pub fn output(mut command: Command, limit: Duration) -> Result<Output> {
+pub fn output(command: Command, limit: Duration) -> Result<Output> {
+    output_of(command, limit, spawn)
+}
+
+/// The same for a helper that looks at the open files of all programs. Nothing is started by
+/// [`spawn`] until it has ended, and it waits for what is being started.
+pub fn output_alone(command: Command, limit: Duration) -> Result<Output> {
+    let _alone = STARTS.write().unwrap_or_else(PoisonError::into_inner);
+    output_of(command, limit, Command::spawn)
+}
+
+fn output_of(mut command: Command, limit: Duration, start: fn(&mut Command) -> Result<Child>) -> Result<Output> {
     let name = command.get_program().to_string_lossy().into_owned();
     own_group(&mut command);
-    let mut child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| Error::new(e.kind(), format!("cannot run {name}: {e}")))?;
+        .stderr(Stdio::piped());
+    let mut child = start(&mut command).map_err(|e| Error::new(e.kind(), format!("cannot run {name}: {e}")))?;
     let stdout = Collected::of(child.stdout.take(), OUTPUT_MAX);
     let stderr = Collected::of(child.stderr.take(), OUTPUT_MAX);
     let Some(status) = wait(&mut child, limit)? else {
@@ -317,6 +344,27 @@ mod tests {
         assert_eq!((out.ok, out.code), (false, None));
         let missing = output(Command::new("/no/such/program"), Duration::from_secs(1)).unwrap_err();
         assert!(missing.to_string().contains("cannot run /no/such/program"), "{missing}");
+    }
+
+    #[test]
+    fn nothing_is_started_while_a_helper_looks_at_open_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let looks = temp.path().join("looks");
+        let mut look = Command::new("sh");
+        look.args(["-c", "touch \"$1\"; sleep 0.4; rm \"$1\"", "sh"])
+            .arg(&looks);
+        let helper = std::thread::spawn(move || output_alone(look, Duration::from_secs(20)));
+        let began = Instant::now();
+        while !looks.exists() {
+            assert!(began.elapsed() < Duration::from_secs(20), "it was not started");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut child = spawn(&mut Command::new("true")).unwrap();
+        assert!(!looks.exists(), "it had ended before");
+        assert!(child.wait().unwrap().success());
+        assert!(helper.join().unwrap().unwrap().ok);
+        // The other way round, and `output` beside others, as before.
+        assert!(output(Command::new("true"), Duration::from_secs(20)).unwrap().ok);
     }
 
     #[test]

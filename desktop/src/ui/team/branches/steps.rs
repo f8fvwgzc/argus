@@ -5,7 +5,7 @@
 //! what was not: nobody has to guess which of two repositories was sent.
 
 use crate::api::team::Workspace;
-use crate::api::workspace::{LeftOut, Sent, Settled};
+use crate::api::workspace::{LeftOut, Sent, Settled, Whose};
 use crate::api::{ApiError, Client};
 use crate::ui::team::branches::words::sentence;
 use crate::ui::team::calls;
@@ -24,10 +24,17 @@ pub enum Step {
     Copy(Vec<Repo>),
     /// Removes the own copy. The engine keeps it while something in it is nowhere else.
     RemoveCopy(Vec<Repo>),
-    /// Sends what is new in the own copy (`agent`: in that of the own agent).
+    /// Removes the folder of a member's agent from this computer, in the same way. `name`:
+    /// "Tomo's agent".
+    RemoveGuest {
+        repos: Vec<Repo>,
+        member: String,
+        name: String,
+    },
+    /// Sends what is new in the own copy, or in that of an agent.
     Send {
         repos: Vec<Repo>,
-        agent: bool,
+        whose: Whose,
     },
     /// Gives up what the own agent left in its copy.
     Undo(Vec<Repo>),
@@ -63,6 +70,7 @@ impl Step {
             Self::Send { .. } if count > 0 => return format!("Sending {}…", files(count)),
             Self::Copy(_) => "Making your copy…",
             Self::RemoveCopy(_) => "Removing your copy…",
+            Self::RemoveGuest { .. } => "Removing the folder…",
             Self::Send { .. } => "Sending…",
             Self::Undo(_) => "Undoing…",
             Self::StopAgent => "Stopping…",
@@ -113,15 +121,25 @@ pub fn run(client: &Client, workspace: &str, branch: &str, step: &Step) -> Outco
         Step::RemoveCopy(repos) => {
             let mut outcome = Outcome::default();
             for repo in repos {
-                if let Err(why) = calls::remove_copy(client, workspace, branch, &repo.id, false) {
+                if let Err(why) = calls::remove_copy(client, workspace, branch, &repo.id, &Whose::Mine) {
                     outcome.refused.push(stays(&repo.name, &why.to_string()));
                 }
             }
             outcome
         }
+        Step::RemoveGuest { repos, member, name } => {
+            let whose = Whose::Guest(member.clone());
+            let mut outcome = Outcome::default();
+            for repo in repos {
+                if let Err(why) = calls::remove_copy(client, workspace, branch, &repo.id, &whose) {
+                    outcome.refused.push(guest_stays(name, &repo.name, &why.to_string()));
+                }
+            }
+            outcome
+        }
         Step::Undo(repos) => undone(repos, |repo| calls::undo_changes(client, workspace, branch, &repo.id)),
-        Step::Send { repos, agent } => {
-            let send = |repo: &Repo| calls::send_changes(client, workspace, branch, &repo.id, *agent);
+        Step::Send { repos, whose } => {
+            let send = |repo: &Repo| calls::send_changes(client, workspace, branch, &repo.id, whose);
             sent(
                 repos
                     .iter()
@@ -204,6 +222,11 @@ fn alone(why: &str) -> String {
 /// The copy of a repository was not removed: something in it is nowhere else.
 fn stays(repo: &str, why: &str) -> String {
     format!("Your copy of {repo} stays. {}", alone(why))
+}
+
+/// The same for the folder of a member's agent.
+fn guest_stays(name: &str, repo: &str, why: &str) -> String {
+    format!("The folder of {name} for {repo} stays. {}", alone(why))
 }
 
 /// What came of sending, over all repositories: how many files went, those that did not with the

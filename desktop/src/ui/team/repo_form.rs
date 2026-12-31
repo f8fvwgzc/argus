@@ -5,9 +5,14 @@
 //!   [x] shop-deploy  ~/src/shop-deploy
 //!   [ ] cart-demo    in the workspace demo
 //!   Choose another folder…
-//!  Every member connects their own folder. No code is sent.
+//!  Members' agents work on this computer                              [on]
+//!  They read the code of these repositories and change it in folders …
+//!  Every member can connect a folder of their own. …
 //!                                          Cancel   Add
 //! ```
+//!
+//! The switch is one for the whole workspace: it is on at first, or as it was decided there
+//! already. With an engine that does not know it the last line is all.
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -18,21 +23,28 @@ use gpui_component::button::ButtonVariants as _;
 use gpui_component::dialog::DialogId;
 use gpui_component::{Disableable as _, WindowExt as _, v_flex};
 
-use super::calls;
 use super::data::TeamData;
 use super::dialogs::{plain_refusal, quiet, refused};
-use super::form_parts::{Folder, choose_folder, folders, tick_folders};
+use super::form_parts::{Folder, choose_folder, core_switch, folders, tick_folders};
+use super::{calls, core_words};
 use crate::api::team::Workspace;
 use crate::theme;
 use crate::ui::overlay::{self, Width};
 use crate::ui::widgets::Tone;
 
 /// What adding one means for the others. `shown`: this person shows them the open changes
-/// ([`page::SHOW_OPEN`](super::page::SHOW_OPEN)).
-fn every_member(shown: bool) -> &'static str {
-    match shown {
-        true => "Every member connects their own folder. The members see the lines you change in yours.",
-        false => "Every member connects their own folder. No code is sent.",
+/// ([`page::SHOW_OPEN`](super::page::SHOW_OPEN)); `guests`: agents of members can work here, and
+/// the switch over it says what they read.
+fn every_member(shown: bool, guests: bool) -> &'static str {
+    match (shown, guests) {
+        (true, false) => "Every member connects their own folder. The members see the lines you change in yours.",
+        (false, false) => "Every member connects their own folder. No code is sent.",
+        (true, true) => {
+            "A member who has the code can connect a folder of their own. The members see the lines you change in yours."
+        }
+        (false, true) => {
+            "A member who has the code can connect a folder of their own. No copy of the repository is sent."
+        }
     }
 }
 
@@ -42,6 +54,8 @@ struct AddForm {
     data: Entity<TeamData>,
     workspace: String,
     ticked: Vec<SharedString>,
+    /// Agents of members may work on this computer.
+    open: bool,
     sent: bool,
     /// Why a repository was not added, each with its name; the others were.
     refusals: Vec<SharedString>,
@@ -59,6 +73,12 @@ struct Added {
 /// Opens the form.
 pub fn open(data: &Entity<TeamData>, workspace: &str, window: &mut Window, cx: &mut App) {
     let state = data.read(cx).app_state().clone();
+    // What was decided for the workspace stands: adding a repository opens nothing by itself.
+    let decided = data
+        .read(cx)
+        .workspace(workspace)
+        .and_then(|held| held.core.as_ref()?.open);
+    let open = decided.unwrap_or(true);
     let (data, workspace) = (data.clone(), workspace.to_string());
     let form = cx.new(|cx| {
         cx.observe(&data, |_, _, cx| cx.notify()).detach();
@@ -67,6 +87,7 @@ pub fn open(data: &Entity<TeamData>, workspace: &str, window: &mut Window, cx: &
             data,
             workspace,
             ticked: Vec::new(),
+            open,
             sent: false,
             refusals: Vec::new(),
             dialog: None,
@@ -82,6 +103,11 @@ fn refusal(name: &str, why: &str) -> SharedString {
 }
 
 impl AddForm {
+    /// The form asks whether agents of members may work here: the engine knows it.
+    fn asks_for_guests(&self, cx: &App) -> bool {
+        self.data.read(cx).link.as_ref().is_some_and(|link| link.knows_guests())
+    }
+
     fn folders(&self, cx: &App) -> Vec<Folder> {
         let data = self.data.read(cx);
         folders(&data.app_state().read(cx).projects_sorted(), data.rows())
@@ -120,6 +146,7 @@ impl AddForm {
         self.refusals.clear();
         cx.notify();
         let (id, projects) = (self.workspace.clone(), self.ticked.clone());
+        let open = self.asks_for_guests(cx).then_some(self.open);
         let data = self.data.clone();
         let state = data.read(cx).app_state().clone();
         let names: Vec<(SharedString, String)> = self
@@ -130,7 +157,7 @@ impl AddForm {
         let task = state.read(cx).call(cx, move |client| {
             let mut added = Added::default();
             for project in projects {
-                match calls::add_repo(client, &id, &project, None) {
+                match calls::add_repo(client, &id, &project, None, open) {
                     Ok(workspace) => added.workspace = Some(workspace),
                     Err(error) => added.refused.push((project, error.to_string())),
                 }
@@ -195,6 +222,20 @@ impl Render for AddForm {
         let nothing = choices
             .is_empty()
             .then(|| quiet("Argus knows no repository on this computer yet. Choose its folder.", &p));
+        let asks = self.asks_for_guests(cx);
+        let guests = asks.then(|| {
+            core_switch(
+                "team-add-core",
+                self.open,
+                core_words::MEANS,
+                self.sent,
+                &p,
+                cx.listener(|this, on: &bool, _, cx| {
+                    this.open = *on;
+                    cx.notify();
+                }),
+            )
+        });
         let body = v_flex()
             .gap(theme::SM)
             .when(!choices.is_empty(), |s| s.child(ticks))
@@ -207,7 +248,8 @@ impl Render for AddForm {
                         .on_click(cx.listener(|this, _, window, cx| this.choose(window, cx))),
                 ),
             )
-            .child(quiet(every_member(shown), &p))
+            .children(guests)
+            .child(quiet(every_member(shown, asks), &p))
             .children(self.refusals.iter().map(|why| refused(why.clone(), &p)));
         let label = match self.ticked.len() {
             0 | 1 => "Add".to_string(),
@@ -244,7 +286,10 @@ mod tests {
 
     #[test]
     fn what_adding_means_follows_the_switch_for_open_changes() {
-        assert!(every_member(false).ends_with("No code is sent."));
-        assert!(every_member(true).ends_with("The members see the lines you change in yours."));
+        assert!(every_member(false, false).ends_with("No code is sent."));
+        assert!(every_member(true, false).ends_with("The members see the lines you change in yours."));
+        // What an agent reads here goes to its member: that no code is sent would not be true.
+        assert!(!every_member(false, true).contains("No code"));
+        assert!(every_member(true, true).ends_with("the lines you change in yours."));
     }
 }

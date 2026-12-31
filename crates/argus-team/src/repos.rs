@@ -238,6 +238,7 @@ impl Space {
                 true => self.connected().into_iter().map(|(rid, _)| rid).collect(),
                 false => Vec::new(),
             },
+            agents_here: self.takes_part() && self.rec.agents_here == Some(true),
         }
     }
 
@@ -783,6 +784,7 @@ impl Inner {
                 "looking": looking,
                 "here": here,
                 "can_remove": space.may_remove(repo),
+                "elsewhere": crate::there::elsewhere_json(space, rid),
             })
         });
         shown.collect()
@@ -806,12 +808,16 @@ impl Inner {
         rest: &[&str],
         call: &Call,
     ) -> Option<Result<Value>> {
-        let host = &**host;
+        let (all, host) = (host, &**host);
         let word = |key: &str| call.body.get(key).and_then(Value::as_str);
         let done = match (call.method, rest) {
             ("POST", []) => match word("project_id") {
                 None => Err(anyhow!("`project_id` is missing.")),
-                Some(id) => self.add_repo(host, workspace, id, word("name"), word("kind")).map(drop),
+                Some(id) => {
+                    let added = self.add_repo(host, workspace, id, word("name"), word("kind"));
+                    let open = call.body.get("open").and_then(Value::as_bool);
+                    added.and_then(|_| open.map_or(Ok(()), |open| self.open_here(all, workspace, open)))
+                }
             },
             ("POST", [rid]) => match (call.body.get("project_id"), call.body.get("remove")) {
                 (Some(Value::Null), _) => self.connect_repo(host, workspace, rid, None),

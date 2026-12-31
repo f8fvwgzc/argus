@@ -7,8 +7,8 @@
 //! - [`unread`]: how many posts came since the channel was read.
 //! - [`branch_state`]: what can be done with a shared branch.
 //! - [`standing`]: what became of the workspace (this computer was removed, the admin left).
-//! - [`asked_to_join`]: which requests of this computer to join are listed, and [`joining_line`]
-//!   how each stands.
+//! - [`asked_to_join`]: which requests of this computer to join are listed. How each stands is in
+//!   `link_words.rs`.
 //! - [`wants_to_join`]: who asks to be let into a workspace of this computer.
 //! - [`waits`], [`waits_words`], [`agents_at_work`]: what the icon of the workspaces and the
 //!   menu-bar panel say of all workspaces together.
@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use crate::api::team::{
     self, Author, JoinRequest, Joining, Member, MemberWorktree, Post, Running, Shared, TeamStatus, unix_of,
 };
-use crate::ui::widgets::{DotState, LocalTime, MONTHS, day_number};
+use crate::ui::widgets::{LocalTime, MONTHS, day_number};
 
 /// After this many seconds of silence the same speaker gets the name line again.
 const NAME_AGAIN_AFTER: i64 = 300;
@@ -437,19 +437,21 @@ pub const ENDED_SHOWN: i64 = 300;
 
 /// The requests to join that are listed under "You asked to join" and in the sidebar: those that
 /// still wait, and those that were refused or failed a short time ago. One that let this
-/// computer in is not listed: its workspace is there. Nor is one that ended (a mistyped code)
-/// when another one to the same workspace let it in. `ended`: when this app first saw each
-/// request ended (the engine gives no time).
+/// computer in is not listed: its workspace is there. Of several to one workspace only the last
+/// one is: who tries again sees how that one stands, and no list that grows. `ended`: when this
+/// app first saw each request ended (the engine gives no time).
 pub fn asked_to_join<'a>(joining: &'a [Joining], ended: &BTreeMap<String, i64>, now: i64) -> Vec<&'a Joining> {
     // The engine lists them in the order they were sent.
-    let got_in_later = |at: usize, of: &Joining| {
-        let same = |other: &Joining| (&other.host, &other.workspace_name) == (&of.host, &of.workspace_name);
-        let mut later = joining[at + 1..].iter();
-        later.any(|other| other.state == team::state::JOINED && same(other))
+    let sent_again = |at: usize, of: &Joining| {
+        // The name of the workspace may not be known before the host answered.
+        let named = |other: &Joining| of.workspace_name.is_empty() || other.workspace_name == of.workspace_name;
+        joining[at + 1..]
+            .iter()
+            .any(|other| other.host == of.host && named(other))
     };
     let shown = |(at, joining): &(usize, &Joining)| match joining.state.as_str() {
         team::state::JOINED => false,
-        team::state::REFUSED | team::state::FAILED if got_in_later(*at, joining) => false,
+        _ if sent_again(*at, joining) => false,
         team::state::REFUSED | team::state::FAILED => ended.get(&joining.id).is_none_or(|at| now - at < ENDED_SHOWN),
         // Waiting, or a state of a later engine.
         _ => true,
@@ -480,33 +482,6 @@ pub fn joining_name(joining: &Joining) -> &str {
     match joining.workspace_name.trim() {
         "" => host_of(&joining.host),
         name => name,
-    }
-}
-
-/// How a request to join that this computer sent stands. While the host was not reached the line
-/// says that: that the admin has not answered would promise that somebody can see the request.
-pub fn joining_line(joining: &Joining) -> (DotState, String) {
-    let name = joining_name(joining);
-    let why = joining.why.as_deref().map(str::trim).filter(|why| !why.is_empty());
-    match joining.state.as_str() {
-        team::state::WAITING if joining.reached == Some(false) => (
-            DotState::Working,
-            match joining.workspace_name.trim() {
-                "" => format!("Looking for {name}"),
-                name => format!("{name}: looking for {}", host_of(&joining.host)),
-            },
-        ),
-        team::state::WAITING => (DotState::Working, format!("{name}: the admin has not let you in yet")),
-        team::state::JOINED => (DotState::Up, format!("{name}: you are in")),
-        team::state::REFUSED => (
-            DotState::Down,
-            match why {
-                Some(why) => format!("{name}: refused. {why}"),
-                None => format!("{name}: refused"),
-            },
-        ),
-        team::state::FAILED => (DotState::Down, format!("{name}: {}", why.unwrap_or("it did not work"))),
-        other => (DotState::Unknown, format!("{name}: {other}")),
     }
 }
 
@@ -1019,6 +994,8 @@ mod tests {
     fn only_requests_that_wait_or_just_ended_are_listed() {
         let joining = |id: &str, state: &str| Joining {
             id: id.into(),
+            // Each to a workspace of its own.
+            workspace_name: format!("the workspace of {id}"),
             state: state.into(),
             ..Default::default()
         };
@@ -1064,65 +1041,34 @@ mod tests {
         assert_eq!(listed(&twice), ["j2"]);
         // One that failed after that is news.
         assert_eq!(listed(&[twice[2].clone(), twice[0].clone()]), ["j1"]);
+        // Every try is a request of its own: the last one is listed, whatever became of the others.
+        let tries = [
+            of("j1", "shop", "failed"),
+            of("j2", "shop", "waiting"),
+            of("j3", "cart", "waiting"),
+            of("j4", "shop", "waiting"),
+        ];
+        assert_eq!(listed(&tries), ["j3", "j4"]);
+        // Before the host answered a request may not know the name of the workspace.
+        assert_eq!(listed(&[of("j1", "", "failed"), of("j2", "shop", "waiting")]), ["j2"]);
+        assert_eq!(
+            listed(&[of("j1", "shop", "waiting"), of("j2", "", "waiting")]),
+            ["j1", "j2"]
+        );
         // The engine forgot them: so does the app.
         assert!(note_ended(&mut ended, &all[3..], 2_000));
         assert!(ended.is_empty());
     }
 
     #[test]
-    fn a_request_to_join_says_where_it_stands() {
-        let joining = |state: &str, why: Option<&str>| Joining {
-            id: "j".into(),
-            workspace_name: "cart-demo".into(),
+    fn a_request_to_join_has_the_name_of_its_workspace_or_of_its_host() {
+        let to = |workspace: &str| Joining {
+            workspace_name: workspace.into(),
             host: "192.168.1.20:8788".into(),
-            state: state.into(),
-            why: why.map(str::to_string),
             ..Default::default()
         };
-        // An engine that does not say whether the host answered: the admin is waited for.
-        assert_eq!(
-            joining_line(&joining("waiting", None)),
-            (DotState::Working, "cart-demo: the admin has not let you in yet".into())
-        );
-        let reached = |reached: bool| Joining {
-            reached: Some(reached),
-            ..joining("waiting", None)
-        };
-        assert_eq!(
-            joining_line(&reached(false)),
-            (DotState::Working, "cart-demo: looking for 192.168.1.20".into())
-        );
-        assert_eq!(joining_line(&reached(true)), joining_line(&joining("waiting", None)));
-        assert_eq!(
-            joining_line(&joining("refused", None)),
-            (DotState::Down, "cart-demo: refused".into())
-        );
-        assert_eq!(
-            joining_line(&joining("refused", Some("Ask Bat first."))).1,
-            "cart-demo: refused. Ask Bat first."
-        );
-        assert_eq!(
-            joining_line(&joining("failed", Some("The code is not the one of this invite."))),
-            (
-                DotState::Down,
-                "cart-demo: The code is not the one of this invite.".into()
-            )
-        );
-        assert_eq!(joining_line(&joining("failed", None)).1, "cart-demo: it did not work");
-        assert_eq!(joining_line(&joining("joined", None)).0, DotState::Up);
-        assert_eq!(joining_line(&joining("later", None)).1, "cart-demo: later");
-        // Before the host was asked the name of the workspace may not be known.
-        let unnamed = |reached: Option<bool>| Joining {
-            workspace_name: String::new(),
-            reached,
-            ..joining("waiting", None)
-        };
-        assert_eq!(joining_line(&unnamed(Some(false))).1, "Looking for 192.168.1.20");
-        assert_eq!(
-            joining_line(&unnamed(None)).1,
-            "192.168.1.20: the admin has not let you in yet"
-        );
-        assert_eq!(joining_name(&joining("waiting", None)), "cart-demo");
+        assert_eq!(joining_name(&to("cart-demo")), "cart-demo");
+        assert_eq!(joining_name(&to(" ")), "192.168.1.20");
     }
 
     #[test]

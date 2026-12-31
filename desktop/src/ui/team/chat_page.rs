@@ -27,10 +27,11 @@ use gpui_component::input::{InputEvent, TextareaState};
 use gpui_component::{Disableable as _, Sizable as _, h_flex, v_flex};
 
 use super::agent_words::{self, Act, Status};
+use super::branches::words as branch_words;
 use super::data::{STOP, TeamData};
 use super::dialogs::Ask;
 use super::ready_card::ReadyCard;
-use super::{ask_menus, calls, channel, message_line, page, panel, words};
+use super::{ask_menus, calls, channel, core_cards, message_line, page, panel, words};
 use crate::api::team::{Draft, Workspace};
 use crate::api::workspace::Of;
 use crate::state::{AppState, WorkspacePart};
@@ -478,11 +479,26 @@ impl ChatPage {
             .iter()
             .map(|draft| self.draft(workspace, draft, p, cx))
             .collect();
+        // Somebody at another computer waits for the answer: what is left to do on this one comes
+        // after it. Both together would leave a low window no room for the posts.
+        let cards = core_cards::cards(&self.data, Some(&workspace.id), p, cx);
+        let over = match cards.is_empty() {
+            true => self.card.clone().into_any_element(),
+            // The posts scroll away at a line under the cards, clear of their edge.
+            false => div()
+                .w_full()
+                .flex_none()
+                .pb(theme::MD)
+                .border_b_1()
+                .border_color(p.hairline)
+                .child(column(v_flex().w_full().pt(theme::LG).gap(theme::SM).children(cards)))
+                .into_any_element(),
+        };
         v_flex()
             .flex_1()
             .min_w_0()
             .h_full()
-            .child(self.card.clone())
+            .child(over)
             .child(div().flex_1().min_h_0().child(body))
             .when(!asked.is_empty(), |s| {
                 s.child(column(v_flex().w_full().mb(theme::SM).children(asked)))
@@ -528,16 +544,11 @@ fn follow_link(go: Go, state: &Entity<AppState>, data: &Entity<TeamData>, cx: &m
     match go {
         Go::Branch(branch) => state.update(cx, |state, cx| state.open_branch(&id, &branch, Of::Together, cx)),
         Go::Changes { branch, member, agent } => {
-            let own = data
-                .read(cx)
-                .workspace(&id)
-                .and_then(|w| w.own().map(|me| me.id == member));
-            let of = match (own.unwrap_or(false), agent) {
-                (true, true) => Of::MyAgent,
-                (true, false) => Of::Mine,
-                (false, true) => Of::AgentOf(member),
-                (false, false) => Of::Member(member),
-            };
+            let of = data.read(cx).workspace(&id).and_then(|workspace| {
+                let known = workspace.branch(&branch)?;
+                Some(branch_words::changed_by(workspace, known, &member, agent))
+            });
+            let of = of.unwrap_or_default();
             state.update(cx, |state, cx| state.open_branch(&id, &branch, of, cx));
         }
         Go::People => state.update(cx, |state, cx| state.open_workspace(id, WorkspacePart::People, cx)),

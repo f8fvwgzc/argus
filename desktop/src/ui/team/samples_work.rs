@@ -131,6 +131,10 @@ pub fn change(
                         repos[at]["path"] = format!("/Users/dev/src/{name}").into();
                         repos[at]["here"] = others.into_iter().chain([me]).collect();
                         repos[at]["candidates"] = json!([]);
+                        // What is here is worked on here.
+                        if repos[at].get("elsewhere").is_some() {
+                            repos[at]["elsewhere"] = Value::Null;
+                        }
                     }
                     None => {
                         repos[at]["path"] = Value::Null;

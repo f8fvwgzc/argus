@@ -45,7 +45,26 @@
    "host": "192.168.1.44:8788",
    "state": "waiting",
    "reached": false,
-   "why": null
+   "why": null,
+   "hint": "No computer answers at 192.168.1.44. It is off, asleep or has another address now.",
+   "can_stop": true
   }
- ]
+ ],
+ "moved": {
+  "was": "192.168.1.20",
+  "now": [
+   {
+    "ip": "10.0.0.5",
+    "name": "en0",
+    "kind": "lan"
+   }
+  ]
+ },
+ "warnings": [
+  "The firewall of this Mac does not let Argus in, so the others get no answer. Allow argus in System Settings, Network, Firewall, Options. On a company Mac the IT department decides."
+ ],
+ "knocked": {
+  "address": "192.168.1.44",
+  "at": "2026-12-31T17:26:00Z"
+ }
 }

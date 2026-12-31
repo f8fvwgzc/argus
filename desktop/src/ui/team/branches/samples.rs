@@ -54,6 +54,14 @@ fn names(value: &Value) -> Vec<String> {
     list.filter_map(Value::as_str).map(String::from).collect()
 }
 
+/// Where the folder of the agent of `member` stands among those of a repository of a branch.
+fn guest(place: &Value, member: &str) -> Option<usize> {
+    place["guests"]
+        .as_array()?
+        .iter()
+        .position(|one| text(one, "member") == member)
+}
+
 impl Held {
     pub const fn new() -> Self {
         Self {
@@ -65,22 +73,28 @@ impl Held {
         }
     }
 
-    /// Whether an own copy (`<repository>/mine`, `<repository>/agent`) has nothing that was not
-    /// sent since something was done here.
+    /// Whether an own copy (`<repository>/mine`, `<repository>/agent`) or the folder of a member's
+    /// agent (`<repository>/<member>:guest`) has nothing that was not sent since something was
+    /// done here.
     fn is_same(&self, id: &str, branch: &str, whose: &str) -> bool {
-        let (repo, copy) = match whose.split_once('/') {
-            Some((repo, "mine")) => (repo, "copy"),
-            Some((repo, "agent")) => (repo, "agent_copy"),
-            _ => return false,
+        let Some((repo, whose)) = whose.split_once('/') else {
+            return false;
+        };
+        let is_same = |place: &Value| match (whose, whose.strip_suffix(":guest")) {
+            ("mine", _) => text(&place["copy"], "state") == "same",
+            ("agent", _) => text(&place["agent_copy"], "state") == "same",
+            (_, Some(member)) => {
+                let folder = guest(place, member);
+                folder.is_none_or(|ix| text(&place["guests"][ix], "state") == "same")
+            }
+            _ => false,
         };
         let branches = self.branches.get(id).into_iter().flatten();
         let repos = branches
             .filter(|b| text(b, "id") == branch)
             .filter_map(|b| b["repos"].as_array())
             .flatten();
-        repos
-            .into_iter()
-            .any(|r| text(r, "repo") == repo && text(&r[copy], "state") == "same")
+        repos.into_iter().any(|r| text(r, "repo") == repo && is_same(r))
     }
 
     /// Puts what was changed here over the branches of the sample.
@@ -142,7 +156,22 @@ pub fn diff(read: Read, held: &mut Held, id: &str, query: &str) -> Result<Value,
         pairs.find(|(name, _)| name == key).map(|(_, value)| value)
     };
     let mut whose = format!("{}/{}", of("repo").unwrap_or_default(), of("of").unwrap_or_default());
-    let far = !["line", "mine", "agent"].contains(&of("of").unwrap_or_default().as_str());
+    let far = match of("of").unwrap_or_default().split_once(':') {
+        // A folder of a member's agent: on this computer, or on another one that has the code.
+        Some((member, "guest")) => {
+            let workspace = read(&format!("team-workspace-{id}.json"))?;
+            let mut branches = workspace["branches"].as_array().into_iter().flatten();
+            let branch = branches.find(|branch| Some(text(branch, "id")) == of("branch").as_deref());
+            let mut repos = branch
+                .and_then(|branch| branch["repos"].as_array())
+                .into_iter()
+                .flatten();
+            let place = repos.find(|place| Some(text(place, "repo")) == of("repo").as_deref());
+            let folder = place.and_then(|place| Some(&place["guests"][guest(place, member)?]));
+            folder.is_none_or(|folder| folder["on"] != workspace["me"])
+        }
+        _ => !["line", "mine", "agent"].contains(&of("of").unwrap_or_default().as_str()),
+    };
     if let Some(name) = of("worktree") {
         let workspace = read(&format!("team-workspace-{id}.json"))?;
         let mut members = workspace["members"].as_array().into_iter().flatten();
@@ -289,12 +318,39 @@ pub fn change(held: &mut Held, workspace: &Value, rest: &[&str], body: &Value, n
         return Err(refused("no such repository"));
     };
     let copy = if body["agent"] == true { "agent_copy" } else { "copy" };
+    // The folder of a member's agent on this computer.
+    let of_guest = body["whose"].as_str().and_then(|whose| whose.strip_prefix("guest:"));
+    let of_guest = match of_guest {
+        Some(member) => Some(guest(repo, member).ok_or_else(|| refused("This folder is not on this computer."))?),
+        None => None,
+    };
     let answer = match *act {
         "copy" => {
             let worktree = format!("/Users/bat/.argus/worktrees/{}/{called}", text(&named, "name"));
             let local = format!("argus/{called}");
             repo["copy"] = json!({ "worktree": worktree, "branch": local, "state": "same", "files": 0 });
             json!({ "worktree": worktree, "branch": local, "notice": null })
+        }
+        "remove_copy" if of_guest.is_some() => {
+            let folder = &repo["guests"][of_guest.unwrap_or_default()];
+            if folder["state"] == "working" {
+                return Err(refused("This agent works in it now. Stop it first."));
+            }
+            if folder["files"].as_i64().unwrap_or(0) > 0 {
+                return Err(refused("It has changes that are not sent. Send them first."));
+            }
+            if let Some(guests) = repo["guests"].as_array_mut() {
+                guests.remove(of_guest.unwrap_or_default());
+            }
+            Value::Null
+        }
+        "send" if of_guest.is_some() => {
+            let folder = &mut repo["guests"][of_guest.unwrap_or_default()];
+            let count = folder["files"].as_i64().unwrap_or(0);
+            (folder["state"], folder["files"]) = ("same".into(), 0.into());
+            repo["ahead"] = (repo["ahead"].as_i64().unwrap_or(0) + i64::from(count > 0)).into();
+            repo["files"] = (repo["files"].as_i64().unwrap_or(0) + count).into();
+            json!({ "commit": (count > 0).then_some("9e1c3a5b"), "files": count, "left_out": [] })
         }
         "remove_copy" => {
             if repo[copy]["files"].as_i64().unwrap_or(0) > 0 {

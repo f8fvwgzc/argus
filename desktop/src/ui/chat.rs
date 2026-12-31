@@ -49,7 +49,11 @@ pub use post::{Go, Name, TeamPost, marked};
 const BUBBLE_CHARS: usize = 700;
 const BUBBLE_LINES: usize = 8;
 /// Widest bubble.
-const BUBBLE_WIDTH: Pixels = px(540.);
+pub const BUBBLE_WIDTH: Pixels = px(540.);
+/// The room beside its words, on each side.
+pub const BUBBLE_PAD: Pixels = px(14.);
+/// The line around the box, on each side: that of a teammate has one, and it takes its room.
+pub const BUBBLE_LINE: Pixels = px(1.);
 /// Side of a picture that was sent.
 const SENT_PICTURE: Pixels = px(96.);
 /// Tallest output of an opened step.
@@ -496,7 +500,7 @@ impl ChatView {
         };
         let p = theme::palette(cx);
         let inner = match block {
-            Block::User { id, text } => self.bubble(ix, id, text, &p, cx),
+            Block::User { id, text } => self.bubble(ix, id, text, &p, window, cx),
             Block::Pictures { id, files } => pictures(id, &files, &p),
             Block::Text { id, text } if has_files(&text) => self.in_pieces(id, &text, &p, cx),
             Block::Text { id, .. } => match self.texts.get(&id) {
@@ -510,7 +514,7 @@ impl ChatView {
                 Some(row) => row(id, window, cx),
                 None => div().into_any_element(),
             },
-            Block::Post { id, post } => self.post(ix, id, &post, &p, cx),
+            Block::Post { id, post } => self.post(ix, id, &post, &p, window, cx),
             Block::Team { id, count, text } => self.team(ix, id, count, text, &p, cx),
         };
         let last = ix + 1 == self.blocks.len();
@@ -554,13 +558,22 @@ impl ChatView {
         v_flex().w_full().children(rows).into_any_element()
     }
 
-    fn bubble(&mut self, ix: usize, id: u64, text: SharedString, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn bubble(
+        &mut self,
+        ix: usize,
+        id: u64,
+        text: SharedString,
+        p: &Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let short = shortened(&text);
         let whole = self.whole_bubbles.contains(&id);
         let shown = match &short {
             Some(short) if !whole => short.clone(),
             _ => text,
         };
+        let wide = bubble_width(&shown, theme::MESSAGE_USER, window.text_system());
         let shown = parsed(&mut self.bubbles, id, &as_written(&shown), cx);
         let font = StyleRefinement::default()
             .font_family(theme::FONT)
@@ -571,9 +584,10 @@ impl ChatView {
             .justify_end()
             .child(
                 v_flex()
+                    .w(wide)
                     .min_w_0()
-                    .max_w(BUBBLE_WIDTH)
-                    .px(px(14.))
+                    .max_w_full()
+                    .px(BUBBLE_PAD)
                     .py(theme::SM)
                     .gap(theme::XS)
                     .rounded(theme::RADIUS_CARD)
@@ -1132,6 +1146,36 @@ fn has_scheme(address: &str) -> bool {
         scheme.starts_with(|c: char| c.is_ascii_alphabetic())
             && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
     })
+}
+
+/// How wide the box of what a person wrote is: as wide as its longest line, or the whole
+/// [`BUBBLE_WIDTH`] when that has no room for the line.
+///
+/// The width is said, never found by asking the text for its size: a text view breaks its lines in
+/// the room it is given, says how wide they became, and breaks them once more when it gets exactly
+/// that. A word then stood outside the box, or alone in a line of its own. `tests/words_in_box.rs`
+/// proves it with the fonts of the Mac.
+pub fn bubble_width(text: &str, size: Pixels, shaper: &gpui::WindowTextSystem) -> Pixels {
+    let beside = (BUBBLE_PAD + BUBBLE_LINE) * 2.;
+    let mut longest = px(0.);
+    for line in text.lines() {
+        // Nobody writes this many letters into the room: it need not be shaped.
+        if line.chars().count() > 400 {
+            return BUBBLE_WIDTH;
+        }
+        let run = gpui::TextRun {
+            len: line.len(),
+            font: gpui::font(theme::FONT),
+            color: gpui::black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        longest = longest.max(shaper.layout_line(line, size, &[run], None).width);
+    }
+    // The next whole point and one more: the box is laid out in whole points.
+    let longest = longest.ceil() + px(1.);
+    (longest + beside).min(BUBBLE_WIDTH)
 }
 
 /// `text` in markdown that shows it as it was written: one block of code. Its fence is longer than

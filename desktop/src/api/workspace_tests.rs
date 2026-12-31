@@ -55,6 +55,87 @@ fn every_key_of_the_contract_reaches_a_field() {
     whole::<Changes>("diff");
 }
 
+/// A workspace with every key about agents that work at a member, as the contract has them.
+fn guests() -> Value {
+    json!({
+        "id": "w_1",
+        "needs": 1,
+        "core": {
+            "open": null,
+            "asks": [{ "member": "d09b", "name": "Tomo" }],
+            "works": [{ "id": "k_1", "member": "d09b", "name": "Tomo", "agent": "tomo-agent", "branch": "b_1",
+                        "repos": ["r_web"], "since": "2026-12-31T10:00:00Z", "files": 3, "write": true }],
+        },
+        "repos": [
+            { "id": "r_web", "name": "web", "elsewhere": null },
+            { "id": "r_api", "name": "api", "elsewhere": { "member": "81c4", "name": "Saraa", "state": "open" } },
+        ],
+        "branches": [{ "id": "b_1", "name": "fix-login", "repos": [{ "repo": "r_web", "guests": [
+            { "member": "d09b", "name": "Tomo", "agent": "tomo-agent", "on": "5a11", "on_name": "Bat",
+              "state": "working", "files": 3, "worktree": "/Users/bat/.argus/worktrees/web-1/fix-login-tomo-agent" },
+        ] }] }],
+        "lost": { "since": "2026-12-31T10:00:00Z", "looks_for": [{ "name": "Saraa", "address": "192.168.1.20" }],
+                  "admin": false },
+    })
+}
+
+#[test]
+fn every_key_about_agents_at_a_member_reaches_a_field() {
+    let sent = guests();
+    let read: Workspace = from_value(&sent);
+    let mut found = Vec::new();
+    lost(&sent, &serde_json::to_value(&read).unwrap(), "workspace", &mut found);
+    assert!(found.is_empty(), "not read: {found:#?}");
+    let core = read.core.as_ref().unwrap();
+    assert_eq!((core.open, core.asks[0].name.as_str()), (None, "Tomo"), "not decided");
+    assert_eq!((core.works[0].files, core.works[0].branch.as_deref()), (3, Some("b_1")));
+    assert_eq!(read.repos[0].elsewhere, None);
+    assert_eq!(read.repos[1].elsewhere.as_ref().unwrap().state, elsewhere::OPEN);
+    let decided: Workspace = from_value(&json!({ "core": { "open": false, "asks": [], "works": [] } }));
+    assert_eq!(
+        decided.core.unwrap().open,
+        Some(false),
+        "a no is not the same as no answer"
+    );
+}
+
+#[test]
+fn an_engine_that_knows_no_agents_at_a_member_says_nothing_of_them() {
+    fn without(value: &mut Value, keys: &[&str]) {
+        match value {
+            Value::Object(all) => {
+                all.retain(|key, _| !keys.contains(&key.as_str()));
+                all.values_mut().for_each(|value| without(value, keys));
+            }
+            Value::Array(all) => all.iter_mut().for_each(|value| without(value, keys)),
+            _ => {}
+        }
+    }
+    let mut before = sample("workspace");
+    without(&mut before, &["core", "lost", "elsewhere", "guests"]);
+    let read: Workspace = from_value(&before);
+    assert!(read.core.is_none() && read.lost.is_none());
+    assert!(read.repos.iter().all(|repo| repo.elsewhere.is_none()));
+    let mut repos = read.branches.iter().flat_map(|branch| &branch.repos);
+    assert!(repos.all(|repo| repo.guests.is_empty()));
+}
+
+#[test]
+fn the_calls_about_agents_at_a_member_follow_the_contract() {
+    assert_eq!(core_path("w_1"), "team/workspaces/w_1/core");
+    assert_eq!(core_stop_path("w_1"), "team/workspaces/w_1/core/stop");
+    assert_eq!(core_body(false), json!({ "open": false }));
+    assert_eq!(core_stop_body("k_1"), json!({ "id": "k_1" }));
+    assert_eq!(
+        repo_body("r_1", &Whose::Guest("d09b".into())),
+        json!({ "repo": "r_1", "whose": "guest:d09b" })
+    );
+    assert_eq!(
+        add_repo_body("p1", None, Some(true)),
+        json!({ "project_id": "p1", "open": true })
+    );
+}
+
 #[test]
 fn a_workspace_says_who_works_on_what_and_what_waits() {
     let workspace: Workspace = from_value(&sample("workspace"));
@@ -187,9 +268,9 @@ fn whose_changes_are_read_is_named_and_read_back() {
 
 #[test]
 fn bodies_follow_the_contract() {
-    assert_eq!(add_repo_body("p1", None), json!({ "project_id": "p1" }));
+    assert_eq!(add_repo_body("p1", None, None), json!({ "project_id": "p1" }));
     assert_eq!(
-        add_repo_body("p1", Some("web")),
+        add_repo_body("p1", Some("web"), None),
         json!({ "project_id": "p1", "name": "web" })
     );
     assert_eq!(connect_body(Some("p1")), json!({ "project_id": "p1" }));
@@ -204,8 +285,11 @@ fn bodies_follow_the_contract() {
         new_branch_body("fix-login", &repos, &from),
         json!({ "name": "fix-login", "repos": ["r_1"], "from": { "r_1": "feat/x" } })
     );
-    assert_eq!(repo_body("r_1", false), json!({ "repo": "r_1" }));
-    assert_eq!(repo_body("r_1", true), json!({ "repo": "r_1", "agent": true }));
+    assert_eq!(repo_body("r_1", &Whose::Mine), json!({ "repo": "r_1" }));
+    assert_eq!(
+        repo_body("r_1", &Whose::MyAgent),
+        json!({ "repo": "r_1", "agent": true })
+    );
     assert_eq!(settle_body("r_1", "done", &[]), json!({ "repo": "r_1", "do": "done" }));
     assert_eq!(
         settle_body("r_1", "done", &["a.png".into()]),

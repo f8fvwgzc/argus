@@ -446,11 +446,39 @@ fn a_run_that_ended_says_what_came_of_it() {
         say(&turn("stopped", 3_900, 0, Some("b_1"))),
         "was stopped in #fix-login after 1 h 5 min"
     );
+    // Who pressed Stop knows it. That somebody else did, or that the connection was lost, is said.
+    let stopped = |why: &str| Turn {
+        why: Some(why.into()),
+        ..turn("stopped", 3, 0, Some("b_1"))
+    };
+    assert_eq!(say(&stopped("You stopped it.")), "was stopped in #fix-login after 3 s");
+    assert_eq!(
+        say(&stopped("Bat stopped it on that computer.")),
+        "was stopped in #fix-login after 3 s · Bat stopped it on that computer. It does not start again by itself."
+    );
+    assert_eq!(
+        say(&stopped("The connection to Bat's computer was lost")),
+        "was stopped in #fix-login after 3 s · The connection to Bat's computer was lost. It does not start again by \
+         itself."
+    );
     let failed = Turn {
         why: Some("Codex is not signed in.".into()),
         ..turn("failed", 2, 0, None)
     };
     assert_eq!(say(&failed), "could not finish: Codex is not signed in.");
+    // Nobody asked for it, so it answers nobody.
+    let left = Turn {
+        kind: "settle".into(),
+        asked_by: Vec::new(),
+        why: Some("web: src/cart.rs still has the marks of a conflict, so nothing was sent.".into()),
+        ..turn("answered", 9, 0, Some("b_1"))
+    };
+    assert_eq!(
+        say(&left),
+        "fixed no conflict in #fix-login: web: src/cart.rs still has the marks of a conflict, so nothing was sent."
+    );
+    let silent = Turn { why: None, ..left };
+    assert_eq!(say(&silent), "fixed no conflict in #fix-login · 9 s");
     let no_pull = Turn {
         why: Some("web: the GitHub CLI is not signed in".into()),
         ..turn("worked", 260, 3, Some("b_1"))
@@ -476,4 +504,62 @@ fn a_run_that_ended_says_what_came_of_it() {
         say(&not_needed),
         "fixed no conflict in #fix-login: the changes fit together now"
     );
+}
+
+/// web is on the computer of Tomo, in this state.
+fn at_tomo(state: &str, members: Vec<Member>) -> Workspace {
+    let mut shop = shop(members);
+    shop.repos.truncate(1);
+    shop.repos[0].elsewhere = Some(crate::api::workspace::Elsewhere {
+        member: "tomo".into(),
+        name: "Tomo".into(),
+        state: state.into(),
+    });
+    shop
+}
+
+#[test]
+fn what_a_level_means_names_the_computer_that_has_the_code() {
+    for (at, (.., text)) in LEVELS.iter().enumerate() {
+        assert_eq!(level_text(at, None), *text, "with the code here nothing changes");
+    }
+    assert_eq!(level_text(0, Some("Tomo")), LEVELS[0].2, "off is off");
+    for at in 1..LEVELS.len() {
+        let text = level_text(at, Some("Tomo"));
+        assert!(text.contains("on Tomo's computer"), "{text}");
+    }
+}
+
+#[test]
+fn an_agent_that_waits_for_another_computer_says_for_what() {
+    let said = |id: &str, name: &str, code: &str, state: &str| {
+        let mut one = member(id, name, "changes", "not_ready");
+        one.agent.as_mut().unwrap().why = Some(code.into());
+        let shop = at_tomo(state, vec![one.clone()]);
+        let posts = [post(1, 2, ("saraa", "person"), &[id], &[])];
+        let line = statuses(&shop, &posts, NOW, &utc).remove(0).text;
+        (line, beside_name(&one, &shop, NOW, &utc).unwrap().1)
+    };
+    // The own one: who has to do something, and there is no button to look for.
+    assert_eq!(
+        said("bat", "Bat", "core_closed", "closed").0,
+        "Your agent waits. Tomo has not allowed members' agents on that computer yet."
+    );
+    assert_eq!(
+        said("bat", "Bat", "core_away", "away").0,
+        "Your agent waits. Tomo's computer is not online. Your agent starts when it is back."
+    );
+    assert_eq!(
+        said("bat", "Bat", "program", "open").0,
+        "Your agent cannot run now. The button over the chat says why."
+    );
+    // That of somebody else, in the chat and beside the name.
+    assert_eq!(
+        said("saraa", "Saraa", "core_closed", "closed"),
+        (
+            "Saraa's agent waits to be allowed on the computer that has the code.".into(),
+            "agent waits to be allowed".into()
+        )
+    );
+    assert_eq!(said("saraa", "Saraa", "program", "open").1, "agent cannot run now");
 }

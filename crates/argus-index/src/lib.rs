@@ -52,6 +52,7 @@ pub use withheld::{withhold, withhold_source, ABOUT_NOT_SHOWN, NOT_SHOWN};
 
 use anyhow::{anyhow, Context, Result};
 use argus_core::inside::read_inside;
+use argus_core::secrets::leads_to_secret;
 use argus_core::{content_hash, lang, ParsedFile};
 use rayon::prelude::*;
 use role::Role;
@@ -207,7 +208,8 @@ fn is_dependency_or_generated(rel: &str, lang: &str, bytes: u64) -> bool {
 /// A page that is a link to another page of the root is not given: many projects
 /// have a `CLAUDE.md` that is their `AGENTS.md`, and its text is there already. Of
 /// several links to a page that is not there itself, the first one is.
-/// A link to code is given: the same file is another module in another folder.
+/// A link to code is given: the same file is another module in another folder. One to a file
+/// that is likely to hold passwords or keys is not.
 pub fn scan(root: &Path, service_depth: usize) -> Result<Vec<ScannedFile>> {
     Ok(scan_telling(root, service_depth)?.files)
 }
@@ -227,6 +229,10 @@ pub fn scan_telling(root: &Path, service_depth: usize) -> Result<Scan> {
         let rel = below_root(&path)?;
         let Some(lang) = lang_of(&rel) else { continue };
         if is_generated(&rel) || is_dependency_or_generated(&rel, lang, bytes) {
+            continue;
+        }
+        // Its text would be read as what the name of the link says, and be shown.
+        if is_link && leads_to_secret(&root, &path) {
             continue;
         }
         let service = match (service_depth, rel.split_once('/')) {

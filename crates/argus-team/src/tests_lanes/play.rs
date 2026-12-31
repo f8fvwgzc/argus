@@ -13,8 +13,8 @@ mod people;
 
 use crate::lanes::world::{refs_of, Brought, Cache, Folder, GitWorld, Outside};
 use crate::rule::{
-    self, short, Change, CopyNow, Fetched, Forward, Joined, Keeper, Memory, Other, Place, Refs, Row, View, Waits,
-    Whose, World,
+    self, short, Change, CopyNow, Fetched, Forward, Guest, Joined, Keeper, Memory, Other, Place, Refs, Row, View,
+    Waits, Whose, World,
 };
 use anyhow::Result;
 use argus_projects::bundle::lane_bundle;
@@ -407,6 +407,8 @@ pub(super) struct Play {
     words: u64,
     /// The agent and the person each have a copy of their own.
     two: bool,
+    /// The copies of the agents of other members, on every computer.
+    guests: Vec<Whose>,
     pub counts: Counts,
     story: Vec<String>,
     tells: bool,
@@ -480,6 +482,7 @@ impl Play {
             files: 0,
             words: 0,
             two: false,
+            guests: Vec::new(),
             counts: Counts::default(),
             story: Vec::new(),
             tells: false,
@@ -947,6 +950,7 @@ impl Play {
                 copy: rec.copy.clone()?,
                 settle: rec.settle.as_ref().map(|settling| settling.merged.clone()),
                 cut: false,
+                gave_up: false,
             })
         });
         let folders = folders.collect();
@@ -1308,7 +1312,7 @@ impl Play {
         if !self.machines[i].takes_part() {
             return;
         }
-        for whose in [Whose::Own, Whose::Agent] {
+        for whose in self.all_copies(i) {
             let Some(copy) = self.copy(i, whose).filter(|_| !self.settles(i, whose)) else {
                 continue;
             };
@@ -1340,7 +1344,7 @@ impl Drop for Play {
 }
 
 /// Play the cases `first..first + many` on several threads. What each one counted.
-fn play_cases(first: u64, many: u64) -> Vec<Counts> {
+fn play_cases(first: u64, many: u64, guests: bool) -> Vec<Counts> {
     let next = AtomicU64::new(first);
     let (all, failed) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
     let one = || loop {
@@ -1350,6 +1354,10 @@ fn play_cases(first: u64, many: u64) -> Vec<Counts> {
         }
         let dir = tempfile::tempdir().unwrap();
         let mut play = Play::random(dir.path(), case);
+        if guests {
+            let id = |n: u64| Guest::of(&format!("{n:016x}")).unwrap();
+            play.guests = (1..=1 + case % 2).map(|n| Whose::Guest(id(n))).collect();
+        }
         match catch_unwind(AssertUnwindSafe(|| play.whole())) {
             Ok(()) => all.lock().unwrap().push(play.counts.clone()),
             Err(_) => {
@@ -1370,13 +1378,27 @@ fn play_cases(first: u64, many: u64) -> Vec<Counts> {
     all.into_inner().unwrap()
 }
 
+/// As many as the environment says, or [`FEW`].
+fn cases(guests: bool) -> Vec<Counts> {
+    let number = |name: &str| std::env::var(name).ok().and_then(|n| n.parse::<u64>().ok());
+    match number("ARGUS_LANE_CASE") {
+        Some(case) => play_cases(case, 1, guests),
+        None => play_cases(1, number("ARGUS_LANE_CASES").unwrap_or(FEW), guests),
+    }
+}
+
+#[test]
+fn nothing_is_lost_where_the_agents_of_others_work_too() {
+    let counts = cases(true);
+    if counts.len() >= 50 {
+        assert!(counts.iter().map(|c| c.merges).sum::<u32>() > 50);
+        assert!(counts.iter().map(|c| c.settled).sum::<u32>() > 5);
+    }
+}
+
 #[test]
 fn workspaces_lose_nothing_and_come_together() {
-    let number = |name: &str| std::env::var(name).ok().and_then(|n| n.parse::<u64>().ok());
-    let counts = match number("ARGUS_LANE_CASE") {
-        Some(case) => play_cases(case, 1),
-        None => play_cases(1, number("ARGUS_LANE_CASES").unwrap_or(FEW)),
-    };
+    let counts = cases(false);
     let sum = |of: fn(&Counts) -> u32| counts.iter().map(of).sum::<u32>();
     println!(
         "{} cases: {} passes, {} commits, {} merges, {} conflicts named, {} settled, {} times taken over, {} kills",

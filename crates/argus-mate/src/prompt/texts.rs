@@ -15,6 +15,8 @@ Answer the posts marked `>>` in the block below, all in one message. For several
 - Write in the language of the posts, at most 1,200 characters, without greeting and thanks.
 - Leave out keys, passwords, personal data and the values in files that hold them.
 
+{others}
+
 {level}
 
 {ask}
@@ -26,6 +28,8 @@ pub(super) const TALK_NEXT: &str = "\
 Argus workspace turn: answer.
 
 The chat has new posts since your last turn here. Answer those marked `>>` in the block below, all in one message, by the rules of your first turn. This run is read-only. The code can have changed since you read it: look again at what your answer rests on.
+
+{others}
 
 {level}
 
@@ -42,6 +46,8 @@ You are `{me}`, the coding agent of {user}, whose team shares one chat. This tur
 - Add the tests the work needs and run those of what you touched. There is no network: name a missing package and check what works without it.
 - Leave your changes uncommitted, and branches, stash and remotes as they are. Argus commits when your turn ends and sends it to the team.
 
+{others}
+
 Your last message is posted in the chat, and nothing else you write is read. Its first line, at most 70 characters, says what changed and becomes the commit's title. Then: what others need to use it (names, fields, addresses), the tests you ran with their result, what is open. At most 1,200 characters, in the language of the posts, files as repository, path and line, no keys or passwords.
 
 {pull}
@@ -57,6 +63,8 @@ Argus workspace turn: work.
 Go on in the branch marked `*` in the block below, by the rules of your first work turn. The task is what the posts marked `>>` ask for. When they only ask something, answer it and change nothing. You may write in the folders marked `write`.
 {moved}
 {cut}
+
+{others}
 
 {pull}
 
@@ -84,11 +92,73 @@ pub(super) const ANSWERS: &str = "\
 pub(super) const MAY_WORK: &str = "\
 {user} also lets you change code in the branches of this workspace. When a marked post asks for a change and the task is clear, end with this line:
 Work on: #<branch> in <repository>, <repository>
-Argus makes the branch when it is new and lets you write there at once. Take a branch of the block when the task belongs to it; a new name has small letters, digits and `-`. When several agents are asked, say who does which part.";
+Argus makes the branch when it is new and lets you write there at once. Take a branch of the block when the task belongs to it; a new name has small letters, digits and `-`.";
+
+/// What a turn is told in the place of a sentence above, when the code is on the computer of
+/// another member and this one has none of it: first the sentence for a turn here, then the
+/// one for a turn there.
+pub(super) const THERE: &[(&str, &str)] = &[
+    (
+        "Look the answer up in the code. The block lists the folders you may read, each with its branch and state. This run is read-only.",
+        "Look the answer up in the code. It is on another member's computer and your own folder is empty: only the tools of `team_code` and `local_graph` reach the repositories that the block lists. You can change and run nothing there.",
+    ),
+    (
+        "Say what you did not find or check, and when the answer rests on a folder that is behind or has uncommitted changes.",
+        "Say what you did not find or check. You see what is committed, and nothing else of that computer.",
+    ),
+    (
+        "Write in the folders marked `write`: Argus made them for this branch. The others are for reading.",
+        "The code is on another member's computer and your own folder is empty: only the tools of `team_code` and `local_graph` reach it. Change it with `write_file` and `edit_file`, in the repositories marked `write`.",
+    ),
+    (
+        "Add the tests the work needs and run those of what you touched. There is no network: name a missing package and check what works without it.",
+        "Add the tests the work needs. You can run nothing there: say which tests should run, or ask an agent that has the repository, such as `@<name>-agent run the tests of src/auth.ts`.",
+    ),
+    (
+        "Leave your changes uncommitted, and branches, stash and remotes as they are. Argus commits when your turn ends and sends it to the team.",
+        "Argus commits your changes there when your turn ends and sends them to the team.",
+    ),
+    ("the tests you ran with their result, what is open", "the tests that should run, what is open"),
+    (
+        "You may write in the folders marked `write`.",
+        "You may write in the repositories marked `write`, only with the tools of `team_code`.",
+    ),
+    (
+        "Argus began the merge in the folders marked `write`.",
+        "Argus began the merge on another member's computer and your own folder is empty: only the tools of `team_code` and `local_graph` reach the files.",
+    ),
+    (
+        "Run the tests of these files. There is no network.",
+        "You can run nothing there: say which tests should run.",
+    ),
+    (
+        "Leave everything uncommitted and leave branches, stash and remotes as they are. Argus checks",
+        "Argus checks",
+    ),
+    ("the tests with their result, what is open", "the tests that should run, what is open"),
+    ("before you build on them, and run the tests again.", "before you build on them."),
+    (
+        "Its changes are still in the folder and not committed: keep",
+        "Its changes are still there and not committed, `show_changes` lists them: keep",
+    ),
+];
+
+/// `{others}`: the post asks more agents than this one. They all start at the same time, so a
+/// change is split by a rule that each can follow alone.
+pub(super) const OTHERS: &str = "\
+A marked post asks {count} agents, you among them. All started at the same time and cannot read each other yet: do not wait for them.
+- What it asks of one agent by name, only that agent does.
+- What it asks of all, each answers from what it finds itself.
+- One change for all: split it into {count} parts in the order of the work, do part {place} and say which part that is. When it is too small to split, part 1 is all of it, and the others say so in one line.";
 
 /// `{pull}`, when a person opens the pull requests.
 pub(super) const NO_PULL: &str = "\
 Pull requests are opened by a person here: say when the branch is ready for one.";
+
+/// `{pull}`, when the repository is at another member: a pull request belongs to the account
+/// of whoever has it.
+pub(super) const PULL_THERE: &str = "\
+A pull request is opened by a person who has the repository: say when the branch is ready for one.";
 
 /// `{pull}`, when the agent may ask for one.
 pub(super) const MAY_PULL: &str = "\

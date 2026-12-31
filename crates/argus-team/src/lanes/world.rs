@@ -88,6 +88,8 @@ pub(crate) struct Folder {
     /// A turn is going on there, or did not end well: also what the agent committed by itself
     /// stays here.
     pub cut: bool,
+    /// The agent of a guest does not settle its conflict any more.
+    pub gave_up: bool,
 }
 
 pub(crate) struct GitWorld<'a, O> {

@@ -7,11 +7,11 @@
 use super::copies::{Key, Use, Uses};
 use super::pulls::Job;
 use super::world::{refs_of, Brought, Cache, Folder, GitWorld, Outside};
-use super::{sentence, wire_keeper, wire_stuck, CopyAt, Now};
+use super::{sentence, wire_keeper, wire_stuck, CopyAt, Now, OfGuest, RepoHere, Settler, Whom, TRIES};
 use crate::host::Host;
-use crate::proto::WireHead;
+use crate::proto::{WireHead, WireStuck};
 use crate::records::Refs;
-use crate::rule::{self, Id, Keeper, Memory, View, Waits, Whose};
+use crate::rule::{self, Keeper, Memory, View, Waits, Whose};
 use crate::streams::Coming;
 use crate::team::{complain, complain_of, Inner, Space};
 use crate::Fingerprint;
@@ -498,7 +498,7 @@ impl Inner {
         };
         let refs = input.refs.clone();
         let passed = rule::pass(&input.view, refs, &mut run.memory, &mut world, self.waits());
-        let mut at = [None, None];
+        let mut copies: BTreeMap<Whose, CopyAt> = BTreeMap::new();
         for folder in &world.folders {
             let Some(head) = world.heads.get(&folder.copy.branch).cloned() else {
                 continue;
@@ -507,12 +507,21 @@ impl Inner {
             let has = |line: &str| world.cache.contains(&project.root, line, &head).unwrap_or(false);
             let in_line = line.is_some_and(has);
             let stays = line.and_then(|line| run.memory.stays(folder.whose, &head, line));
-            at[folder.whose as usize] = Some(CopyAt {
+            let at = CopyAt {
                 stays: stays.map(str::to_string),
                 in_line,
                 head,
-            });
+            };
+            copies.insert(folder.whose, at);
         }
+        let of_guests = of_guests(
+            project,
+            &input.view.me,
+            &passed.refs,
+            &world.folders,
+            &copies,
+            world.cache,
+        );
         let made_at = passed
             .refs
             .line
@@ -535,7 +544,10 @@ impl Inner {
             ))
         });
         let keeps = passed.keeper.keeper.as_deref() == Some(input.view.me.as_str());
-        let [own, agent] = at;
+        let told = of_guests.iter().map(|of| {
+            let id = if of.gave_up { "" } else { of.guest.id() };
+            (of.commit.clone(), id.to_string())
+        });
         let now = Now {
             row: WireHead {
                 lid: lid.to_string(),
@@ -545,11 +557,13 @@ impl Inner {
                 stuck: Vec::new(),
                 files,
                 ahead,
+                guests: told.collect(),
             },
             behind,
             at: made_at,
-            own,
-            agent,
+            copies,
+            of_guests,
+            waits: BTreeMap::new(),
             trouble,
         };
         self.passed(host, mover, lid, now, &passed.row.stuck, keeps);
@@ -606,9 +620,12 @@ impl Inner {
         if space.project_of(rid).is_none() || !space.lanes.all.contains_key(lid) {
             return;
         }
-        now.row.stuck = stuck.iter().map(|stuck| wire_stuck(space, rid, lid, stuck)).collect();
         let key = (rid.to_string(), lid.to_string());
-        let old = space.lanes.now.insert(key, now.clone());
+        let old = space.lanes.now.insert(key.clone(), now.clone());
+        // Whose conflict it is stands in what was just written down.
+        now.row.stuck = stuck.iter().map(|stuck| wire_stuck(space, rid, lid, stuck)).collect();
+        now.waits = waits_of(space, rid, lid, &now.row.stuck);
+        space.lanes.now.insert(key, now.clone());
         if old.as_ref().is_none_or(|old| old.row != now.row) && space.takes_part() {
             for msg in space.heads_msg_of(rid, vec![now.row.clone()]) {
                 self.broadcast_known(space, &msg);
@@ -626,22 +643,18 @@ impl Inner {
         let Some(old) = old.filter(|_| keeps) else {
             return;
         };
-        let named = |now: &Now| -> BTreeMap<Id, (u32, bool)> {
-            let stuck = now.row.stuck.iter().filter(|stuck| stuck.why.is_none());
-            stuck
-                .map(|stuck| (stuck.member.clone(), (stuck.files.len() as u32, stuck.agent)))
-                .collect()
-        };
-        let (before, after) = (named(&old), named(&now));
-        let members: BTreeSet<&Id> = before.keys().chain(after.keys()).collect();
-        for id in members {
-            let what = match (before.get(id), after.get(id)) {
+        let members: BTreeSet<&Whom> = old.waits.keys().chain(now.waits.keys()).collect();
+        for whom in members {
+            let (id, guest) = whom;
+            let what = match (old.waits.get(whom), now.waits.get(whom)) {
                 (None, Some((files, agent))) => Refs {
                     files: Some(*files),
-                    member: space.member_of(id).map(|member| member.hex()),
+                    member: guest.or_else(|| space.member_of(id)).map(|member| member.hex()),
                     what: Some(if *agent { "agent" } else { "person" }.to_string()),
                     ..Refs::default()
                 },
+                // The agent of the guest gave it up, and it is still there.
+                (Some(_), None) if guest.is_some() && now.waits.contains_key(&(id.clone(), None)) => continue,
                 (Some(_), None) => Refs {
                     what: Some("settled".to_string()),
                     ..Refs::default()
@@ -661,6 +674,49 @@ impl Inner {
         let known = self.known().project(id).cloned();
         known.map_or_else(|| Inner::project(host, id), Ok)
     }
+}
+
+/// For each conflict who has to settle it, how many files it is in, and whether an agent does it.
+fn waits_of(space: &Space, rid: &str, lid: &str, stuck: &[WireStuck]) -> BTreeMap<Whom, (u32, bool)> {
+    let one = |stuck: &WireStuck| {
+        let member = space.member_of(&stuck.member);
+        let settler = member.map(|member| space.settler(rid, lid, &member, &stuck.commit));
+        let guest = match settler {
+            Some(Settler::Guest(guest)) => Some(guest),
+            Some(Settler::Itself | Settler::Person) | None => None,
+        };
+        ((stuck.member.clone(), guest), (stuck.files.len() as u32, stuck.agent))
+    };
+    stuck.iter().filter(|stuck| stuck.why.is_none()).map(one).collect()
+}
+
+/// The commits of `me` that wait to be taken into the line and that came from the copy of a guest.
+fn of_guests(
+    project: &ProjectInfo,
+    me: &str,
+    refs: &rule::Refs,
+    folders: &[Folder],
+    copies: &BTreeMap<Whose, CopyAt>,
+    cache: &mut Cache,
+) -> Vec<OfGuest> {
+    let mut out = Vec::new();
+    for (_, commit) in refs.open.iter().filter(|(member, _)| member == rule::short(me)) {
+        for folder in folders {
+            let (Some(guest), Some(at)) = (folder.whose.guest(), copies.get(&folder.whose)) else {
+                continue;
+            };
+            // Also while it settles the conflict: the commit with the marks has it.
+            if !at.in_line && cache.contains(&project.root, &at.head, commit).unwrap_or(false) {
+                out.push(OfGuest {
+                    commit: commit.clone(),
+                    guest,
+                    gave_up: folder.gave_up,
+                });
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Commits of the line that the pull request does not have.
@@ -695,14 +751,14 @@ fn tasks_of(space: &Space, rid: &str, merges: bool, now: i64) -> Vec<Task> {
             continue;
         };
         let mut folders = Vec::new();
-        for whose in [Whose::Own, Whose::Agent] {
-            let rec = lane.here.repos.get(rid).and_then(|here| here.copy(whose));
-            folders.extend(rec.map(|rec| Folder {
+        for (whose, rec) in lane.here.repos.get(rid).into_iter().flat_map(RepoHere::copies) {
+            folders.push(Folder {
                 whose,
                 copy: rec.copy(),
                 settle: rec.settle.as_ref().map(|settle| settle.merged.clone()),
                 cut: rec.turn,
-            }));
+                gave_up: rec.tries >= TRIES,
+            });
         }
         let pull = space.lane_repo(rid, lid).and_then(|repo| repo.p.as_ref());
         tasks.push(Task {

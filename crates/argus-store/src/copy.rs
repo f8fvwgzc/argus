@@ -7,7 +7,7 @@ use crate::{log, meta, GraphStore, LadybugStore};
 use anyhow::{bail, Context, Result};
 use lbug::Connection;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Write the code of the graph at `from` to a new database at `to`. Nobody else
 /// may use the first one meanwhile, and its log must be written back.
@@ -35,9 +35,12 @@ pub(crate) fn copy_file(from: &Path, to: &Path) -> Result<Draft> {
         // Without copying a byte, where the disk can do that.
         copy.arg("-c");
     }
-    let done = copy
-        .args([from, &draft.file()])
-        .output()
+    copy.args([from, &draft.file()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let done = argus_core::process::spawn(&mut copy)
+        .and_then(|copy| copy.wait_with_output())
         .context("cannot start /bin/cp")?;
     if !done.status.success() {
         bail!(

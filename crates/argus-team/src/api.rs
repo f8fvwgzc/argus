@@ -12,7 +12,7 @@ use crate::host::Host;
 use crate::pair::JoinRequest;
 use crate::proto::KNOWS;
 use crate::records::{post_name, MemberRec, PostRec, Rows, SharedRec};
-use crate::team::{Inner, Space, State, Team, ADMIN, MEMBERS_MAX, PARTICIPANT, VIEWER};
+use crate::team::{Inner, LinkPlace, Space, State, Team, ADMIN, MEMBERS_MAX, PARTICIPANT, VIEWER};
 use crate::text::{clean_line, rfc3339, unix_of, NAME_CHARS};
 use crate::Fingerprint;
 use anyhow::{anyhow, bail, Result};
@@ -48,7 +48,11 @@ impl Team {
     pub fn status(&self) -> Value {
         let (on, joins, needs, named) = {
             let st = self.inner.state();
-            let needs: usize = st.spaces.values().map(|space| space.lane_counts().1).sum();
+            let needs: usize = st
+                .spaces
+                .values()
+                .map(|space| space.lane_counts().1 + space.core_needs())
+                .sum();
             let named = st.spaces.values().filter(|space| space.agents.named_seq > 0);
             let named: serde_json::Map<String, Value> = named
                 .map(|space| (space.id().to_string(), json!(space.agents.named_seq)))
@@ -91,6 +95,9 @@ impl Team {
                 };
                 let your_name = body.get("your_name").and_then(Value::as_str);
                 let id = inner.create(h, &ids, text(body, "name")?, your_name)?;
+                if let Some(open) = body.get("open").and_then(Value::as_bool) {
+                    inner.open_here(host, &id, open)?;
+                }
                 Ok(json!({ "workspace": inner.workspace_json(h, &id)? }))
             }
             ("GET", ["workspaces", id]) => inner.workspace_json(h, id),
@@ -130,6 +137,10 @@ impl Team {
             }
             ("POST", ["joins", id]) => {
                 inner.decide(h, id, call.body)?;
+                ok()
+            }
+            ("POST", ["joining", id, "stop"]) => {
+                inner.stop_join(id);
                 ok()
             }
             ("POST", ["workspaces", id, "members", member]) => {
@@ -202,6 +213,10 @@ impl Team {
             (_, ["workspaces", id, "repos", rest @ ..]) => {
                 space_mut(&mut inner.state(), id)?;
                 inner.repo_call(host, id, rest, call).unwrap_or_else(no_call)
+            }
+            (_, ["workspaces", id, "core", rest @ ..]) => {
+                space_mut(&mut inner.state(), id)?;
+                inner.core_call(host, id, rest, call).unwrap_or_else(no_call)
             }
             (_, ["workspaces", id, "branches", rest @ ..]) => {
                 space_mut(&mut inner.state(), id)?;
@@ -402,14 +417,19 @@ impl Inner {
         let status = self.link.status();
         // A socket on an address this computer no longer has hears nobody: that is not
         // listening, and the page says why.
-        let gone = st.config.address.filter(|_| self.address_gone(&st.config));
-        let listening = status.listening && gone.is_none();
-        let error = match gone {
-            Some(ip) => Some(format!(
-                "This computer no longer has the address {ip}. The link listens again when the address is back. \
-                 On another network, choose that network's address."
-            )),
-            None => status.error.clone(),
+        let place = self.link_place(&st.config);
+        let listening = status.listening && matches!(place, LinkPlace::Here);
+        let was = st.config.address.map(|ip| ip.to_string());
+        let (error, moved) = match (&place, &was) {
+            (LinkPlace::Gone(now), Some(was)) => (
+                Some(format!(
+                    "This computer no longer has the address {was}. The link listens again when the address is back. \
+                     On another network, choose that network's address."
+                )),
+                // Only a person says yes to a network. Without any there is nothing to choose.
+                (!now.is_empty()).then(|| json!({ "was": was, "now": now })),
+            ),
+            _ => (status.error.clone(), None),
         };
         let away = self.pace.away;
         let waiting = self.waiting(&st);
@@ -433,7 +453,7 @@ impl Inner {
                     "joins": waiting.iter().filter(|request| request.workspace_id == space.id()).count(),
                     "named_seq": space.agents.named_seq,
                     // The daemon adds what it knows of the user's agent, here and in `agent`.
-                    "needs": conflicts,
+                    "needs": conflicts + space.core_needs(),
                     "agent": null,
                     "free": MEMBERS_MAX.saturating_sub(space.members.len()),
                     "members": space.members.values().filter(|m| !m.left).count(),
@@ -482,6 +502,9 @@ impl Inner {
                     "reached": join.reached,
                     "state": state,
                     "why": why,
+                    // Why the host does not answer, while the join waits for it.
+                    "hint": join.hint,
+                    "can_stop": state == "waiting",
                 })
             })
             .collect();
@@ -495,6 +518,11 @@ impl Inner {
             "fingerprint": status.fingerprint.hex(),
             "listening": listening,
             "error": error,
+            "moved": moved,
+            "warnings": self.firewall.warning().filter(|_| listening).into_iter().collect::<Vec<&str>>(),
+            "knocked": status.knocked.map(
+                |knocked| json!({ "address": knocked.address.to_string(), "at": rfc3339(unix_of(knocked.at)) })
+            ),
             "workspaces": workspaces,
             "joins": joins,
             "joining": joining,
@@ -584,6 +612,7 @@ impl Inner {
             "show_open": space.rec.show_open,
             "repos": self.repos_json(&st, space, &known),
             "branches": self.branches_json(space, &known),
+            "core": self.core_json(space),
             // The daemon puts it in: it knows the user's agent.
             "agent": null,
             "members": members,
@@ -593,6 +622,7 @@ impl Inner {
             "last_seq": space.rec.last_seq,
             "removed": space.rec.removed,
             "closed": space.rec.closed,
+            "lost": self.lost_json(space),
         }))
     }
 

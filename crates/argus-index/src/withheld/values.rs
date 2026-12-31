@@ -160,11 +160,12 @@ pub(super) fn path_of(address: &str) -> Option<usize> {
 
 /// `NAME=value`, `--option=value`: the name, and where the value starts.
 pub(super) fn assignment(text: &str) -> Option<(&str, usize)> {
-    let sign = text.find('=')?;
+    // Only what can be a name is read: this is asked at every blank of a line.
+    let sign = text.bytes().position(|b| !is_name_byte(b))?;
     let name = &text[..sign];
     let bare = name.trim_start_matches('-');
     let is_name = bare.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && bare.bytes().all(is_name_byte);
-    let value = &text[sign + 1..];
+    let value = text[sign..].strip_prefix('=')?;
     (is_name && !value.is_empty() && !value.starts_with(['=', '>', '~'])).then_some((name, sign + 1))
 }
 
@@ -399,7 +400,10 @@ pub(super) fn end_of_word(
 /// The password in what follows `://`: `shop:hunter2@db:5432/shop`, or a token that stands in the
 /// place of the name.
 pub(super) fn password_of(address: &str, variables: &[Range<usize>]) -> Option<Range<usize>> {
-    let is_known = |at: &usize| variables.iter().any(|variable| variable.contains(at));
+    let is_known = |at: &usize| {
+        let next = variables.partition_point(|variable| variable.end <= *at);
+        variables.get(next).is_some_and(|variable| variable.contains(at))
+    };
     let find = |signs: &[char], text: &str| text.match_indices(signs).map(|(at, _)| at).find(|at| !is_known(at));
     let find_last = |text: &str| text.rmatch_indices('@').map(|(at, _)| at).find(|at| !is_known(at));
     let host = find(&['/', '?', '#'], address).unwrap_or(address.len());

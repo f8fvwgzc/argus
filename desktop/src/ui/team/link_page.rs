@@ -12,9 +12,12 @@
 //!  WORKSPACES
 //!  cart-demo    shop-mono · Participant · 3 members, 2 online       [Leave]
 //!
-//!  WHAT LEAVES THIS COMPUTER      three plain lines
+//!  WHAT LEAVES THIS COMPUTER      a few plain lines
 //!  IDENTITY                       Reset identity…
 //! ```
+//!
+//! Over all of it stands what keeps the others from reaching this computer (its firewall), and,
+//! while it is in a network that was never chosen here, a button for each address it has there.
 //!
 //! The page reads `GET team` through [`TeamData`], which asks every two seconds while the page
 //! shows. Each control sends one `POST team` with the one thing it changes; what the engine
@@ -37,7 +40,7 @@ use gpui_component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use super::calls;
 use super::data::{TeamData, leave_key};
 use super::dialogs::{self, Ask};
-use super::words;
+use super::{core_words, link_words, page, words};
 use crate::api::team::{Address, LinkPatch, TeamLink, WorkspaceRow};
 use crate::api::{ApiError, OLDER_ENGINE};
 use crate::state::AppState;
@@ -66,6 +69,14 @@ pub const LEAVES: [&str; 3] = [
     "Your keys, provider settings, chats and prompts are never sent. Other changes you have not committed are sent only \
      while \"Show my open changes to members\" is on in a workspace. An answer of your agent can quote what it read.",
 ];
+/// What is said about it: what goes to the members, then what never does. With an engine that
+/// lets agents of members work here, that is among it.
+fn leaves(link: &TeamLink) -> Vec<&'static str> {
+    let [names, texts, never] = LEAVES;
+    let guests = link.knows_guests().then_some(core_words::LEAVES);
+    [names, texts].into_iter().chain(guests).chain([never]).collect()
+}
+
 /// What a new identity means.
 pub const RESET_HINT: &str =
     "A new fingerprint for this computer. It leaves every workspace. Teammates are told only while they are connected.";
@@ -648,13 +659,20 @@ impl Render for LinkPage {
                 None => loading(&p),
             };
         };
-        let leaves = LEAVES
-            .iter()
-            .map(|line| div().child(*line).into_any_element())
+        let leaves = leaves(&link)
+            .into_iter()
+            .map(|line| div().child(line).into_any_element())
             .collect();
+        let warnings = link_words::warnings(&link);
         v_flex()
             .w_full()
             .gap(theme::XL)
+            .children(page::moved_card(&self.data, &link, &p, cx))
+            .children(
+                warnings
+                    .into_iter()
+                    .map(|why| widgets::text_banner(Tone::Warn, why, &p)),
+            )
             .child(self.link_group(&link, &p, cx))
             .child(self.workspaces_group(&link, &p, cx))
             .child(group(Some("What leaves this computer"), leaves, &p))
@@ -834,6 +852,13 @@ mod tests {
         // The switch that sends more is named as the menu names it.
         assert!(LEAVES[2].contains(crate::ui::team::page::SHOW_OPEN));
         assert!(RESET_HINT.contains("leaves every workspace"));
+        // Agents of members work here only with an engine that knows it.
+        assert_eq!(leaves(&TeamLink::default()), LEAVES);
+        let guests = TeamLink {
+            warnings: Some(Vec::new()),
+            ..Default::default()
+        };
+        assert_eq!(leaves(&guests), [LEAVES[0], LEAVES[1], core_words::LEAVES, LEAVES[2]]);
     }
 
     #[test]

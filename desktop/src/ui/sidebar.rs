@@ -28,7 +28,7 @@
 //! | Projects   | Board, Conversations, Reviews | Projects, Services, Deleted folders |
 //! | Repository | Worktrees, Branches, Changes, Tables, Flame graph       | Projects (without "All"), Deleted folders |
 //! | Dashboard  | Dashboard                                               | Activity, Savings, Graph     |
-//! | Workspaces | Chat, Branches, Repositories, People: of the chosen workspace, whose name and menu are over them | Workspaces: one row each, the requests to join, "New workspace", "Join with a link" |
+//! | Workspaces | Chat, Branches, Repositories, People: of the chosen workspace, whose name and menu are over them | Workspaces: one row each, the requests to join with how each stands, "New workspace", "Join with a link" |
 //! | Settings   | none                                                    | the three groups of its pages |
 //!
 //! The project is ONE for Projects and Repository ([`Place::project`]): choosing it under one icon
@@ -44,6 +44,7 @@ use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::spinner::Spinner;
 use gpui_component::tooltip::Tooltip;
@@ -55,11 +56,11 @@ use super::projects::{fixtures, manage, service, style};
 use super::reviewer::ReviewData;
 use super::team::dialogs::{self, Ask};
 use super::team::people_page::online_words;
-use super::team::{TeamData, page as team_page, words as team_words};
+use super::team::{TeamData, core_words, link_words, page as team_page, words as team_words};
 use super::{icons, settings, widgets};
 use crate::api::OLDER_ENGINE;
 use crate::api::projects::Project;
-use crate::api::team::{self, WorkspaceRow};
+use crate::api::team::{self, Workspace, WorkspaceRow};
 use crate::cli::{DaemonAction, UpdateCheck};
 use crate::state::{AppState, Connection, Place, ProjectPart, Rail, RepoTab, Section, SettingsPage, WorkspacePart};
 use crate::theme::{self, Palette};
@@ -356,7 +357,10 @@ impl Sidebar {
                     WorkspacePart::Branches => line
                         .mark(fixes.then(|| parts::dot(p.warn).flex_none().into_any_element()))
                         .count(branches),
-                    WorkspacePart::Repositories => line.mark(quiet_mark(repo_count(row), p)),
+                    WorkspacePart::Repositories => {
+                        let there = |held: &Workspace| held.repos.iter().filter(|repo| repo.is_there()).count();
+                        line.mark(quiet_mark(repo_count(row, held.map_or(0, |held| there(held))), p))
+                    }
                     WorkspacePart::People => line.mark(quiet_mark(Some(online_words(online).to_string()), p)),
                 };
                 let tip = part_tip(part, unread, held.map_or(0, |held| held.overlaps.len()), fixes);
@@ -385,10 +389,12 @@ impl Sidebar {
         for row in &link.workspaces {
             let id = row.id.clone();
             let waits: Vec<_> = data.joins_of(&id).cloned().collect();
-            let asked = team_words::wants_to_join(&waits, waits.len() as i64);
+            let joins = team_words::wants_to_join(&waits, waits.len() as i64);
+            let agents = core_words::wants(data.core_asks_of(row), None);
+            let asked: Vec<String> = joins.into_iter().chain(agents).collect();
             let unread = data.unread(row, cx);
             // Who waits for the user comes before what was said.
-            let dot = match (asked.is_some(), unread > 0) {
+            let dot = match (!asked.is_empty(), unread > 0) {
                 (true, _) => Some(p.warn),
                 (false, true) => Some(p.accent),
                 (false, false) => None,
@@ -406,18 +412,40 @@ impl Sidebar {
             rows.push(line);
         }
         // A request of this computer: it is in no workspace yet, so the row leads to the page
-        // that says how it stands.
+        // that says all of how it stands. What it is stands here too: nobody looks for the
+        // reason behind a row that only waits.
         for joining in team_words::asked_to_join(&link.joining, &data.ended, widgets::unix_now()) {
-            let (app, tip) = (self.state.clone(), team_words::joining_line(joining).1);
-            let mark = div().flex_none().text_size(theme::LABEL).text_color(p.dim).child(
-                match joining.state == team::state::WAITING {
-                    true => "waiting",
-                    false => "not in",
-                },
-            );
+            let (app, tip) = (self.state.clone(), link_words::stands(joining).1);
+            let mark = match joining.can_stop {
+                true => {
+                    let (busy, data, id) = (data.is_busy(&joining.id), self.team.clone(), joining.id.clone());
+                    Button::new(SharedString::from(format!("sidebar-joining-stop-{id}")))
+                        .label("Stop")
+                        .ghost()
+                        .xsmall()
+                        .rounded(theme::RADIUS_BUTTON)
+                        .loading(busy)
+                        .on_click(move |_, _, cx| {
+                            // The row under it leads away.
+                            cx.stop_propagation();
+                            data.update(cx, |data, cx| data.stop_joining(&id, cx));
+                        })
+                        .into_any_element()
+                }
+                false => div()
+                    .flex_none()
+                    .text_size(theme::LABEL)
+                    .text_color(p.dim)
+                    .child(match joining.state == team::state::WAITING {
+                        true => "waiting",
+                        false => "not in",
+                    })
+                    .into_any_element(),
+            };
             let line = SidebarRow::new(icons::users(), team_words::joining_name(joining).to_string(), false)
                 .sub()
-                .mark(Some(mark.into_any_element()))
+                .mark(Some(mark))
+                .note(link_words::in_short(joining))
                 .build(SharedString::from(format!("sidebar-joining-{}", joining.id)), p)
                 .text_color(p.dim)
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
@@ -882,12 +910,13 @@ fn workspace_icon(part: WorkspacePart) -> Icon {
 }
 
 /// How many repositories a workspace has, and how many of them are connected on this computer
-/// while one is not: "3", "2 of 3".
-fn repo_count(row: &WorkspaceRow) -> Option<String> {
+/// while one is missing: "3", "2 of 3". `there`: those on the computer of a member. The agent
+/// works on them there, and none of them is missing here.
+fn repo_count(row: &WorkspaceRow, there: usize) -> Option<String> {
     let all = row.repos.len();
     match row.connected() {
         _ if all == 0 => None,
-        here if here < all => Some(format!("{here} of {all}")),
+        here if here + there < all => Some(format!("{here} of {all}")),
         _ => Some(all.to_string()),
     }
 }
@@ -926,18 +955,16 @@ fn part_tip(part: WorkspacePart, unread: usize, overlaps: usize, fixes: bool) ->
 
 /// What the row of a workspace says to somebody who points at it: its whole name with the project
 /// it is about on this computer, which tells two workspaces of one name apart, and what its dot
-/// stands for. `asked`: who wants to join.
-fn workspace_tip(row: &WorkspaceRow, project: Option<&str>, asked: Option<String>, unread: usize) -> String {
+/// stands for. `asked`: who wants to join, and whose agent wants to work on this
+/// computer.
+fn workspace_tip(row: &WorkspaceRow, project: Option<&str>, asked: Vec<String>, unread: usize) -> String {
     let name = match project.filter(|project| *project != row.name) {
         Some(project) => format!("{} · {project}", row.name),
         None => row.name.clone(),
     };
     let unread = part_tip(WorkspacePart::Chat, unread, 0, false);
-    [Some(name), asked, unread]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join("\n")
+    let lines = std::iter::once(name).chain(asked).chain(unread);
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 fn repo_icon(tab: RepoTab) -> Icon {
@@ -1239,12 +1266,15 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        assert_eq!(repo_count(&row(&[])), None, "an engine that says nothing of them");
+        assert_eq!(repo_count(&row(&[]), 0), None, "an engine that says nothing of them");
         assert_eq!(
-            repo_count(&row(&[Some("a"), Some("b"), None])).as_deref(),
+            repo_count(&row(&[Some("a"), Some("b"), None]), 0).as_deref(),
             Some("2 of 3")
         );
-        assert_eq!(repo_count(&row(&[Some("a"), Some("b")])).as_deref(), Some("2"));
+        assert_eq!(repo_count(&row(&[Some("a"), Some("b")]), 0).as_deref(), Some("2"));
+        // What is at a member is not missing here.
+        assert_eq!(repo_count(&row(&[None, None]), 2).as_deref(), Some("2"));
+        assert_eq!(repo_count(&row(&[Some("a"), None, None]), 1).as_deref(), Some("1 of 3"));
     }
 
     #[test]
@@ -1277,12 +1307,20 @@ mod tests {
             name: "cart-demo".into(),
             ..Default::default()
         };
-        assert_eq!(workspace_tip(&row, None, None, 0), "cart-demo");
-        assert_eq!(workspace_tip(&row, Some("cart-demo"), None, 0), "cart-demo");
-        assert_eq!(workspace_tip(&row, Some("shop-mono"), None, 0), "cart-demo · shop-mono");
+        assert_eq!(workspace_tip(&row, None, Vec::new(), 0), "cart-demo");
+        assert_eq!(workspace_tip(&row, Some("cart-demo"), Vec::new(), 0), "cart-demo");
         assert_eq!(
-            workspace_tip(&row, Some("shop-mono"), Some("Tomo wants to join cart-demo".into()), 2),
-            "cart-demo · shop-mono\nTomo wants to join cart-demo\n2 posts you did not read"
+            workspace_tip(&row, Some("shop-mono"), Vec::new(), 0),
+            "cart-demo · shop-mono"
+        );
+        let asked = vec![
+            "Tomo wants to join cart-demo".to_string(),
+            "Saraa's agent wants to work on this computer".to_string(),
+        ];
+        assert_eq!(
+            workspace_tip(&row, Some("shop-mono"), asked, 2),
+            "cart-demo · shop-mono\nTomo wants to join cart-demo\nSaraa's agent wants to work on this computer\n2 posts you did not \
+             read"
         );
     }
 
