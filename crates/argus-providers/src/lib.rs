@@ -30,7 +30,7 @@ pub use cli::sign_in_command;
 pub use model::{Model, ProviderId, Rule, Use, Work};
 pub use route::{Ask, Route};
 pub use secrets::{write_private, Secret};
-pub use talk::{Answer, ApiAsk, Heard, NoAnswer, Tokens};
+pub use talk::{Answer, ApiAsk, Heard, NoAnswer, Tokens, WorkAsk, WorkEnd, Worked};
 
 use anyhow::{anyhow, bail, Result};
 use argus_core::programs;

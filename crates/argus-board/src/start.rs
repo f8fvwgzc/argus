@@ -8,10 +8,10 @@ use crate::route::{route, Names};
 use crate::rows::Rows;
 use crate::run::{Refused, Slot};
 use crate::talk::Ran;
-use crate::{ask, follow, lock, move_to, project, tasks, team, Brief, BriefAsk, Call, Host, Shared};
+use crate::{ask, follow, lock, move_to, own, project, tasks, team, Brief, BriefAsk, Call, Host, Shared};
 use anyhow::{bail, Result};
 use argus_projects::{checkout, ProjectInfo};
-use argus_providers::{ApiAsk, ProviderId, Use};
+use argus_providers::{ApiAsk, ProviderId, Use, WorkAsk};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -402,7 +402,7 @@ impl Shared {
             let title = issue.tasks.get(place)?.title.clone();
             Some(Turn { place, title })
         });
-        let run = team::run_of(issue, pick.provider, turn.as_ref().map(|turn| turn.place));
+        let run = team::run_of(issue, pick.provider, mode, turn.as_ref().map(|turn| turn.place));
         let asked = Question {
             issue,
             notes: &notes,
@@ -437,10 +437,10 @@ impl Shared {
             note: None,
             turn,
         };
-        if task.ran.pick.provider.is_cli() {
-            self.run_cli(host, slot, &project, asked, task)
-        } else {
-            self.ask_api(host, slot, &project, asked, task)
+        match (task.ran.pick.provider.is_cli(), mode) {
+            (true, _) => self.run_cli(host, slot, &project, asked, task),
+            (false, Mode::Work) => self.run_own(host, slot, project, asked, task),
+            (false, _) => self.ask_api(host, slot, &project, asked, task),
         }
     }
 
@@ -503,6 +503,46 @@ impl Shared {
         )?;
         task.note = note;
         follow::start(slot, self, host, task, start, prompt.told)
+    }
+
+    /// Let Argus's own agent do the work, in the conversation it has of the issue or in a new one.
+    fn run_own(
+        self: &Arc<Shared>,
+        host: &Arc<dyn Host>,
+        slot: Slot,
+        project: ProjectInfo,
+        asked: Question,
+        mut task: Task,
+    ) -> Result<()> {
+        let pick = task.ran.pick.clone();
+        let mut thread = asked.issue.threads.get(&pick.provider).cloned().unwrap_or_default();
+        if !thread.id.as_deref().is_some_and(|id| host.goes_on(id, &pick)) {
+            thread = Default::default();
+        }
+        let brief = thread_brief(&**host, &slot, &project, &asked, thread.told.as_ref())?;
+        let reads = thread.told.is_some();
+        let said = task.talk.said(thread.seen, reads.then_some(pick.provider));
+        let asked = Question {
+            brief: brief.as_ref().and_then(|brief| brief.text.as_deref()),
+            said: &said,
+            ..asked
+        };
+        let mut prompt = prompt::build(&asked, &thread);
+        prompt.told.no_code = brief.as_ref().is_some_and(|brief| !brief.whole);
+        if let Some(block) = &task.block {
+            prompt.text = prompt::with_team(&prompt.text, &block.sent);
+        }
+        check_length(&prompt.text)?;
+        task.dir = self.place(&**host, &slot, &project, asked.issue, task.mode)?;
+        task.run.branch = self.branch_now(&**host, asked.issue);
+        let ask = WorkAsk {
+            pick,
+            prompt: prompt.text,
+            thread: thread.id,
+            limit: own::LIMIT,
+            cancel: Arc::default(),
+        };
+        own::start(slot, self, host, task, project, ask, prompt.told)
     }
 
     /// Put the whole talk to an API, which keeps nothing of it.

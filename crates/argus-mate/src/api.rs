@@ -302,11 +302,7 @@ fn changed(rights: &Rights, body: &Value) -> Result<Rights> {
                 rights.chosen = true;
             }
             "use" => {
-                let pick = Use::read(value)?;
-                if pick.as_ref().is_some_and(|pick| !pick.provider.is_cli()) {
-                    bail!("Agents of a workspace run with Codex or Claude Code.");
-                }
-                rights.pick = pick;
+                rights.pick = Use::read(value)?;
             }
             "per_hour" => rights.per_hour = number(value, HOUR_MAX, "an hour")?,
             "per_day" => rights.per_day = number(value, DAY_MAX, "a day")?,

@@ -58,6 +58,7 @@
  ],
  "core": {
   "open": null,
+  "runs": false,
   "asks": [
    {
     "member": "3f2a9c1d5e7b8042a6c1d9e03b57f1487c2e0a94d6b3185f29e7c40a8d5b61f3",
@@ -76,7 +77,8 @@
     ],
     "since": "2026-12-30T14:20:00Z",
     "files": 3,
-    "write": true
+    "write": true,
+    "command": null
    }
   ]
  },

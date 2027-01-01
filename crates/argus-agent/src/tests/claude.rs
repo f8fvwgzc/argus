@@ -87,10 +87,11 @@ fn a_whole_review_sends_back_what_it_got() {
     let messages = history(&got[2]);
     assert_eq!(messages[1]["content"], json!(first));
     assert_eq!(messages[3]["content"], json!(second));
-    // One mark after the instructions, one at the end of the conversation.
-    for request in &got {
+    // One mark after the instructions, one at the end of the conversation, one at the end of the
+    // request before.
+    for (place, request) in got.iter().enumerate() {
         let body = request.json();
-        assert_eq!(body.to_string().matches("cache_control").count(), 2);
+        assert_eq!(body.to_string().matches("cache_control").count(), 2 + place.min(1));
         assert!(body["system"][0].get("cache_control").is_some());
         let last = body["messages"].as_array().unwrap().last().unwrap();
         assert!(last["content"]

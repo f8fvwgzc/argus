@@ -11,8 +11,10 @@
 //! | `prompt`, `quote`, `talk` | what a model is told; the conversation, whoever answers |
 //! | `run`, `job`, `steps` | the table of runs; one run, its rows and its result |
 //! | `follow`, `cli`, `codex`, `claude`, `permissions`, `events` | a run of a CLI: its process and what it prints |
-//! | `ask` | a run over an API |
+//! | `ask` | a run over an API that only reads |
+//! | `own` | a run of Argus's own agent, which works over an API and changes files |
 //! | `visit` | a turn of an agent for a team's workspace, beside which nobody sits: what it can reach, and what came of it |
+//! | `walls` | a command of Argus's own agent: what it reaches, and how it ends |
 //! | `after` | what the work of an issue has come to: changes, conflicts, pull request, review, recording |
 //! | `team` | what a team's workspace gives a turn, and what it is told of the runs |
 //!
@@ -27,6 +29,7 @@ mod events;
 mod follow;
 mod job;
 mod model;
+mod own;
 mod permissions;
 mod prompt;
 mod quote;
@@ -40,6 +43,7 @@ mod talk;
 mod tasks;
 mod team;
 mod visit;
+mod walls;
 
 use after::Afters;
 pub use after::{Recording, Reviewed, Work};
@@ -47,10 +51,12 @@ use anyhow::{anyhow, bail, Result};
 use argus_memory::forget_episodes;
 use argus_projects::checkout;
 pub use argus_projects::{Call, ProjectInfo};
-use argus_providers::{Answer, ApiAsk, Heard, ProviderId, Providers, Tokens};
+use argus_providers::{Answer, ApiAsk, Heard, ProviderId, Providers, Tokens, Use, Worked};
 use argus_store::GraphStore;
 pub use cli::There;
+pub use events::step_there;
 use model::{default_columns, shown_in, Column, Context, Fields, Issue, Queue, QueueState, Status};
+pub use own::{OwnTurn, OwnVisit};
 pub use prompt::{is_board_prompt, message_in};
 use route::Names;
 use rows::{new_id, Rows};
@@ -64,6 +70,7 @@ pub use team::{TeamAgent, TeamAsk, TeamBlock, TeamEvent, TeamRun, TeamTask, FOR_
 
 pub use visit::closed::closed_paths;
 pub use visit::{Unfit, Visit, VisitEnd, Visited};
+pub use walls::{end_commands, RanEnd, WallRun, Walls};
 
 /// What the board needs of the daemon.
 pub trait Host: Send + Sync + 'static {
@@ -121,6 +128,11 @@ pub trait Host: Send + Sync + 'static {
     fn mcp_url(&self) -> Option<String>;
     /// Put one question to a model over an API; returns when it has answered.
     fn ask(&self, ask: ApiAsk, hear: &mut dyn FnMut(Heard)) -> Result<Answer>;
+    /// Let Argus's own agent do a turn; returns when it is over. `hear` gets what it says and does.
+    fn work(&self, turn: &OwnTurn, hear: &mut dyn FnMut(Heard)) -> Worked;
+    /// Whether that agent can go on in the conversation `thread` with the model of `pick`. Else
+    /// it is told everything from the beginning, in a new one.
+    fn goes_on(&self, thread: &str, pick: &Use) -> bool;
     /// The GitHub CLI; `None` when it is not installed.
     fn gh(&self) -> Option<PathBuf> {
         argus_core::programs::find_program("gh")

@@ -864,6 +864,12 @@ pub fn check_run(tool: &str, label: &str, text: &str, status: RunStatus) -> Chec
     checked(tool, label, text, status, Again::Same, false, false)
 }
 
+/// The same for a run whose command says itself when its output is wanted whole: nobody keeps
+/// in mind what was run before.
+pub(crate) fn check_once(tool: &str, text: &str, status: RunStatus) -> CheckDecision {
+    checked(tool, tool, text, status, Again::Raw, false, false)
+}
+
 /// [`check_run`] for an output whose tool no command names. `shows_files`: what
 /// printed it also prints files (`sed -n 1,90p a.py; pytest`). That was asked for, and
 /// a test's source or a saved log looks like a run itself: when the result has no room

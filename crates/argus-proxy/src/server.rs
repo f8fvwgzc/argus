@@ -59,6 +59,7 @@ mod graph_calls;
 mod guests;
 mod listen;
 mod mate;
+mod own;
 mod team;
 pub mod there;
 
@@ -6359,6 +6360,8 @@ impl Daemon {
             self.board.close();
         });
         self.close_team();
+        // What no run and no turn waited for, also a command that does not want to end.
+        argus_board::end_commands(&self.cfg.data_dir);
     }
 
     /// `usage/series?range=24h|7d|30d|1y` over the stored usage records.
@@ -6525,6 +6528,27 @@ impl Daemon {
 impl argus_board::Host for Daemon {
     fn store(&self) -> &dyn GraphStore {
         &self.usage
+    }
+
+    fn work(
+        &self,
+        turn: &argus_board::OwnTurn,
+        hear: &mut dyn FnMut(argus_providers::Heard),
+    ) -> argus_providers::Worked {
+        let spot = own::Spot {
+            name: turn.project.name.clone(),
+            project: turn.project.clone(),
+            folder: turn.dir.to_path_buf(),
+            write: true,
+        };
+        match own::Tools::here(self, vec![spot]) {
+            Ok(tools) => argus_agent::work(self, turn.ask.clone(), &tools, hear),
+            Err(why) => argus_providers::Worked::failed(turn.ask.thread.clone(), why),
+        }
+    }
+
+    fn goes_on(&self, thread: &str, pick: &argus_providers::Use) -> bool {
+        argus_agent::goes_on(self, thread, pick)
     }
 
     fn projects(&self) -> Vec<argus_projects::ProjectInfo> {

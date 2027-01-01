@@ -33,6 +33,10 @@ struct Company {
     variable: &'static str,
 }
 
+/// What an API can do besides talking, below its key.
+const OWN_AGENT: &str = "With this API, Argus's own agent can change files and run tests, without Codex or Claude Code. \
+                         Each of its requests is billed to this key.";
+
 const OPENAI: Company = Company {
     cli: "Codex",
     install_page: "https://developers.openai.com/codex/cli",
@@ -130,7 +134,16 @@ impl ProvidersPage {
             self.program(provider, p, cx)
         } else {
             // The address first: a key is tried there as soon as it is saved.
-            vec![self.address_field(provider, p, cx), self.key_field(provider, p, cx)]
+            let works = provider.can("work").then(|| {
+                div()
+                    .w_full()
+                    .text_size(theme::CAPTION)
+                    .text_color(p.dim)
+                    .child(OWN_AGENT)
+                    .into_any_element()
+            });
+            let fields = [self.address_field(provider, p, cx), self.key_field(provider, p, cx)];
+            fields.into_iter().chain(works).collect()
         };
         let id = provider.id.clone();
         let check = Button::new("provider-check")

@@ -12,7 +12,7 @@ use computers::*;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod computers;
 
@@ -37,6 +37,8 @@ tool() {
     ask "$1" "$2" "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$3\",\"arguments\":$4}}"
 }
 case "$prompt" in
+    "Argus workspace turn: work."*"Run the tests."*)
+        tool ran "$code" run_command '{"command":"npm test"}' ;;
     "Argus workspace turn: work."*"Take your time."*)
         tool wrote "$code" write_file '{"path":"tax.rs","text":"fn tax() {}\n"}'
         touch "$call/begun"
@@ -116,6 +118,10 @@ struct Seen {
     calls: Vec<(String, String, String)>,
     ended: Vec<(String, bool)>,
     over: Option<String>,
+    /// With a call of this tool the person there ends the work.
+    ends_at: Option<&'static str>,
+    /// Commands may run there. Each goes on until the work ends.
+    runs: bool,
 }
 
 impl Other {
@@ -153,14 +159,29 @@ impl Reach for Other {
             name: "Mac of Bat".into(),
             places: places.collect(),
             cut: false,
+            runs: ask.write && self.seen(|seen| seen.runs),
         })
     }
 
     fn call(&self, work: &str, rid: &str, tool: &str, args: &Value) -> Result<String, String> {
-        self.seen(|seen| seen.calls.push((work.into(), rid.into(), tool.into())));
+        self.seen(|seen| {
+            seen.calls.push((work.into(), rid.into(), tool.into()));
+            if seen.ends_at == Some(tool) {
+                seen.over = Some("Bat stopped it on that computer.".into());
+            }
+        });
         assert!(args.get("repo").is_none(), "the name is not a part of the call: {args}");
         if let Some(tool) = tool.strip_prefix("graph:") {
             return argus_team::Host::graph_tool(&*self.daemon, &self.folder, tool, args);
+        }
+        if tool == "run_command" {
+            let began = Instant::now();
+            while began.elapsed() < Duration::from_secs(30)
+                && !self.seen(|seen| seen.ended.iter().any(|(ended, _)| ended == work))
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            return Err("The command was stopped.".into());
         }
         let path = self.folder.join(args["path"].as_str().unwrap());
         match tool {
@@ -379,6 +400,8 @@ fn a_question(provider: &str) {
     assert_eq!(
         tools,
         [
+            // What the graph there knows of the question, before the program starts.
+            "graph:search_code_context",
             "read_file",
             "read_file",
             "graph:get_file_outline",
@@ -522,6 +545,50 @@ fn a_change_of_a_turn_that_was_stopped_is_not_sent() {
     );
     let sent = of_agents(&bat, &space);
     assert!(sent.iter().all(|post| post["refs"]["work"][0].is_null()), "{sent:?}");
+}
+
+/// It runs at the other computer until that one hears that the turn is over.
+#[test]
+fn a_stop_does_not_wait_for_a_command_at_the_other_computer() {
+    let (bat, saraa, space, other) = bat_has_the_code();
+    other.seen(|seen| (seen.open, seen.runs) = (Open::Yes, true));
+    level(&saraa, &space, json!({ "level": "changes" }));
+    say(&bat, &space, "@saraa-agent Please add the tax. Run the tests.");
+    let call = until("the command runs", || {
+        other.seen(|seen| seen.calls.iter().find(|call| call.2 == "run_command").cloned())
+    });
+    let asked = Instant::now();
+    saraa.post(&format!("{space}/agent/stop"), json!({}));
+    until("the other computer knows it", || {
+        other.seen(|seen| seen.ended.iter().find(|(work, _)| *work == call.0).cloned())
+    });
+    assert!(asked.elapsed() < Duration::from_secs(15), "{:?}", asked.elapsed());
+}
+
+/// The program has its answer before its turn is stopped: nobody reads it all the same.
+#[test]
+fn an_answer_from_work_that_was_ended_there_is_not_told() {
+    let (bat, saraa, space, other) = bat_has_the_code();
+    other.seen(|seen| (seen.open, seen.ends_at) = (Open::Yes, Some("graph:get_file_outline")));
+    level(&saraa, &space, json!({ "level": "answers" }));
+    say(&bat, &space, "@saraa-agent What is in the cart?");
+    let turn = until("the turn is over", || {
+        turns(&saraa, &space)
+            .into_iter()
+            .find(|turn| turn["state"] != "working")
+    });
+    assert_eq!(
+        (&turn["state"], &turn["why"]),
+        (&json!("stopped"), &json!("Bat stopped it on that computer.")),
+        "{turn}"
+    );
+    let told = of_agents(&bat, &space);
+    let told = told.iter().filter_map(|post| post["text"].as_str());
+    assert!(
+        told.clone().all(|text| !text.contains("It says")),
+        "{:?}",
+        told.collect::<Vec<_>>()
+    );
 }
 
 /// The graph tools as the daemon that has the code answers them to another member's agent.

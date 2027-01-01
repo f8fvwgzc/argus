@@ -9,17 +9,18 @@
 //! The worker starts with the team and not before, so a daemon without a team has none. No
 //! lock is held here while git, a program or the network works.
 
-use super::there::{Began, Behind, Reach};
+use super::own::{Spot, Tools};
+use super::there::{Began, Behind, Key, Reach};
 use super::{lock, lock_within, Daemon, RepoState, BRIEF_WAIT};
 use anyhow::{anyhow, Result};
-use argus_board::{Board, Unfit, Visit, VisitEnd};
+use argus_board::{Board, OwnVisit, Unfit, Visit, VisitEnd};
 use argus_mate::{
-    Answer, BlockAsk, Branch, Conflict, Copied, Elsewhere, End, Level, Mate, Member, NoWork, NotReady, Open, Place,
-    Post, PostRefs, Posted, PullAsk, Pulled, Ran, Ready, Reason, Repo, Run, Sent, Space, Standing, ThereAsk, Told,
-    View, Work, WorkThere,
+    Answer, BlockAsk, Branch, CodeAt, Conflict, Copied, Elsewhere, End, Level, Mate, Member, NoWork, NotReady, Open,
+    Place, Post, PostRefs, Posted, PullAsk, Pulled, Ran, Ready, Reason, Repo, Run, Sent, Space, Standing, ThereAsk,
+    Told, View, Work, WorkThere,
 };
 use argus_projects::Call;
-use argus_providers::{Cli, ProviderId, Use};
+use argus_providers::{Cli, ProviderId, Use, WorkAsk, Worked};
 use argus_retrieve::{evidence_pack, PackOptions};
 use argus_store::GraphStore;
 use argus_team::records::{PullRef, WorkRef};
@@ -28,12 +29,14 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// A turn does not start with less than this free on the disk of the data folder.
 const FREE_MIN: u64 = 1 << 30;
 /// Tokens of what the graph has for a turn.
 const PACK: usize = 2_000;
+/// How long a turn waits for the first graph of its copy. The run itself can use it later.
+const COPY_WAIT: Duration = Duration::from_secs(4);
 const PACK_HEADER: &str = "# Where this is in the code";
 
 /// What the daemon keeps for the agent.
@@ -81,11 +84,20 @@ fn add(answer: &mut Value, needs: usize) {
     }
 }
 
-/// The program of a turn.
+/// What does a turn.
 struct Chosen {
     pick: Use,
-    cli: Cli,
+    /// `None`: Argus's own agent, which asks the provider over its API.
+    cli: Option<Cli>,
     label: String,
+}
+
+/// The word for it in posts and records.
+fn word_of(provider: ProviderId) -> &'static str {
+    match provider.is_cli() {
+        true => provider.id(),
+        false => argus_mate::OWN,
+    }
 }
 
 impl Daemon {
@@ -169,18 +181,16 @@ impl Daemon {
         let label = |pick: &Use| {
             let (name, model) = self.providers.describe(pick);
             // As its maker calls it, and as the members read it.
-            let name = match pick.provider {
-                ProviderId::Claude => "Claude Code",
-                _ => name,
-            };
-            match pick.is_named() {
-                true => format!("{name} · {model}"),
-                false => name.to_string(),
+            match pick.provider {
+                ProviderId::Openai | ProviderId::Anthropic => format!("Argus agent · {model}"),
+                ProviderId::Claude if pick.is_named() => format!("Claude Code · {model}"),
+                ProviderId::Claude => "Claude Code".to_string(),
+                ProviderId::Codex if pick.is_named() => format!("{name} · {model}"),
+                ProviderId::Codex => name.to_string(),
             }
         };
         let route = self.providers.route(&argus_providers::Ask {
-            // A turn that only answers runs a program too: a model behind an API cannot look
-            // into the repositories.
+            // A turn that only answers is work too: whoever answers looks into the repositories.
             work: argus_providers::Work::Work,
             project: "",
             contexts: &[],
@@ -189,7 +199,7 @@ impl Daemon {
             name: &|_| None,
         });
         let not = |pick: Option<&Use>, reason: Reason| NotReady {
-            program: pick.map_or_else(String::new, |pick| pick.provider.id().to_string()),
+            program: pick.map_or_else(String::new, |pick| word_of(pick.provider).to_string()),
             label: pick.map(label).unwrap_or_default(),
             reason,
         };
@@ -205,7 +215,12 @@ impl Daemon {
                 return Err(not(own, reason));
             }
         };
-        match self.providers.cli(pick.provider) {
+        let cli = match pick.provider.is_cli() {
+            true => self.providers.cli(pick.provider).map(Some),
+            // That it has a key was looked at with the route.
+            false => Ok(None),
+        };
+        match cli {
             Ok(cli) => Ok(Chosen {
                 label: label(&pick),
                 cli,
@@ -213,6 +228,114 @@ impl Daemon {
             }),
             Err(error) => Err(not(Some(&pick), Reason::Other(format!("{error:#}")))),
         }
+    }
+
+    /// The turn as Argus's own agent does it. `behind`: its files are at another member's.
+    fn own_visit(&self, pick: Use, run: Run, behind: Option<Arc<Behind>>) -> OwnVisit<'_> {
+        OwnVisit {
+            id: run.turn.clone(),
+            pick: pick.clone(),
+            write: run.write.clone(),
+            thread: run.thread.clone(),
+            work: Box::new(move |cancel, hear| {
+                let tools = match behind {
+                    Some(behind) => Ok(Tools::there(self, behind)),
+                    None => self.spots(&run).and_then(|spots| Tools::here(self, spots)),
+                };
+                let ask = WorkAsk {
+                    pick,
+                    prompt: run.prompt,
+                    thread: run.thread,
+                    limit: Duration::from_secs(run.seconds),
+                    cancel,
+                };
+                match tools {
+                    Ok(tools) => argus_agent::work(self, ask, &tools, hear),
+                    Err(why) => Worked::failed(ask.thread, why),
+                }
+            }),
+        }
+    }
+
+    /// What the graph at the other member's has on a question, by the work that `turn` began
+    /// there.
+    fn pack_there(&self, turn: &str, repo: &str, question: &str) -> String {
+        let began = match lock(&self.mate.works).get(turn) {
+            Some(Held::There(began)) => began.clone(),
+            _ => return Default::default(),
+        };
+        let args = json!({ "question": question, "budget": PACK });
+        let asked = self
+            .reach()
+            .ok()
+            .map(|reach| reach.call(&began.work, repo, "graph:search_code_context", &args));
+        // An error: the graph there is not ready, or the agent is told of it with its first call.
+        let pack = asked.and_then(Result::ok).unwrap_or_default();
+        // Its first line is the question, and these words are a teammate's: they stand in the
+        // block alone.
+        match pack.trim().split_once('\n') {
+            Some((first, rest)) if first.starts_with("# Context for:") => format!("{PACK_HEADER}\n{rest}"),
+            _ => pack.trim().to_string(),
+        }
+    }
+
+    /// The repositories that a turn on this computer works with, for Argus's own agent.
+    fn spots(&self, run: &Run) -> Result<Vec<Spot>, String> {
+        let space = self.team_made().and_then(|team| team.agent_space(&run.workspace));
+        let space = space.ok_or("The workspace could not be read.")?;
+        let copies: Vec<(PathBuf, String)> = match lock(&self.mate.works).get(&run.turn) {
+            Some(Held::Here(work)) => {
+                let copies = work.copies.iter();
+                copies.map(|copy| (copy.dir.clone(), copy.rid.clone())).collect()
+            }
+            _ => Vec::new(),
+        };
+        let projects = argus_board::Host::projects(self);
+        let spot = |folder: &PathBuf, write: bool| {
+            let copy = copies.iter().find(|(dir, _)| dir == folder);
+            let mut repos = space.repos.iter();
+            let repo = repos.find(|repo| match copy {
+                Some((_, rid)) => repo.rid == *rid,
+                None => repo.root.as_ref() == Some(folder),
+            })?;
+            let mut projects = projects.iter();
+            let project = projects.find(|project| Some(&project.id) == repo.project_id.as_ref())?;
+            Some(Spot {
+                name: repo.name.clone(),
+                project: project.clone(),
+                folder: folder.clone(),
+                write,
+            })
+        };
+        let write = run.write.iter().map(|folder| (folder, true));
+        let all = write.chain(run.read.iter().map(|folder| (folder, false)));
+        let spots: Option<Vec<Spot>> = all.map(|(folder, write)| spot(folder, write)).collect();
+        spots.ok_or_else(|| "A repository of this turn is not on this computer any more.".to_string())
+    }
+
+    /// What the graph of the folder `root` has on a question, as the beginning of a turn.
+    fn pack_of(&self, root: &Path, question: &str) -> String {
+        let Some(repo) = self.holding(root) else {
+            // For the next question.
+            argus_board::Host::prepare(self, root);
+            return String::new();
+        };
+        let state = lock_within(&repo.state, BRIEF_WAIT);
+        let Some(RepoState::Ready(server)) = state.as_deref() else {
+            return String::new();
+        };
+        if server.rebuilding() {
+            return String::new();
+        }
+        let options = PackOptions {
+            budget: PACK,
+            header: Some(PACK_HEADER.to_string()),
+            ..PackOptions::default()
+        };
+        let pack = evidence_pack(server.store(), question, &options).ok();
+        pack.filter(|pack| !pack.seeds.is_empty())
+            .map(|pack| pack.text.trim().to_string())
+            .unwrap_or_default()
     }
 
     /// How it stands with a provider, in the word of `GET providers`.
@@ -327,15 +450,12 @@ fn places(places: &[Place]) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
-/// In front of what the graph of the code in `root` has. By the name of the folder alone: the
-/// graph is that of the main folder, and a turn can run in a copy of the repository, or beside
-/// it in an empty folder.
-fn about_code(root: &Path) -> String {
-    let name = root.file_name().unwrap_or(root.as_os_str()).to_string_lossy();
+/// In front of what the graph of a repository has.
+fn about_code(name: &str) -> String {
     format!(
         "What Argus knows about the code of {}, worked out from the source. Start from these places instead of \
          searching, and read only the lines you need. The paths begin in the folder of that repository.",
-        argus_projects::one_line(&name, 100)
+        argus_projects::one_line(name, 100)
     )
 }
 
@@ -417,7 +537,7 @@ impl argus_mate::Host for Daemon {
 
     fn ready(&self, pick: Option<&Use>) -> Result<Ready, NotReady> {
         let chosen = self.program_for(pick)?;
-        let program = chosen.pick.provider.id().to_string();
+        let program = word_of(chosen.pick.provider).to_string();
         let not = |reason: Reason| NotReady {
             program: program.clone(),
             label: chosen.label.clone(),
@@ -427,7 +547,11 @@ impl argus_mate::Host for Daemon {
         if argus_team::repo::free_bytes(&self.cfg.data_dir).is_some_and(|free| free < FREE_MIN) {
             return Err(not(Reason::DiskFull));
         }
-        match Board::visit_fits(self, chosen.pick.provider, &chosen.cli) {
+        let fits = match &chosen.cli {
+            Some(cli) => Board::visit_fits(self, chosen.pick.provider, cli),
+            None => Ok(()),
+        };
+        match fits {
             Ok(()) => Ok(Ready {
                 program,
                 label: chosen.label,
@@ -467,41 +591,29 @@ impl argus_mate::Host for Daemon {
 
     /// The code only: neither the user's facts nor earlier work is in it, as an answer is
     /// read by others. The words of the question are not repeated, they are a teammate's.
-    fn graph(&self, project_id: &str, question: &str) -> String {
-        let projects = argus_board::Host::projects(self);
-        let Some(project) = projects.into_iter().find(|project| project.id == project_id) else {
-            return String::new();
+    fn graph(&self, at: CodeAt, name: &str, question: &str) -> String {
+        let pack = match at {
+            CodeAt::Project(id) => {
+                let mut projects = argus_board::Host::projects(self).into_iter();
+                let Some(project) = projects.find(|project| project.id == id) else {
+                    return String::new();
+                };
+                self.pack_of(&project.root, question)
+            }
+            CodeAt::Copy(folder) => {
+                let root = folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf());
+                if self.holding(&root).is_none() {
+                    argus_board::Host::prepare(self, &root);
+                }
+                let _ready = self.wait_ready(&root, COPY_WAIT);
+                self.pack_of(&root, question)
+            }
+            CodeAt::There { turn, repo } => self.pack_there(turn, repo, question),
         };
-        let Some(repo) = self.holding(&project.root) else {
-            // For the next question.
-            argus_board::Host::prepare(self, &project.root);
-            return String::new();
-        };
-        let deadline = Instant::now() + BRIEF_WAIT;
-        let state = lock_within(&repo.state, deadline.saturating_duration_since(Instant::now()));
-        let Some(RepoState::Ready(server)) = state.as_deref() else {
-            return String::new();
-        };
-        if server.rebuilding() {
-            return String::new();
+        match pack.is_empty() {
+            true => pack,
+            false => format!("{}\n\n{pack}", about_code(name)),
         }
-        let options = PackOptions {
-            budget: PACK,
-            header: Some(PACK_HEADER.to_string()),
-            ..PackOptions::default()
-        };
-        let pack = evidence_pack(server.store(), question, &options).ok();
-        let Some(pack) = pack.filter(|pack| !pack.seeds.is_empty()) else {
-            return String::new();
-        };
-        let top = server
-            .store()
-            .repository()
-            .ok()
-            .flatten()
-            .map(|(top, _)| PathBuf::from(top));
-        let top = top.unwrap_or_else(|| repo.root.clone());
-        format!("{}\n\n{}", about_code(&top), pack.text.trim())
     }
 
     fn run(&self, run: Run, hear: &mut dyn FnMut(Value)) -> Ran {
@@ -525,7 +637,8 @@ impl argus_mate::Host for Daemon {
                 _ => return not_started("The work at the other computer did not begin.".to_string()),
             };
             let work = began.work.clone();
-            let (made, mcp) = (self.key_for(&run.turn, began), argus_board::Host::mcp_url(self));
+            let made = self.key_for(&run.turn, began, chosen.pick.provider == ProviderId::Codex);
+            let mcp = argus_board::Host::mcp_url(self);
             match (made, mcp) {
                 (Ok(made), Some(mcp)) => {
                     at = Some((made.addresses(&mcp), work));
@@ -541,30 +654,43 @@ impl argus_mate::Host for Daemon {
         let first = folders.clone().next().unwrap_or(&run.folder);
         let graph = folders
             .find(|folder| Some(*folder) == run.graph.as_ref())
-            .unwrap_or(first);
-        let visit = Visit {
-            graph: graph.clone(),
-            id: run.turn.clone(),
-            pick: chosen.pick,
-            cli: chosen.cli,
-            folder: run.folder,
-            read: run.read,
-            write: run.write,
-            closed: Vec::new(),
-            there: at.as_ref().map(|(addresses, _)| addresses.clone()),
-            thread: run.thread,
-            prompt: run.prompt,
-            limit: Duration::from_secs(run.seconds),
+            .unwrap_or(first)
+            .clone();
+        let turn = run.turn.clone();
+        let behind = key.as_ref().map(Key::behind);
+        let go = || match chosen.cli {
+            Some(cli) => {
+                let visit = Visit {
+                    graph,
+                    id: run.turn,
+                    pick: chosen.pick,
+                    cli,
+                    folder: run.folder,
+                    read: run.read,
+                    write: run.write,
+                    closed: Vec::new(),
+                    there: at.as_ref().map(|(addresses, _)| addresses.clone()),
+                    thread: run.thread,
+                    prompt: run.prompt,
+                    limit: Duration::from_secs(run.seconds),
+                };
+                self.board.visit(self, visit, &mut |item| hear(json!(item)))
+            }
+            None => {
+                let visit = self.own_visit(chosen.pick, run, behind);
+                self.board.visit_own(self, visit, &mut |item| hear(json!(item)))
+            }
         };
-        let go = || self.board.visit(self, visit, &mut |item| hear(json!(item)));
         let (visited, over) = match &at {
-            Some((_, work)) => self.while_open(&run.turn, work, go),
+            Some((_, work)) => self.while_open(&turn, work, go),
             None => (go(), None),
         };
         // From here on the addresses reach nothing, and no change is on its way any more.
         drop(key.take());
         Ran {
             end: match visited.end {
+                // Its last words came between the end of the work there and the stop here.
+                VisitEnd::Answered if over.is_some() => End::Stopped,
                 VisitEnd::Answered => End::Answered,
                 VisitEnd::Failed => End::Failed,
                 VisitEnd::Stopped => End::Stopped,
@@ -573,7 +699,9 @@ impl argus_mate::Host for Daemon {
             },
             answer: visited.answer,
             // The other computer ended it, not the user here.
-            why: over.filter(|_| visited.end == VisitEnd::Stopped).or(visited.why),
+            why: over
+                .filter(|_| matches!(visited.end, VisitEnd::Stopped | VisitEnd::Answered))
+                .or(visited.why),
             thread: visited.thread,
             thread_lost: visited.thread_lost,
             busy: visited.busy,

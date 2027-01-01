@@ -227,7 +227,7 @@ impl Render for AddForm {
             core_switch(
                 "team-add-core",
                 self.open,
-                core_words::MEANS,
+                (core_words::SWITCH, core_words::MEANS),
                 self.sent,
                 &p,
                 cx.listener(|this, on: &bool, _, cx| {

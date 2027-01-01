@@ -61,9 +61,41 @@ fn a_question_is_answered_from_the_code_at_another_member() {
     // Its name is for the block: outside of the marks nobody's name stands.
     let above = run.prompt.split("<team-WORD>").next().unwrap().to_string();
     assert!(!above.contains("Saraa") && !above.contains("Bat"), "{above}");
+    // It begins with what the graph at the other computer knows, of the first repository.
+    let knows = format!("set_cookie of r_web at the other one, for {}.", run.turn);
+    assert!(run.prompt.contains(&knows), "{}", run.prompt);
     // What was begun there is given back, and nothing is sent.
     assert!(tomo.held.lock().unwrap().is_empty() && tomo.well.lock().unwrap().is_empty());
     assert_eq!(turn(&tomo)["there"], json!({"member": "m_saraa", "name": "Saraa"}));
+}
+
+#[test]
+fn argus_s_own_agent_is_chosen_and_told_of_its_own_tools() {
+    let (team, tomo) = without_a_copy("changes");
+    *tomo.ready.lock().unwrap() = Ok(Ready {
+        program: crate::OWN.into(),
+        label: "Argus agent · gpt-6".into(),
+    });
+    tomo.choose(json!({"level": "changes", "use": {"provider": "openai", "model": "gpt-6"}}));
+    tomo.round();
+    let agent = tomo.agent();
+    assert_eq!((&agent["program"], &agent["state"]), (&json!("argus"), &json!("ready")));
+    tomo.says(|_, _| answers("Add the button\n\nIt is in `web src/a.ts:3`."));
+    team.write("Bat", "@tomo-agent #login add the button");
+    tomo.round();
+    let run = tomo.last();
+    assert_eq!(run.pick.unwrap().provider, argus_providers::ProviderId::Openai);
+    let above = run.prompt.split("<team-WORD>").next().unwrap();
+    assert!(
+        above.contains("The code is on another member's computer: your tools reach it."),
+        "{above}"
+    );
+    assert!(!above.contains("team_code") && !above.contains("AGENTS.md"), "{above}");
+    let (message, _) = tomo.ended.lock().unwrap()[0].clone();
+    assert_eq!(
+        message,
+        "Add the button\n\nMade by Tomo's agent (Argus agent), asked by Bat."
+    );
 }
 
 #[test]

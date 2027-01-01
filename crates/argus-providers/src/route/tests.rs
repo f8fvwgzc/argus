@@ -202,6 +202,29 @@ fn error(saved: &Saved, work: Work, state: &dyn Fn(ProviderId) -> State) -> Stri
 }
 
 #[test]
+fn an_api_does_the_work_when_the_user_says_so_or_nothing_else_can() {
+    let api = || json!({ "provider": "openai", "model": "gpt-6" });
+    let (mut by_default, by_rule) = (
+        saved(api(), json!([])),
+        saved(codex(), json!([{ "work": "work", "use": api() }])),
+    );
+    by_default.set_choices(&json!({ "default": api() })).unwrap();
+    let with = |cli: State| move |id: ProviderId| if id.is_cli() { cli } else { State::Ready };
+    // What is the default for talks and plans does not take the work away from a CLI that is there.
+    let routed = route(&ask(Work::Plan), &by_default, &with(State::Ready));
+    assert_eq!(led(&routed), ("gpt-6", "The default"));
+    let routed = route(&ask(Work::Work), &by_default, &with(State::Ready));
+    assert_eq!(routed.why, "The first connected provider");
+    assert!(routed.pick.unwrap().provider.is_cli());
+    for cli in [State::NotInstalled, State::NotSignedIn] {
+        let routed = route(&ask(Work::Work), &by_default, &with(cli));
+        assert_eq!(led(&routed), ("gpt-6", "The default"));
+    }
+    let routed = route(&ask(Work::Work), &by_rule, &with(State::Ready));
+    assert_eq!(led(&routed), ("gpt-6", "Rule: work"));
+}
+
+#[test]
 fn with_nothing_set_up_it_says_what_the_work_needs() {
     let nothing = |id: ProviderId| match id.is_cli() {
         true => State::NotInstalled,
@@ -214,7 +237,7 @@ fn with_nothing_set_up_it_says_what_the_work_needs() {
     );
     assert_eq!(
         error(&saved, Work::Work, &nothing),
-        "Changing files needs Codex or Claude. Install one of them and sign in."
+        "Nothing here can change files yet. Install Codex or Claude and sign in, or add a key and a model in Settings > AI providers."
     );
     // A model the user chose is named, also when its program is not there at all.
     let chosen = json!({ "default": { "provider": "codex", "model": "gpt-6-codex" } });
@@ -232,7 +255,7 @@ fn with_nothing_set_up_it_says_what_the_work_needs() {
     saved.set_choices(&api).unwrap();
     assert_eq!(
         error(&saved, Work::Work, &nothing),
-        "Changing files needs Codex or Claude. Install one of them and sign in."
+        "No model is ready to change files: OpenAI API has no API key. Add a key in Settings > AI providers."
     );
 }
 
@@ -320,10 +343,10 @@ fn a_choice_made_for_the_work_is_never_replaced() {
             "Claude is not installed. Install it, or choose another model.",
         ),
         (
-            &gpt,
-            Work::Work,
+            &opus,
+            Work::Review,
             State::Ready,
-            "OpenAI API cannot change files. Choose another model.",
+            "Claude cannot review code. Choose another model.",
         ),
         (
             &gpt,

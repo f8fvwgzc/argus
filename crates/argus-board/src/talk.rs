@@ -306,7 +306,11 @@ impl Talk {
             match (item.kind, &item.ran) {
                 (Kind::User, _) => (asked, team) = (Some(&item.text), None),
                 (Kind::Team, _) => team = item.team.as_ref(),
-                (Kind::Run, Some(ran)) => who = Some(ran).filter(|ran| Some(ran.pick.provider) != own),
+                (Kind::Run, Some(ran)) => {
+                    // Over an API only the work goes on in one conversation.
+                    let is_kept = ran.pick.provider.is_cli() || item.text == Mode::Work.name();
+                    who = Some(ran).filter(|ran| !is_kept || Some(ran.pick.provider) != own);
+                }
                 (Kind::Assistant, _) => {
                     let Some(ran) = who else { continue };
                     said.extend(asked.take().map(|text| Said {

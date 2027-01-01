@@ -324,7 +324,7 @@ impl Render for NewForm {
             core_switch(
                 "team-new-core",
                 self.open,
-                core_words::MEANS,
+                (core_words::SWITCH, core_words::MEANS),
                 self.sent,
                 &p,
                 cx.listener(|this, on: &bool, _, cx| {

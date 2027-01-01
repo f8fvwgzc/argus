@@ -685,8 +685,16 @@ fn a_next_task_that_cannot_start_halts_the_queue() {
     let id = planned(&b);
     approve(&b, &id);
     b.called(1);
-    // While the first task runs the developer chooses a model that cannot change files.
+    // While the first task runs the developer chooses a provider and turns it off.
     b.choose(&id, "openai", "gpt-6");
+    let off = Call {
+        method: "POST",
+        path: "providers/openai",
+        query: "",
+        body: &json!({ "enabled": false }),
+        local: true,
+    };
+    b.host.providers().handle(&off).unwrap();
     std::fs::write(b.host.dir.join("bin/go"), "").unwrap();
     let failed = queue_is(&b, &id, "failed");
     assert_eq!(
@@ -694,7 +702,7 @@ fn a_next_task_that_cannot_start_halts_the_queue() {
         (&json!("failed"), &json!(1))
     );
     let why = failed["queue"]["why"].as_str().unwrap();
-    assert!(why.contains("OpenAI API cannot change files"), "{why}");
+    assert!(why.contains("OpenAI API is turned off"), "{why}");
     // The task that ran ended well, and its run shows as that.
     assert_eq!((marks(&failed), b.calls()), (vec![true, false, false], 1));
     assert_eq!(

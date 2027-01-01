@@ -105,6 +105,19 @@ pub(crate) fn text(
     filled.trim().to_string()
 }
 
+/// The words of Argus for a turn at another computer whose person lets it run commands.
+pub(crate) fn with_commands(text: &str) -> String {
+    RUNS.iter()
+        .fold(text.to_string(), |text, (not, runs)| text.replace(not, runs))
+}
+
+/// The words of Argus for its own agent, which has one list of tools and no folder that it
+/// starts in. It reads the rules of a repository without being told here.
+pub(crate) fn for_own(text: &str) -> String {
+    let text = text.replace(&format!("{RULES}\n"), "");
+    OWN.iter().fold(text, |text, (one, own)| text.replace(one, own))
+}
+
 fn line(text: &str) -> String {
     match text {
         "" => String::new(),
@@ -308,6 +321,49 @@ mod tests {
         // A conflict is settled by one agent, whoever else the post asked.
         let settle = text(Kind::Settle, false, true, Level::Changes, true, BAT, Some((3, 2)));
         assert_eq!(settle, text(Kind::Settle, false, true, Level::Changes, true, BAT, None));
+    }
+
+    #[test]
+    fn argus_s_own_agent_is_told_of_its_own_tools_alone() {
+        let every: Vec<(&str, String)> = all(BAT).into_iter().chain(at(true, BAT)).collect();
+        for (sentence, _) in OWN {
+            assert!(every.iter().any(|(_, text)| text.contains(sentence)), "{sentence}");
+        }
+        for (which, text) in every {
+            let own = for_own(&text);
+            for word in [
+                "team_code",
+                "local_graph",
+                "own folder is empty",
+                "folders marked",
+                "AGENTS.md",
+            ] {
+                assert!(!own.contains(word), "{which}: {word}: {own}");
+            }
+            assert!(own.len() <= text.len() + 60 && crate::is_mate_prompt(&own), "{which}");
+        }
+    }
+
+    #[test]
+    fn a_turn_that_may_run_commands_there_is_told_so() {
+        let there = at(true, BAT);
+        for (sentence, _) in RUNS {
+            assert!(there.iter().any(|(_, text)| text.contains(sentence)), "{sentence}");
+        }
+        for (which, text) in there {
+            let runs = with_commands(&text);
+            assert!(!runs.contains("You can run nothing"), "{which}: {runs}");
+            assert!(!runs.contains("the tests that should run"), "{which}: {runs}");
+            assert_eq!(
+                runs.contains("with `run_command`"),
+                !which.contains("talk"),
+                "{which}: {runs}"
+            );
+            assert!(
+                crate::is_mate_prompt(&runs) && !for_own(&runs).contains("team_code"),
+                "{which}"
+            );
+        }
     }
 
     #[test]

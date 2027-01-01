@@ -267,7 +267,7 @@ mod tests;
 mod tests_lanes;
 
 pub use config::TeamConfig;
-pub use host::{Agent, Ask, Block, Host, Local, Run, RunEvent, Running, Worktree};
+pub use host::{Agent, Ask, Block, CommandHere, Host, Local, Run, RunEvent, Running, Worktree};
 pub use identity::{Fingerprint, Identity};
 pub use link::{
     ByteReader, ByteWriter, Event, Events, JoinState, JoinStatus, Knocked, Link, LinkError, LinkStatus, Member,

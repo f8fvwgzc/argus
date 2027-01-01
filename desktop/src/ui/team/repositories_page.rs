@@ -440,7 +440,8 @@ impl RepositoriesPage {
         page::list_line(left, Some(right.into_any_element())).into_any_element()
     }
 
-    /// Whether agents of members may work on this computer: one switch for the workspace.
+    /// Whether agents of members may work on this computer, and whether they may run commands
+    /// here: two switches for the workspace, and the second one only where the first is on.
     fn guests(&self, workspace: &Workspace, p: &Palette, cx: &App) -> Option<AnyElement> {
         let core = workspace.core.as_ref().filter(|_| workspace.takes_part())?;
         let (data, id) = (self.data.clone(), workspace.id.clone());
@@ -448,20 +449,34 @@ impl RepositoriesPage {
         let switch = core_switch(
             "team-repos-core",
             core.open == Some(true),
-            core_words::MEANS_HERE,
+            (core_words::SWITCH, core_words::MEANS_HERE),
             busy,
             p,
             move |on, _, cx| data.update(cx, |data, cx| data.set_core(&id, *on, cx)),
         );
         let ends = core_words::ends_now(&core.works).map(|ends| dialogs::plain(ends, p));
-        let line = v_flex().w_full().gap(theme::SM).child(switch).children(ends);
-        let row = div()
-            .w_full()
-            .px(theme::LG)
-            .py(theme::MD)
-            .child(line)
-            .into_any_element();
-        Some(page::group(Some("Agents of members".into()), vec![row], "", p))
+        let row = |line: gpui::Div| {
+            div()
+                .w_full()
+                .px(theme::LG)
+                .py(theme::MD)
+                .child(line)
+                .into_any_element()
+        };
+        let mut rows = vec![row(v_flex().w_full().gap(theme::SM).child(switch).children(ends))];
+        if let Some(on) = core_words::runs_switch(core) {
+            let (data, id) = (self.data.clone(), workspace.id.clone());
+            let switch = core_switch(
+                "team-repos-core-runs",
+                on,
+                (core_words::RUNS, core_words::RUNS_MEAN),
+                busy,
+                p,
+                move |on, _, cx| data.update(cx, |data, cx| data.set_core_runs(&id, *on, cx)),
+            );
+            rows.push(row(v_flex().w_full().child(switch)));
+        }
+        Some(page::group(Some("Agents of members".into()), rows, "", p))
     }
 }
 

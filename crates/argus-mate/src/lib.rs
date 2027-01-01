@@ -57,12 +57,15 @@ mod words;
 pub use api::Answer;
 pub use ending::{goes_to_work, read as read_ending, Ending, Wish};
 pub use host::{
-    Block, BlockAsk, Branch, Conflict, Copied, Elsewhere, End, Host, Level, Member, NoWork, NotReady, Open, Place,
-    PlaceThere, Post, PostRefs, Posted, PullAsk, Pulled, Ran, Ready, Reason, Repo, Run, Sent, Space, Standing,
+    Block, BlockAsk, Branch, CodeAt, Conflict, Copied, Elsewhere, End, Host, Level, Member, NoWork, NotReady, Open,
+    Place, PlaceThere, Post, PostRefs, Posted, PullAsk, Pulled, Ran, Ready, Reason, Repo, Run, Sent, Space, Standing,
     ThereAsk, Told, View, Work, WorkRef, WorkThere,
 };
 pub use mate::{Counts, Mate};
 pub use words::Code;
+
+/// The word for Argus's own agent where `codex` and `claude` are the words for the others.
+pub const OWN: &str = "argus";
 
 /// How every prompt of this crate begins. Such a prompt is left as it is on its way to the
 /// model, and nothing of it is learned.

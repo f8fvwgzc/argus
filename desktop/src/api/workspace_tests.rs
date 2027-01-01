@@ -62,9 +62,11 @@ fn guests() -> Value {
         "needs": 1,
         "core": {
             "open": null,
+            "runs": false,
             "asks": [{ "member": "d09b", "name": "Tomo" }],
             "works": [{ "id": "k_1", "member": "d09b", "name": "Tomo", "agent": "tomo-agent", "branch": "b_1",
-                        "repos": ["r_web"], "since": "2026-12-31T10:00:00Z", "files": 3, "write": true }],
+                        "repos": ["r_web"], "since": "2026-12-31T10:00:00Z", "files": 3, "write": true,
+                        "command": "npm test" }],
         },
         "repos": [
             { "id": "r_web", "name": "web", "elsewhere": null },
@@ -89,6 +91,10 @@ fn every_key_about_agents_at_a_member_reaches_a_field() {
     let core = read.core.as_ref().unwrap();
     assert_eq!((core.open, core.asks[0].name.as_str()), (None, "Tomo"), "not decided");
     assert_eq!((core.works[0].files, core.works[0].branch.as_deref()), (3, Some("b_1")));
+    assert_eq!(
+        (core.runs, core.works[0].command.as_deref()),
+        (Some(false), Some("npm test"))
+    );
     assert_eq!(read.repos[0].elsewhere, None);
     assert_eq!(read.repos[1].elsewhere.as_ref().unwrap().state, elsewhere::OPEN);
     let decided: Workspace = from_value(&json!({ "core": { "open": false, "asks": [], "works": [] } }));
@@ -125,6 +131,7 @@ fn the_calls_about_agents_at_a_member_follow_the_contract() {
     assert_eq!(core_path("w_1"), "team/workspaces/w_1/core");
     assert_eq!(core_stop_path("w_1"), "team/workspaces/w_1/core/stop");
     assert_eq!(core_body(false), json!({ "open": false }));
+    assert_eq!(core_runs_body(true), json!({ "runs": true }));
     assert_eq!(core_stop_body("k_1"), json!({ "id": "k_1" }));
     assert_eq!(
         repo_body("r_1", &Whose::Guest("d09b".into())),

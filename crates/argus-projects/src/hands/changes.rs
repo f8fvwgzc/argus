@@ -66,6 +66,7 @@ impl Hands {
         let of = args.text("of")?.unwrap_or(usual);
         let base = match (of, &self.start) {
             ("branch", Some(start)) => self.or_failed(self.base_of(start))?,
+            ("branch", None) if self.own => self.began.clone(),
             ("branch", None) => {
                 return Err("There is no branch here: you see the files as the default branch has them.".into())
             }
@@ -80,7 +81,9 @@ impl Hands {
         let made = self.turn().made.clone();
         let compared = self.or_failed(self.compared(&base, &made))?;
         let whose = match of {
+            "branch" if self.own && self.start.is_none() => "What is not committed",
             "branch" => "The branch",
+            _ if self.own => "What is not committed",
             _ => "This turn",
         };
         if let Some(wanted) = wanted {

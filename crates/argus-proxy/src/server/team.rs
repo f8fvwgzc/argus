@@ -46,6 +46,7 @@ fn agent_of(agent: TeamAgent) -> Agent {
     match agent {
         TeamAgent::Codex => Agent::Codex,
         TeamAgent::Claude => Agent::Claude,
+        TeamAgent::Argus => Agent::Argus,
     }
 }
 
@@ -380,6 +381,15 @@ impl argus_team::Host for Daemon {
 
     fn graph_tool(&self, folder: &Path, name: &str, args: &Value) -> Result<String, String> {
         self.graph_for_guest(folder, name, args)
+    }
+
+    fn runs_commands(&self) -> bool {
+        cfg!(target_os = "macos")
+    }
+
+    fn run_command(&self, ask: &argus_team::CommandHere) -> Result<String, String> {
+        let walls = super::own::walls_for(self, ask.folder, &[], ask.write, true)?;
+        super::own::run_in(&walls, ask.folder, ask.args, ask.stop)
     }
 
     fn folder_gone(&self, folder: &Path) {

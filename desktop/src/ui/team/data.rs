@@ -856,6 +856,20 @@ impl TeamData {
         );
     }
 
+    /// Lets these agents run commands here too, or no longer: only after the person's click.
+    pub fn set_core_runs(&mut self, workspace: &str, runs: bool, cx: &mut Context<Self>) {
+        let id = workspace.to_string();
+        self.change(
+            core_key(workspace),
+            move |client| calls::set_core_runs(client, &id, runs),
+            Some(match runs {
+                true => core_words::RUNS_ALLOWED,
+                false => core_words::RUNS_NOT_ALLOWED,
+            }),
+            cx,
+        );
+    }
+
     /// Ends what the agent of a member does on this computer now.
     pub fn stop_guest(&mut self, workspace: &str, work: &str, cx: &mut Context<Self>) {
         let (id, of) = (workspace.to_string(), work.to_string());

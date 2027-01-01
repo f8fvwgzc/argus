@@ -2,7 +2,7 @@
 //! (codex-rs/exec/src/exec_events.rs). An event this version does not know is
 //! skipped, so a newer Codex still runs.
 
-use crate::cli::{Dialect, Fence, Start, CODE, GRAPH, MEMORY, THERE_SECONDS};
+use crate::cli::{Dialect, Fence, Start, CODE, CODE_SECONDS, GRAPH, MEMORY, THERE_SECONDS};
 use crate::events::{error_text, is_thread_id, plain_values, shown_path, step_there, text_of, Event};
 use crate::model::Mode;
 use crate::visit::closed::{any_letter, is_pattern};
@@ -87,9 +87,9 @@ fn args(start: &Start) -> Vec<OsString> {
             format!("mcp_servers.{CODE}.default_tools_approval_mode"),
             quoted("approve"),
         );
-        for server in [CODE, GRAPH] {
+        for (server, seconds) in [(CODE, CODE_SECONDS), (GRAPH, THERE_SECONDS)] {
             let mut of = |key: &str, value: String| set(format!("mcp_servers.{server}.{key}"), value);
-            of("tool_timeout_sec", THERE_SECONDS.to_string());
+            of("tool_timeout_sec", seconds.to_string());
             // Codex goes on after a second without a server that has not said what it has, and
             // a computer can be busy for longer. Nothing but these two reaches the code.
             of("required", "true".into());
@@ -522,7 +522,7 @@ mod tests {
         let end = "-c|mcp_servers.local_graph.url=\"http://127.0.0.1:1/mcp/there/k/graph\"|\
                    -c|mcp_servers.team_code.url=\"http://127.0.0.1:1/mcp/there/k/code\"|\
                    -c|mcp_servers.team_code.default_tools_approval_mode=\"approve\"|\
-                   -c|mcp_servers.team_code.tool_timeout_sec=120|-c|mcp_servers.team_code.required=true|-c|mcp_servers.team_code.enabled=true|\
+                   -c|mcp_servers.team_code.tool_timeout_sec=1000|-c|mcp_servers.team_code.required=true|-c|mcp_servers.team_code.enabled=true|\
                    -c|mcp_servers.team_code.omit_tools_from=[\"deferred\"]|\
                    -c|mcp_servers.local_graph.tool_timeout_sec=120|-c|mcp_servers.local_graph.required=true|\
                    -c|mcp_servers.local_graph.enabled=true|\

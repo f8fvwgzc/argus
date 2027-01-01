@@ -403,6 +403,85 @@ fn only_what_git_tracks_and_this_turn_made_is_there() {
 }
 
 #[test]
+fn the_folder_of_the_users_own_agent() {
+    let lab = Lab::new(&[
+        (".gitignore", "*.log\n"),
+        ("AGENTS.md", "Be kind.\n"),
+        ("a.txt", "one\n"),
+    ]);
+    put(&lab.copy.join("notes.txt"), "find me\n");
+    put(&lab.copy.join("debug.log"), "find me\n");
+    put(&lab.copy.join(".env"), "KEY=find me\n");
+    let own = |folder: &Path, write: bool| {
+        let hands = Hands::own(&lab.project(), folder, Some("main"), write);
+        hands.map_err(|error| error.to_string())
+    };
+    // The new files that somebody made here belong to the work, but for those with keys.
+    let hands = own(&lab.copy, true).unwrap();
+    let list = hands.does("list_files", json!({}));
+    assert_eq!(list, "4 files:\n.gitignore\nAGENTS.md\na.txt\nnotes.txt\n");
+    hands.does(
+        "edit_file",
+        json!({ "path": "notes.txt", "old": "find", "new": "found" }),
+    );
+    hands.does(
+        "edit_file",
+        json!({ "path": "AGENTS.md", "old": "kind", "new": "kind and short" }),
+    );
+    for path in [".env", ".claude/settings.json", ".codex/config.toml", ".mcp.json"] {
+        hands.refuses("write_file", json!({ "path": path, "text": "x" }));
+    }
+    let changed = hands.does("show_changes", json!({}));
+    assert!(changed.starts_with("The branch has changed 2 files:\n"), "{changed}");
+    // A file that a command made is there after a look.
+    put(&lab.copy.join("made.txt"), "by a command\n");
+    hands.refuses("read_file", json!({ "path": "made.txt" }));
+    hands.notice().unwrap();
+    hands.does("read_file", json!({ "path": "made.txt" }));
+
+    // The folder in which the user works is only read, also what is new in it.
+    put(&lab.repo.join("mine.txt"), "new\n");
+    let why = own(&lab.repo, true).err().unwrap();
+    assert!(why.ends_with("is not a copy that Argus made"), "{why}");
+    let hands = own(&lab.repo, false).unwrap();
+    hands.does("read_file", json!({ "path": "mine.txt" }));
+    let changed = hands.does("show_changes", json!({}));
+    assert!(changed.contains("mine.txt"), "{changed}");
+
+    // Without a branch to compare with, the last commit is the other side.
+    let hands = Hands::own(&lab.project(), &lab.copy, Some("nowhere"), true).unwrap();
+    for of in ["branch", "mine"] {
+        let changed = hands.does("show_changes", json!({ "of": of }));
+        assert!(
+            changed.starts_with("What is not committed has changed 3 files:\n"),
+            "{changed}"
+        );
+    }
+    // Another folder in its place is not the one that was given, and no other computer is named.
+    std::fs::rename(&lab.copy, lab.top.join("away")).unwrap();
+    let why = hands.refuses("read_file", json!({ "path": "a.txt" }));
+    assert!(why.contains("The folder is not there any more"), "{why}");
+}
+
+#[test]
+fn a_folder_without_a_commit_or_without_git_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let top = dir.path().canonicalize().unwrap();
+    let project = |root: &Path| ProjectInfo {
+        id: "p".into(),
+        name: "new".into(),
+        root: root.to_path_buf(),
+        git: true,
+        default_branch: None,
+        worktrees: Vec::new(),
+    };
+    assert!(Hands::own(&project(&top), &top, None, false).is_err());
+    run(&top, &["init", "-q", "-b", "main", "."]);
+    let why = Hands::own(&project(&top), &top, None, false).err().unwrap().to_string();
+    assert_eq!(why, "there is no commit in this folder yet");
+}
+
+#[test]
 fn files_that_hold_keys_or_guide_agents_stay_closed() {
     let key = "-----BEGIN PRIVATE KEY-----\nfind me\n-----END PRIVATE KEY-----\n";
     let account = r#"{ "type": "service_account", "private_key": "find me" }"#;
@@ -708,7 +787,7 @@ fn an_edit_changes_exactly_one_place() {
         |path: &str, old: &str, new: &str| hands.refuses("edit_file", json!({ "path": path, "old": old, "new": new }));
     assert_eq!(
         edit("a.txt", "three", "3\n3b"),
-        "Changed a.txt from line 3 on. It has 6 lines now."
+        "Changed a.txt from line 3 on. It has 6 lines now, and the lines below moved by +1."
     );
     assert_eq!(lab.text("a.txt"), "one\n  two\n3\n3b\n  two\nend");
     let why = no("a.txt", "two", "x");

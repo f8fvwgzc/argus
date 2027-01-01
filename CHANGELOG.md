@@ -1,5 +1,46 @@
 # Changelog
 
+## v0.10.0 (2027-01-01)
+
+Argus has a small coding agent of its own, and agents of members can run tests at the computer that has the code.
+
+**New: Argus's own agent**
+
+- With a key for the OpenAI or the Anthropic API Argus changes code and runs tests itself, without Codex and without
+  Claude Code. It works on issues of the board, and as your agent in a workspace, also on the computer of a member who has
+  the repository. How it works: [docs/DESKTOP.md](docs/DESKTOP.md#arguss-own-agent).
+- You choose it: take a model of the OpenAI or the Anthropic API in the issue or in **My agent**, or make a rule for *Work* in
+  Settings → AI providers. Every request is billed to your key. So when such a model is only the default, Codex or Claude
+  goes on doing this work while one of them is connected.
+- It is made to read nothing twice. Its requests begin with about 2,000 tokens that are always the same, a conversation
+  grows only at its end, what the graph knows of the task stands in the first message, and lines that it has seen and that
+  did not change are not sent again.
+- Its commands run in a closed box of macOS: they write only in the worktree and in temporary folders, and reach no
+  internet, no home folder, no keychain and no program that runs already.
+
+**New: tests at the computer that has the code**
+
+- The page **Repositories** of a workspace has a second switch, **They can run commands here, such as tests**. It is off at
+  first. When you turn it on, an agent of a member that works on your computer can run tests there, in such a closed box,
+  at most two at a time and 10 minutes each. You see which command runs, and turning the switch off ends it at once.
+  `git` does not work in there: it would give every file of every commit away.
+- It works with Codex, Claude Code and Argus's own agent. Both computers need 0.10.0. An agent that cannot run anything is
+  told so at the start of each turn.
+
+**Changed**
+
+- An agent that works at another member gets what the graph over there knows of the question with its first message. Until
+  now it had to ask for it with more requests.
+- When a member's computer ends the work of an agent in the very moment in which the agent finishes, the answer is not
+  posted any more.
+
+**Not tried, and not in this version**
+
+- Argus's own agent was tried with programs that stand in for the servers of OpenAI and Anthropic, not with the real ones:
+  there was no key. How good its work is with a real model is not known yet, and nobody has measured what it saves.
+- Commands at another member were tried with several engines on one Mac, not between real computers.
+- The page Chat works with Codex only, as before.
+
 ## v0.9.2 (2027-01-01)
 
 A small version with repairs. They come from the first day on which agents changed code between real computers.

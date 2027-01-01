@@ -1,7 +1,7 @@
 //! Whole teams on loopback in one process (lab mode): each with a data folder, a database
 //! and a daemon of its own that is no more than what [`Host`] asks for.
 
-use crate::host::{Agent, Ask, Host, Local, Run, RunEvent, Running, Worktree};
+use crate::host::{Agent, Ask, CommandHere, Host, Local, Run, RunEvent, Running, Worktree};
 use crate::proto::{Fetch, FetchAnswer, Msg, WireShared};
 use crate::records::{MemberRec, PostRec, Refs, Rows, SharedRec};
 use crate::team::{Inner, Pace, Space, Team, TeamOptions, POSTS_KEPT};
@@ -39,6 +39,8 @@ struct Daemon {
     slow: Mutex<Duration>,
     /// The name git has for the user.
     person: Mutex<Option<String>>,
+    /// The commands that agents of members ran here.
+    commands: Mutex<Vec<String>>,
 }
 
 impl Host for Daemon {
@@ -76,6 +78,30 @@ impl Host for Daemon {
     fn graph_tool(&self, folder: &Path, name: &str, args: &Value) -> Result<String, String> {
         let text = std::fs::read_to_string(folder.join("cart.rs")).unwrap_or_default();
         Ok(format!("{name} {args} in {}/cart.rs: {text}", folder.display()))
+    }
+
+    fn runs_commands(&self) -> bool {
+        true
+    }
+
+    /// Two commands are known: `write <file>`, and `wait`, which goes on until it is stopped. As a
+    /// real one could, it says where it runs.
+    fn run_command(&self, ask: &CommandHere) -> Result<String, String> {
+        let line = ask.args["command"].as_str().unwrap_or_default().to_string();
+        self.commands.lock().unwrap().push(line.clone());
+        match line.split_once(' ') {
+            Some(("write", file)) => std::fs::write(ask.folder.join(file), "// by a command\n").unwrap(),
+            _ => assert_eq!(line, "wait"),
+        }
+        while line == "wait" && !ask.stop.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let folders: Vec<String> = ask.write.iter().map(|one| one.display().to_string()).collect();
+        Ok(format!(
+            "{line} in {}, may write in {}",
+            ask.folder.display(),
+            folders.join(", ")
+        ))
     }
 
     fn person(&self) -> Option<String> {
@@ -166,6 +192,7 @@ impl Computer {
             issue_branch: Mutex::new(None),
             slow: Mutex::default(),
             person: Mutex::default(),
+            commands: Mutex::default(),
         });
         let team = Team::with_options(&data, options).unwrap();
         Computer {

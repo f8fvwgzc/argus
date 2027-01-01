@@ -70,6 +70,8 @@ pub struct Fake {
     /// What the next copies say: commits of others, a turn that was cut.
     pub moved: Mutex<bool>,
     pub cut: Mutex<bool>,
+    /// Commands can be run at the other member.
+    pub runs_there: Mutex<bool>,
     /// The files a turn that works changes.
     pub files: Mutex<usize>,
     pub ended: Mutex<Vec<(String, bool)>>,
@@ -276,6 +278,7 @@ impl Fake {
             fits: Mutex::default(),
             moved: Mutex::default(),
             cut: Mutex::default(),
+            runs_there: Mutex::default(),
             files: Mutex::new(2),
             ended: Mutex::default(),
             held: Mutex::default(),
@@ -538,10 +541,15 @@ impl Host for Fake {
         })
     }
 
-    fn graph(&self, project_id: &str, question: &str) -> String {
+    fn graph(&self, at: CodeAt, _: &str, question: &str) -> String {
         self.mate.counts();
-        match (project_id, question.contains("cookie")) {
-            ("prj_api", true) => "[Argus]\nset_cookie in src/auth.ts:42 is called by login.".into(),
+        let cookie = question.contains("cookie");
+        match at {
+            CodeAt::Project("prj_api") if cookie => "[Argus]\nset_cookie in src/auth.ts:42 is called by login.".into(),
+            CodeAt::Copy(folder) if cookie => format!("[Argus]\nset_cookie in the copy {}.", folder.display()),
+            CodeAt::There { turn, repo } if cookie => {
+                format!("[Argus]\nset_cookie of {repo} at the other one, for {turn}.")
+            }
             _ => String::new(),
         }
     }
@@ -659,6 +667,7 @@ impl Host for Fake {
             name: name.unwrap_or_default(),
             places: places.collect(),
             cut: *self.cut.lock().unwrap(),
+            runs: *self.runs_there.lock().unwrap(),
         })
     }
 

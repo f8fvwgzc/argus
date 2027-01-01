@@ -463,11 +463,6 @@ fn an_api_gets_the_whole_talk_each_time() {
     assert!(asked[1].prompt.contains("OpenAI API (gpt-6 · high):\n1. Do it (0)"));
     assert!(asked.iter().all(|a| argus_board::is_board_prompt(&a.prompt)));
 
-    let run = format!("board/issues/{id}/run");
-    let error = b.refused("POST", &run, json!({ "mode": "work" }));
-    assert!(error.contains("OpenAI API cannot change files"), "{error}");
-    assert_eq!(b.read(&id)["run"], planned["run"], "the last run is shown again");
-
     *b.host.api.lock().unwrap() = Arc::new(|_, _| bail!("no credit left"));
     let failed = b.discuss(&id, "x");
     assert_eq!(failed["run"]["error"], "no credit left");

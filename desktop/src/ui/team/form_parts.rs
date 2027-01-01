@@ -15,7 +15,7 @@ use gpui_component::switch::Switch;
 use gpui_component::{Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 
 use super::dialogs::{label, quiet};
-use super::{calls, core_words, link_page};
+use super::{calls, link_page};
 use crate::api::projects::Project;
 use crate::api::team::{LinkPatch, TeamLink, WorkspaceRow};
 use crate::api::{ApiError, Client};
@@ -286,12 +286,12 @@ pub(super) fn tick_folders(
         .into_any_element()
 }
 
-/// Whether agents of members may work on this computer, with what that means (`means`): the
+/// What agents of members may do on this computer (`label`), with what that means (`means`): the
 /// person reads it before the click that sends it.
 pub(super) fn core_switch(
     id: impl Into<gpui::ElementId>,
     on: bool,
-    means: &'static str,
+    (label, means): (&'static str, &'static str),
     disabled: bool,
     p: &Palette,
     click: impl Fn(&bool, &mut Window, &mut App) + 'static,
@@ -300,17 +300,12 @@ pub(super) fn core_switch(
         .flex_1()
         .min_w_0()
         .gap(px(2.))
-        .child(
-            div()
-                .text_size(theme::MESSAGE)
-                .text_color(p.ink)
-                .child(core_words::SWITCH),
-        )
+        .child(div().text_size(theme::MESSAGE).text_color(p.ink).child(label))
         .child(quiet(means, p));
     let switch = Switch::new(id)
         .checked(on)
         .disabled(disabled)
-        .accessibility_label(core_words::SWITCH)
+        .accessibility_label(label)
         .on_click(click);
     h_flex()
         .w_full()

@@ -98,11 +98,12 @@ pub fn earlier_words(member: &Member) -> String {
     )
 }
 
-/// The program behind an agent, as it is written: "Codex", "Claude Code".
+/// The program behind an agent, as it is written: "Codex", "Claude Code", "Argus agent".
 pub fn program(by: &str) -> &str {
     match by {
         "codex" => "Codex",
         "claude" => "Claude Code",
+        "argus" => "Argus agent",
         other => other,
     }
 }

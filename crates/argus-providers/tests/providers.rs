@@ -259,7 +259,7 @@ fn the_first_answer_has_the_shape_of_the_contract() {
     assert_eq!(
         all["providers"][2],
         json!({
-            "id": "openai", "name": "OpenAI API", "kind": "api", "can": ["discuss", "plan", "review"],
+            "id": "openai", "name": "OpenAI API", "kind": "api", "can": ["discuss", "plan", "work", "review"],
             "enabled": true, "state": "no_key", "detail": "No API key yet. Add one to use it.",
             "path": null, "version": null, "key": null, "use_key": false,
             "base_url": "https://api.openai.com/v1", "models": [],

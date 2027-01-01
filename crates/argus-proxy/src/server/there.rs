@@ -11,6 +11,7 @@
 //!
 //! The log has the id of the turn, the tool and the time a call took, never what was asked.
 
+use super::own::{command_tool, RUN_COMMAND};
 use super::{header, lock, messages, panic_text, respond_json, split_url, Daemon, MCP_SLOW};
 use anyhow::{anyhow, Context, Result};
 use argus_mate::{NoWork, PlaceThere, ThereAsk, WorkThere};
@@ -29,6 +30,10 @@ use tiny_http::{Method, Request, Response};
 const PATH: &str = "/mcp/there/";
 /// The largest message of a program: a file that it writes is in it.
 const MESSAGE_MAX: u64 = 8 * 1024 * 1024;
+/// For Codex, whose scripts give up waiting after 30 seconds: each look after that is one more
+/// request with the whole conversation.
+const WAITS: &str = "A script that calls it begins with the line `// @exec: {\"yield_time_ms\": 600000}`, so that \
+                     it waits for the end of the command.";
 /// How often it is asked whether the other computer ended the turn.
 const LOOK: Duration = Duration::from_secs(1);
 /// How long the end of a run waits for a change that is still on its way. The link gives a
@@ -91,6 +96,8 @@ pub(super) struct Began {
     /// The repositories by the names the agent reads, in the order they were asked for.
     pub repos: Vec<(String, String)>,
     pub write: bool,
+    /// Commands can be run there.
+    pub runs: bool,
 }
 
 /// What stands behind the two addresses of one run.
@@ -113,8 +120,18 @@ struct Changes {
 }
 
 impl Behind {
-    fn names(&self) -> Vec<&str> {
+    pub(super) fn names(&self) -> Vec<&str> {
         self.began.repos.iter().map(|(name, _)| name.as_str()).collect()
+    }
+
+    /// The tools for the files, as they are listed, and the one for commands behind them.
+    pub(super) fn tools(&self) -> &[Value] {
+        &self.tools
+    }
+
+    /// Whether commands can be run there.
+    pub(super) fn runs(&self) -> bool {
+        self.began.runs
     }
 
     /// The repository of this name.
@@ -183,6 +200,11 @@ pub(super) struct Key<'a> {
 }
 
 impl Key<'_> {
+    /// What stands behind them, for an agent in this process.
+    pub(super) fn behind(&self) -> Arc<Behind> {
+        self.behind.clone()
+    }
+
     /// The addresses, below the one of the daemon's own tools.
     pub(super) fn addresses(&self, mcp: &str) -> argus_board::There {
         let of = |what: &str| format!("{mcp}/there/{}/{what}", self.key);
@@ -211,7 +233,7 @@ fn new_key() -> Result<String> {
 
 /// Which of the two addresses.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Side {
+pub(super) enum Side {
     Code,
     Graph,
 }
@@ -265,6 +287,7 @@ impl Daemon {
             work: work.id,
             repos: repos.collect(),
             write: ask.write,
+            runs: work.runs,
         };
         let places = work.places.into_iter().map(|place| PlaceThere {
             repo: place.rid,
@@ -277,17 +300,28 @@ impl Daemon {
             name: work.name,
             places: places.collect(),
             cut: work.cut,
+            runs: work.runs,
         };
         Ok((began, told))
     }
 
-    /// The addresses of a run, which are of nobody else.
-    pub(super) fn key_for(&self, turn: &str, began: Began) -> Result<Key<'_>> {
+    /// The addresses of a run, which are of nobody else. `scripts`: its program calls the tools
+    /// out of scripts.
+    pub(super) fn key_for(&self, turn: &str, began: Began, scripts: bool) -> Result<Key<'_>> {
         let key = new_key()?;
         let names: Vec<String> = began.repos.iter().map(|(name, _)| name.clone()).collect();
+        let mut tools = self.reach()?.tools(began.write, &names);
+        tools.extend(began.runs.then(|| {
+            let mut tool = command_tool(&names, true);
+            if scripts {
+                let about = tool["description"].as_str().unwrap_or_default();
+                tool["description"] = json!(format!("{about} {WAITS}"));
+            }
+            tool
+        }));
         let behind = Arc::new(Behind {
             turn: turn.to_string(),
-            tools: self.reach()?.tools(began.write, &names),
+            tools,
             began,
             changes: Mutex::default(),
             done: Condvar::new(),
@@ -300,7 +334,8 @@ impl Daemon {
         })
     }
 
-    /// Do `run`, and stop its turn when the other computer ends the work. Gives why with it.
+    /// Do `run`, and stop its turn when the other computer ends the work. Gives why with it, also
+    /// when the run was over before its turn could be stopped.
     pub(super) fn while_open<T>(&self, turn: &str, work: &str, run: impl FnOnce() -> T) -> (T, Option<String>) {
         let (ended, waits) = channel::<()>();
         std::thread::scope(|scope| {
@@ -319,7 +354,11 @@ impl Daemon {
             });
             let ran = run();
             drop(ended);
-            (ran, looks.join().unwrap_or_default())
+            let why = looks.join().unwrap_or_default();
+            (
+                ran,
+                why.or_else(|| self.reach().ok().and_then(|reach| reach.over(work))),
+            )
         })
     }
 
@@ -424,7 +463,7 @@ impl Daemon {
     }
 
     /// Do one call at the other computer. An error is a sentence for the agent.
-    fn call_from(&self, behind: &Behind, side: Side, raw: &str, mut args: Value) -> Result<String, String> {
+    pub(super) fn call_from(&self, behind: &Behind, side: Side, raw: &str, mut args: Value) -> Result<String, String> {
         let (tool, note, rid, changes) = match side {
             Side::Code => {
                 let (tool, changes) = behind.code_tool(raw)?;
@@ -461,7 +500,12 @@ impl Daemon {
                 Err("Argus could not do this call. Try another way.".to_string())
             })
         };
+        // In a statement of its own: what is locked in the head of a `match` stays so to its end.
+        let over = lock(&behind.changes).closed;
         let answer = match changes {
+            // The end of the run does not wait for a command: the other computer ends it then.
+            _ if tool == RUN_COMMAND && over => Err("This turn is over.".to_string()),
+            _ if tool == RUN_COMMAND => ask(),
             true => behind.changing(ask),
             false => ask(),
         };
@@ -616,6 +660,7 @@ mod tests {
                     .map(|name| (name.to_string(), format!("r_{name}")))
                     .collect(),
                 write: true,
+                runs: false,
             },
             tools: vec![
                 tool("read_file", true),

@@ -121,7 +121,7 @@ pub(super) const THERE: &[(&str, &str)] = &[
     ("the tests you ran with their result, what is open", "the tests that should run, what is open"),
     (
         "You may write in the folders marked `write`.",
-        "You may write in the repositories marked `write`, only with the tools of `team_code`.",
+        "You may write in the repositories marked `write`, only with the tools of `team_code`. You can run nothing there.",
     ),
     (
         "Argus began the merge in the folders marked `write`.",
@@ -140,6 +140,61 @@ pub(super) const THERE: &[(&str, &str)] = &[
     (
         "Its changes are still in the folder and not committed: keep",
         "Its changes are still there and not committed, `show_changes` lists them: keep",
+    ),
+];
+
+/// What a turn at another computer is told in the place of a sentence of [`THERE`] when the person
+/// there lets it run commands.
+pub(super) const RUNS: &[(&str, &str)] = &[
+    (
+        "Add the tests the work needs. You can run nothing there: say which tests should run, or ask an agent that has the repository, such as `@<name>-agent run the tests of src/auth.ts`.",
+        "Add the tests the work needs and run those of what you touched with `run_command`: it runs there. There is no network: name a missing package and check what works without it.",
+    ),
+    ("the tests that should run, what is open", "the tests you ran with their result, what is open"),
+    // The person can have changed it since the turn before.
+    ("You can run nothing there.", "Tests run there with `run_command`."),
+    (
+        "You can run nothing there: say which tests should run.",
+        "Run the tests of these files with `run_command`. There is no network.",
+    ),
+    ("before you build on them.", "before you build on them, and run the tests again."),
+];
+
+/// What Argus's own agent is told in the place of a sentence above: it has one list of tools,
+/// and they take paths from the folder of a repository. Those for a turn here first, then those
+/// for a turn at another computer.
+pub(super) const OWN: &[(&str, &str)] = &[
+    (
+        "The block lists the folders you may read, each with its branch and state. This run is read-only.",
+        "Your tools reach the repositories that the block lists, each with its branch and state. This turn is read-only.",
+    ),
+    (
+        "Write in the folders marked `write`: Argus made them for this branch. The others are for reading.",
+        "Change files in the repositories marked `write`: your tools work in folders that Argus made for this branch. The others are for reading.",
+    ),
+    (
+        "You may write in the folders marked `write`.",
+        "You may change files in the repositories marked `write`.",
+    ),
+    (
+        "Argus began the merge in the folders marked `write`.",
+        "Argus began the merge in the repositories marked `write`.",
+    ),
+    (
+        "It is on another member's computer and your own folder is empty: only the tools of `team_code` and `local_graph` reach the repositories that the block lists.",
+        "It is on another member's computer: your tools reach the repositories that the block lists.",
+    ),
+    (
+        "The code is on another member's computer and your own folder is empty: only the tools of `team_code` and `local_graph` reach it. Change it with `write_file` and `edit_file`, in the repositories marked `write`.",
+        "The code is on another member's computer: your tools reach it. Change files in the repositories marked `write`.",
+    ),
+    (
+        "You may write in the repositories marked `write`, only with the tools of `team_code`.",
+        "You may change files in the repositories marked `write`.",
+    ),
+    (
+        "Argus began the merge on another member's computer and your own folder is empty: only the tools of `team_code` and `local_graph` reach the files.",
+        "Argus began the merge on another member's computer: your tools reach the files.",
     ),
 ];
 

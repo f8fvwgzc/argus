@@ -65,6 +65,9 @@ pub struct WorkspaceRec {
     /// Without a word it was not decided, which is no. An earlier version loses this one too.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agents_here: Option<bool>,
+    /// They may run commands here too, such as tests. Only with `agents_here`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub runs_here: bool,
     /// The user's name as it was typed on this computer. The admin's list can have another one.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub my_name: String,

@@ -132,8 +132,8 @@ pub struct Visited {
 
 /// Why a turn was not started.
 #[derive(Debug)]
-struct Not {
-    why: String,
+pub(crate) struct Not {
+    pub why: String,
     end: VisitEnd,
     busy: bool,
 }
@@ -145,6 +145,23 @@ pub enum Unfit {
     TooOld { version: String, needs: String },
     /// Something else, in a sentence for the user.
     Other(String),
+}
+
+impl Not {
+    /// What is told of the turn. `thread`: the conversation it was to go on in.
+    pub(crate) fn visited(self, thread: Option<String>) -> Visited {
+        Visited {
+            thread,
+            thread_lost: false,
+            answer: None,
+            why: Some(self.why),
+            end: self.end,
+            busy: self.busy,
+            tokens: None,
+            ms: 0,
+            items: Vec::new(),
+        }
+    }
 }
 
 impl From<String> for Not {
@@ -187,17 +204,7 @@ impl Board {
         let began = Instant::now();
         let thread = visit.thread.clone();
         let done = self.shared.visit(host, visit, seen);
-        let mut visited = done.unwrap_or_else(|not| Visited {
-            thread,
-            thread_lost: false,
-            answer: None,
-            why: Some(not.why),
-            end: not.end,
-            busy: not.busy,
-            tokens: None,
-            ms: 0,
-            items: Vec::new(),
-        });
+        let mut visited = done.unwrap_or_else(|not| not.visited(thread));
         visited.ms = began.elapsed().as_millis() as u64;
         visited
     }
@@ -248,9 +255,11 @@ impl Board {
                 left.iter().for_each(|process| process.signal(Signal::Kill));
             });
         }
+        crate::walls::end_left(data_dir);
         for dir in [dir, temps(data_dir)] {
             let _ = std::fs::remove_dir_all(dir);
         }
+        crate::walls::clear_caches(data_dir);
     }
 
     /// How many turns for workspaces go on.
@@ -260,26 +269,30 @@ impl Board {
 }
 
 /// The folders of a turn, without symbolic links.
-struct Folders {
-    dir: PathBuf,
+pub(crate) struct Folders {
+    pub dir: PathBuf,
     /// Without `dir` and those of `write`.
-    read: Vec<PathBuf>,
-    write: Vec<PathBuf>,
+    pub read: Vec<PathBuf>,
+    pub write: Vec<PathBuf>,
 }
 
 impl Folders {
     fn of(visit: &Visit) -> Result<Folders, Not> {
-        let there = |path: &PathBuf| {
+        Folders::new(&visit.folder, &visit.read, &visit.write)
+    }
+
+    pub(crate) fn new(dir: &Path, reads: &[PathBuf], writes: &[PathBuf]) -> Result<Folders, Not> {
+        let there = |path: &Path| {
             let real = path.canonicalize().ok().filter(|real| real.is_dir());
             real.ok_or_else(|| Not::from(format!("The folder {} is not there.", name(path))))
         };
-        let dir = there(&visit.folder)?;
-        let write: Vec<PathBuf> = visit.write.iter().map(there).collect::<Result<_, _>>()?;
+        let dir = there(dir)?;
+        let write: Vec<PathBuf> = writes.iter().map(|folder| there(folder)).collect::<Result<_, _>>()?;
         if !write.is_empty() && !write.contains(&dir) {
             return Err("A turn that changes files has to run in one of the folders it may change.".into());
         }
         let mut read = Vec::new();
-        for folder in &visit.read {
+        for folder in reads {
             let folder = there(folder)?;
             if folder != dir && !write.contains(&folder) && !read.contains(&folder) {
                 read.push(folder);
@@ -288,7 +301,7 @@ impl Folders {
         Ok(Folders { dir, read, write })
     }
 
-    fn all(&self) -> Vec<&PathBuf> {
+    pub(crate) fn all(&self) -> Vec<&PathBuf> {
         let more = self.write.iter().filter(|folder| **folder != self.dir);
         [&self.dir].into_iter().chain(&self.read).chain(more).collect()
     }
@@ -416,7 +429,7 @@ impl Shared {
 }
 
 /// Pass on the rows that are new since the last time.
-fn tell(steps: &Steps, told: &mut u64, seen: &mut dyn FnMut(&Item)) {
+pub(crate) fn tell(steps: &Steps, told: &mut u64, seen: &mut dyn FnMut(&Item)) {
     let (news, now) = steps.talk().news(*told);
     *told = now;
     for item in &news {
@@ -526,8 +539,9 @@ fn start(host: &dyn Host, visit: &Visit, folders: Folders, own: Option<&OwnTemp>
     Ok((start, variables))
 }
 
-/// What the turn can reach.
-fn fence(host: &dyn Host, visit: &Visit, folders: &Folders, codex: bool) -> Result<Fence, Not> {
+/// What is closed to a turn in these folders, whatever runs it, and where git keeps what belongs
+/// to them. `more`: closed too, in these folders as well.
+pub(crate) fn closed_to(host: &dyn Host, folders: &Folders, more: &[PathBuf]) -> Result<(Closed, Vec<PathBuf>), Not> {
     let home = host.home().and_then(|home| home.canonicalize().ok());
     let home = home.ok_or("Argus does not find your home folder, so it cannot close your files to your agent.")?;
     let temp = system_temp();
@@ -560,10 +574,6 @@ fn fence(host: &dyn Host, visit: &Visit, folders: &Folders, codex: bool) -> Resu
         let why = "holds other files of yours too, so your agent cannot work there. Choose a folder in it.";
         return Err(format!("The folder {} {why}", name(folder)).into());
     }
-    if let Some(folder) = folders.write.iter().find(|folder| codex && is_pattern(folder)) {
-        let why = "has one of the letters * ? [ ] in its path. Codex cannot change files there.";
-        return Err(format!("The folder {} {why}", name(folder)).into());
-    }
     // A home folder that is a repository itself is no part of the work.
     let is_of_work = |git: &PathBuf| git.parent().is_none_or(|top| !home.starts_with(top));
     let mut git: Vec<PathBuf> = all.iter().filter_map(|folder| repository(folder)).collect();
@@ -578,6 +588,22 @@ fn fence(host: &dyn Host, visit: &Visit, folders: &Folders, codex: bool) -> Resu
     };
     closed.open.extend(git.iter().cloned());
     closed.open.extend(tools(&home));
+    closed.files.extend(more.iter().filter_map(|path| real(path)));
+    Ok((closed, git))
+}
+
+/// What the turn can reach.
+fn fence(host: &dyn Host, visit: &Visit, folders: &Folders, codex: bool) -> Result<Fence, Not> {
+    let (mut closed, git) = closed_to(host, folders, &visit.closed)?;
+    let home = host
+        .home()
+        .and_then(|home| home.canonicalize().ok())
+        .unwrap_or_default();
+    let (all, temp) = (folders.all(), system_temp());
+    if let Some(folder) = folders.write.iter().find(|folder| codex && is_pattern(folder)) {
+        let why = "has one of the letters * ? [ ] in its path. Codex cannot change files there.";
+        return Err(format!("The folder {} {why}", name(folder)).into());
+    }
     if codex {
         closed.open.extend(files_of_codex(&visit.cli.program, &home));
         // With the program in it, the folder of its settings is closed file by file. These two
@@ -594,7 +620,6 @@ fn fence(host: &dyn Host, visit: &Visit, folders: &Folders, codex: bool) -> Resu
             .open
             .push(settings.canonicalize().unwrap_or(settings).join("git"));
     }
-    closed.files.extend(visit.closed.iter().filter_map(|path| real(path)));
     for folder in all {
         let changes = folders.write.iter().any(|write| write.as_path() == folder);
         closed.close_secrets(folder, codex && changes);
@@ -729,7 +754,7 @@ impl CodexSettings {
 }
 
 /// Of the variables of the user's terminal the basic ones, and `more`.
-fn variables(more: &[String]) -> Variables {
+pub(crate) fn variables(more: &[String]) -> Variables {
     let all = terminal::variables().unwrap_or_else(|| {
         let own = std::env::vars_os();
         own.filter_map(|(name, value)| Some((name.into_string().ok()?, value)))
@@ -760,7 +785,7 @@ fn numbers(text: &str) -> Option<[u64; 3]> {
 /// The folder of macOS for the temporary files of this user. Apple's git and compilers keep a
 /// file there, whatever `TMPDIR` says, and git takes seconds where it cannot.
 #[cfg(target_os = "macos")]
-fn system_temp() -> Option<PathBuf> {
+pub(crate) fn system_temp() -> Option<PathBuf> {
     let mut path = [0u8; 1024];
     // SAFETY: confstr writes at most the given length to `path`, a zero at the end.
     let length = unsafe { libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, path.as_mut_ptr().cast(), path.len()) };
@@ -770,7 +795,7 @@ fn system_temp() -> Option<PathBuf> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn system_temp() -> Option<PathBuf> {
+pub(crate) fn system_temp() -> Option<PathBuf> {
     None
 }
 
@@ -788,10 +813,10 @@ fn temps(data_dir: &Path) -> PathBuf {
 
 /// The folder for the temporary files of one turn of Claude Code: gone with it. All others in
 /// the same folder are closed to the turn.
-struct OwnTemp(PathBuf);
+pub(crate) struct OwnTemp(PathBuf);
 
 impl OwnTemp {
-    fn make(data_dir: &Path) -> Result<OwnTemp, Not> {
+    pub(crate) fn make(data_dir: &Path) -> Result<OwnTemp, Not> {
         let parent = temps(data_dir);
         let mut tries = 0;
         loop {
@@ -809,7 +834,7 @@ impl OwnTemp {
     }
 
     /// As a sandbox knows it.
-    fn real(&self) -> PathBuf {
+    pub(crate) fn real(&self) -> PathBuf {
         self.0.canonicalize().unwrap_or_else(|_| self.0.clone())
     }
 }
@@ -843,11 +868,11 @@ impl Process {
 
 /// The program of a turn that goes on, in a file for the daemon after this one: when this one
 /// is killed nobody ends the program, and it would change the agent's copy beside the next turn.
-struct Noted(PathBuf);
+pub(crate) struct Noted(PathBuf);
 
 impl Noted {
     /// `None` when it is over already, or cannot be written down: the turn goes on without.
-    fn of(data_dir: &Path, id: u32) -> Option<Noted> {
+    pub(crate) fn of(data_dir: &Path, id: u32) -> Option<Noted> {
         let (seconds, micros) = began(id)?;
         let dir = data_dir.join(RUNNING);
         let file = dir.join(format!("{}.run", new_id("p")));

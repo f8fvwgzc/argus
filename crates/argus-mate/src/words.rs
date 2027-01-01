@@ -3,6 +3,7 @@
 
 use crate::host::{NotReady, Reason};
 use crate::time::clock;
+use crate::OWN;
 use serde::{Deserialize, Serialize};
 
 /// Why a post waits, as one word: the app and the members' computers make their own
@@ -217,17 +218,20 @@ pub(crate) fn too_long(minutes: u64, changes: bool) -> String {
     }
 }
 
-/// Who else wrote a commit, as its history names the program.
-pub(crate) fn co_author(id: &str) -> &'static str {
+/// Who else wrote a commit, as its history names the program. Argus's own agent has no
+/// address; the sentence above this line names it.
+pub(crate) fn co_author(id: &str) -> Option<&'static str> {
     match id {
-        "claude" => "Co-authored-by: Claude <noreply@anthropic.com>",
-        _ => "Co-authored-by: Codex <noreply@openai.com>",
+        OWN => None,
+        "claude" => Some("Co-authored-by: Claude <noreply@anthropic.com>"),
+        _ => Some("Co-authored-by: Codex <noreply@openai.com>"),
     }
 }
 
 /// The program, as its maker calls it.
 pub(crate) fn program(id: &str) -> &'static str {
     match id {
+        OWN => "Argus agent",
         "claude" => "Claude Code",
         _ => "Codex",
     }

@@ -389,6 +389,7 @@ impl Space {
             .rec
             .agents_here
             .filter(|_| !old.rec.removed && old.admin == self.admin);
+        self.rec.runs_here = old.rec.runs_here && self.rec.agents_here == Some(true);
         self.rec.created_at = old.rec.created_at;
         self.index = old.index.clone();
         self.drafts = old.drafts.clone();

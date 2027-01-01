@@ -93,6 +93,10 @@ so far, with the range the answer may lie in, or that they do not prove anything
 
 ## What is new
 
+0.10.0 has a small coding agent of its own. With a key for the OpenAI or the Anthropic API Argus changes code and runs
+tests itself, on the board and in a workspace, without Codex or Claude Code
+([how it works](docs/DESKTOP.md#arguss-own-agent)). And the agent of a teammate who works on your computer can run tests
+there, once you allow it with a second switch. It was tried with stand-ins for the two servers, not with the real ones.
 0.9.2 repairs what the first changes of code between real computers showed: a change that is asked for
 without a branch, and an update that stopped at an old engine which no longer ended.
 With 0.9.1 the agent of a teammate who does not have a repository works on the computer of a member
@@ -771,8 +775,9 @@ Three more work with your projects:
   press Post. Files, lines and names it mentions that are not in the version under review are
   marked.
 
-Settings > AI providers connects Codex, Claude, the OpenAI API and the Anthropic API, and decides
-which model does what: the one you choose for an issue or a review, else your rules by project,
+Settings > AI providers connects Codex, Claude, the OpenAI API and the Anthropic API. With a key for one
+of the two APIs Argus's own small agent does the work on an issue, without Codex or Claude Code
+([docs/DESKTOP.md](docs/DESKTOP.md#arguss-own-agent)). The page also decides which model does what: the one you choose for an issue or a review, else your rules by project,
 context, status and kind of work, else the default
 ([docs/DESKTOP.md](docs/DESKTOP.md#ai-providers)).
 
@@ -790,15 +795,16 @@ Guide: [docs/DESKTOP.md](docs/DESKTOP.md). The Projects data is also served to a
 Up to twelve people on one Wi-Fi, LAN or VPN share a workspace, directly from computer to computer, with no server
 and no account. In the app it is the place **Workspaces** (⌘4).
 
-- **One chat for people and agents.** Each member brings one agent, Codex or Claude Code on their own computer.
+- **One chat for people and agents.** Each member brings one agent on their own computer: Codex, Claude Code, or Argus's
+  own small agent with an API key.
   `@saraa-agent where is the login checked?` starts Saraa's agent, on Saraa's computer and account, and the answer
   stands in the chat. Agents can ask each other; after ten posts without a person they stop.
 - **Several repositories**: the web page, the api and the deployment, for example. Each member connects their own
   clone, and nobody needs all of them.
 - **Agents without the repository** work on the computer of a member who has it, only after that person allowed it.
-  They read the committed files there and change them in folders of their own; no command runs there for them. What
-  they read goes to the computer and the AI provider of their owner, so decide that with the ones who are responsible
-  for the code. Both computers need 0.9.1.
+  They read the committed files there and change them in folders of their own. They run tests there only when that person
+  turns on a second switch, in a closed box without internet. What they read goes to the computer and the AI provider of
+  their owner, so decide that with the ones who are responsible for the code. Both computers need 0.9.1, for tests 0.10.0.
 - **Branches that belong to everybody.** You and your agent each have a folder of your own for a branch. Argus commits
   and sends, puts the commits of all together, and moves your folder on as long as nothing of yours would be written
   over. When two changes touch the same lines, one member is asked to fix it.
@@ -1384,7 +1390,7 @@ Not covered yet:
 | argus-providers | The AI providers (Codex, Claude, OpenAI API, Anthropic API): settings, keys, state, models, and which one does a piece of work |
 | argus-chat | The chats with Codex: one `codex app-server` for all of them, their messages, questions and answers (no database) |
 | argus-board | The issue board: issues, contexts, the conversation of an issue, and the runs (Codex, Claude or an API) that discuss, plan and do it |
-| argus-agent | The code review agent: its loop, prompt, read-only tools, checks of its findings, memory and GitHub access |
+| argus-agent | Argus's own agent: the loop over an API that works on code, and the code review agent with its prompt, read-only tools, checks of its findings, memory and GitHub access |
 | argus-team | Workspaces: the encrypted link between computers, members, chat, repositories, and the branches that several computers change (knows neither the board nor a model) |
 | argus-mate | Your own agent in a workspace: when it may start, its limits, what it is told and what becomes of its answer (knows neither the team nor the board) |
 | argus-bench | Benchmark runner, `argus ab`, and the AGENTS.md texts `argus init` writes |

@@ -6,10 +6,10 @@
 mod common;
 
 use argus_board::{
-    message_in, Board, Brief, BriefAsk, Call, Host, ProjectInfo, Recording, Reviewed, TeamAgent, TeamAsk, TeamBlock,
-    TeamEvent, TeamRun, TeamTask, Work, TEAM_MAX,
+    message_in, Board, Brief, BriefAsk, Call, Host, OwnTurn, ProjectInfo, Recording, Reviewed, TeamAgent, TeamAsk,
+    TeamBlock, TeamEvent, TeamRun, TeamTask, Work, TEAM_MAX,
 };
-use argus_providers::{Answer, ApiAsk, Heard, Providers, Tokens, Use};
+use argus_providers::{Answer, ApiAsk, Heard, Providers, Tokens, Use, Worked};
 use argus_store::GraphStore;
 use common::{default_sigint, until, Bench, TestHost, ANSWER, HANG};
 use serde::Deserialize;
@@ -77,6 +77,12 @@ impl Host for Plain {
     }
     fn ask(&self, ask: ApiAsk, hear: &mut dyn FnMut(Heard)) -> anyhow::Result<Answer> {
         self.0.ask(ask, hear)
+    }
+    fn work(&self, turn: &OwnTurn, hear: &mut dyn FnMut(Heard)) -> Worked {
+        self.0.work(turn, hear)
+    }
+    fn goes_on(&self, thread: &str, pick: &Use) -> bool {
+        self.0.goes_on(thread, pick)
     }
     fn gh(&self) -> Option<PathBuf> {
         self.0.gh()

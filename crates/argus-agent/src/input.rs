@@ -15,7 +15,7 @@ use serde_json::Value;
 
 /// What a call gets that was open when the daemon went away: a provider
 /// refuses a conversation with a call that has no answer.
-pub(crate) const UNANSWERED: &str = "Error: the review was stopped before this call ended.";
+pub(crate) const UNANSWERED: &str = "Error: it was stopped before this call ended.";
 
 /// The two APIs: how a conversation is written, and who sends it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +72,14 @@ pub(crate) struct Output {
     pub id: String,
     pub text: String,
     pub ok: bool,
+}
+
+/// A call and what it gave, as the conversation has them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Exchange {
+    pub tool: String,
+    pub args: Value,
+    pub output: String,
 }
 
 impl From<ProviderId> for Form {
@@ -133,6 +141,14 @@ impl Form {
         match open.as_slice() {
             [] => Vec::new(),
             open => self.outputs(open),
+        }
+    }
+
+    /// The calls of the conversation that were answered, in the order of the answers.
+    pub(crate) fn exchanges(self, input: &[Value]) -> Vec<Exchange> {
+        match self {
+            Form::Responses => openai::input::exchanges(input),
+            Form::Messages => claude::input::exchanges(input),
         }
     }
 

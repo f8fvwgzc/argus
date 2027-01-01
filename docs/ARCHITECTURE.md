@@ -1408,6 +1408,20 @@ The daemon answers for the review and the recording through `Host::review` and
 `Host::recording`, and names the `gh` through `Host::gh`; the board itself keeps nothing of
 this call in the database.
 
+**Commands in walls** (`walls.rs`): every command of Argus's own agent, and of an agent of another member that works here,
+runs under `sandbox-exec` with a profile made for it. Everything is denied that the profile does not name: it writes in the
+copies of the turn, in a `TMPDIR` of its own and in the folder for caches, reads these, the tools and what is open to all,
+and asks no service of the system that tests do not need. None can move or remove those folders themselves: a link in the
+place of one would lead the next command, or Argus, which works without walls, to the files of the user. What is closed by
+its name in the copy (keys, and what guides other agents) is closed in the other folders too. The agent of another member
+reads nothing of what git keeps, as that has every file of every commit. Network: only the addresses of this computer, and
+there not the ports on which something listened before the command began, neither to ask nor to listen. Each command asks for a service name of its own that does not exist. By it its processes
+are found again, also those that left its group, and ended with it. What was found out about `sandbox-exec` stands in the
+module, as Apple describes little of it.
+
+`own.rs` starts a turn of Argus's own agent for an issue, and `visit_own` one for a workspace, with the same limits on how
+many go on at once as for the two programs.
+
 ## argus-agent
 
 The Reviewer (`desktop/DESIGN.md` section 9). `claims.rs` looks up the files, lines and names
@@ -1424,6 +1438,24 @@ this daemon is read from its session, which knows more than was written of it ye
 `repeats.rs` asks the host for what a folder had already that comes closest to the functions and tables
 a change adds (`Host::nearby`), and puts those that stand in the version under review into the
 first message, as candidates to judge. Without a graph, or when it fails, the review starts without.
+
+**The agent that works on code** is in `work/`. It knows neither the board nor a workspace: whoever starts a turn gives
+it a `Bench` with its tools.
+
+| Module | Role |
+|---|---|
+| `mod.rs` | `work`: one turn. `Bench`: the tools, carrying out a call, whether a call changes something, and how a step is shown |
+| `turn.rs` | The loop: ask the provider, carry out the calls (those that only read side by side, the others one after the other), and the limits of a turn |
+| `kept.rs` | The conversation in the daemon's database, item by item as the provider gets it. One that is large and has gone cold is over; the caller then begins a new one |
+| `again.rs` | The same lines of a file or the same search, asked for again while nothing changed: one line in the place of the text |
+| `prompt.rs` | The rules in front of every request. Nothing in them depends on the project, the settings or the time |
+
+Every request is the one before it with more at its end, so that the provider finds the beginning in its cache. Two
+things may break that: leaving out old outputs, all in one go, from 120,000 tokens on, and a new conversation. Nothing
+else may change what was sent.
+
+The `Bench` of the daemon is `argus-proxy/src/server/own.rs`. Its tools for files are `argus-projects/src/hands.rs`, the
+same that an agent of another member gets; its commands run in `argus-board/src/walls.rs`.
 
 ## argus-chat
 

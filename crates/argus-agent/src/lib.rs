@@ -15,6 +15,7 @@
 //! | `repeats` | what a change adds, beside the closest things there were, for the model to judge |
 //! | `git`, `snapshot`, `github`, `process` | the repository, its files as they are now, the `gh` CLI |
 //! | `memory`, `session`, `settings` | past work and facts, one review's state, the token limit |
+//! | `work` | the small agent that changes code: another loop over the same two APIs |
 //!
 //! Which model answers, its address and its key come from `argus-providers`.
 
@@ -46,6 +47,7 @@ mod tests;
 mod text;
 mod tools;
 mod verdict;
+mod work;
 
 use anyhow::Result;
 pub use argus_projects::{Call, ProjectInfo};
@@ -56,6 +58,7 @@ pub use repeats::{ChangedFile, Existing, Nearby};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+pub use work::{forget, goes_on, work, Bench, WorkAsk, WorkEnd, Worked};
 
 /// What the agent needs of the daemon.
 pub trait Host: Send + Sync + 'static {

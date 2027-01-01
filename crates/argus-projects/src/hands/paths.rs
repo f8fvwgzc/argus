@@ -16,7 +16,7 @@ const PATTERN_ROOM: usize = 4 << 20;
 
 /// The name under which a Mac finds the file: capitals and the way an accent is written make no
 /// difference, and neither do a few letters that have the same capital (`s` has two).
-pub(super) fn folded(name: &str) -> String {
+pub(crate) fn folded(name: &str) -> String {
     if name.is_ascii() {
         return name.to_ascii_lowercase();
     }
@@ -95,7 +95,7 @@ pub(super) fn may_change(path: &str) -> Result<(), String> {
             shown(path)
         ));
     }
-    if guides_agents(path) || guides_agents(&folded(path)) {
+    if guides_agents(path) {
         return Err(format!(
             "{} says how agents work here, and only a person changes that. Leave it as it is.",
             shown(path)

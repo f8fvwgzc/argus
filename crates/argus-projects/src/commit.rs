@@ -12,6 +12,7 @@
 use crate::actions::{stopped_at, LIMIT};
 use crate::checkout::made_here;
 use crate::git;
+use crate::hands::paths::folded;
 use crate::lane::Copy;
 use crate::quiet::{hold_for_a_step, Quiet};
 use crate::review::{entries, is_nested, path_of, stage_some, unread, FileRow};
@@ -106,11 +107,11 @@ fn real_inside(root: &Path, path: &Path) -> Option<PathBuf> {
 }
 
 /// What says how agents work in a project, in small letters.
-const FOR_AGENTS: [&str; 3] = [".claude", ".codex", ".mcp.json"];
+pub const FOR_AGENTS: [&str; 3] = [".claude", ".codex", ".mcp.json"];
 
 /// Whether the file says how agents work here: what they may start, and what is started for them.
 pub(crate) fn guides_agents(path: &str) -> bool {
-    let is_one = |part: &str| FOR_AGENTS.iter().any(|name| part.eq_ignore_ascii_case(name));
+    let is_one = |part: &str| FOR_AGENTS.contains(&folded(part).as_str());
     path.split('/').any(is_one)
 }
 
@@ -478,6 +479,23 @@ fn commit_changes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_guides_agents_is_known_however_it_is_written() {
+        // For most Macs the last one is `.mcp.json` too.
+        for path in [
+            ".claude/settings.json",
+            "web/.CLAUDE",
+            ".Codex/a.toml",
+            "a/.mcp.json",
+            ".mcp.j\u{17f}on",
+        ] {
+            assert!(guides_agents(path), "{path}");
+        }
+        for path in ["claude/a.md", ".claude.md", "mcp.json", "AGENTS.md", ".mcp.json5"] {
+            assert!(!guides_agents(path), "{path}");
+        }
+    }
 
     #[test]
     fn a_key_is_seen_in_what_a_file_says() {

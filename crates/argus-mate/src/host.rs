@@ -6,7 +6,7 @@ use argus_providers::{Tokens, Use};
 use argus_store::GraphStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The daemon, as the agent sees it. No lock of this crate is held while one of these is
 /// called, so each may take locks of its own.
@@ -56,9 +56,10 @@ pub trait Host: Send + Sync + 'static {
     /// The facts and posts for a turn, between their two marks: every word of a teammate is
     /// inside. Nothing stands above the first mark, as this crate puts its own sentence there.
     fn block(&self, ask: &BlockAsk) -> Option<Block>;
-    /// What the graph of a project knows about a question; empty when that is nothing. Only
-    /// what the code says, and nothing of the user's memory: the answer goes to the team.
-    fn graph(&self, project_id: &str, question: &str) -> String;
+    /// What the graph of the code at a place knows about a question; empty when that is
+    /// nothing, or when it takes too long. Only what the code says, and nothing of the user's
+    /// memory: the answer goes to the team. `name`: the repository as the workspace calls it.
+    fn graph(&self, at: CodeAt, name: &str, question: &str) -> String;
     /// One run of the program. `hear` gets each of its rows, as the board shows them, when it
     /// is made and whenever it changes.
     fn run(&self, run: Run, hear: &mut dyn FnMut(Value)) -> Ran;
@@ -347,10 +348,21 @@ pub struct Told {
     pub why: Option<String>,
 }
 
+/// Where the code is that the graph is asked about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeAt<'a> {
+    /// In the user's own folder of a project, by its id.
+    Project(&'a str),
+    /// In a copy that a branch has on this computer.
+    Copy(&'a Path),
+    /// At another member's, where this turn began its work, by the id of the repository.
+    There { turn: &'a str, repo: &'a str },
+}
+
 /// The program that would run now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ready {
-    /// `codex` or `claude`.
+    /// `codex`, `claude`, or `argus` for Argus's own agent.
     pub program: String,
     /// The program and the model in words: `Codex · GPT-6-Luna`.
     pub label: String,
@@ -506,6 +518,8 @@ pub struct WorkThere {
     pub places: Vec<PlaceThere>,
     /// The last turn there ended early, and its changes are still in its folder there.
     pub cut: bool,
+    /// The person there lets it run commands.
+    pub runs: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

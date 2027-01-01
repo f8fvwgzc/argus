@@ -6,13 +6,13 @@
 //! tool, and never a folder: which one is meant is what its session says.
 
 use super::{refusal, Reading, Refused};
-use crate::host::Host;
+use crate::host::{CommandHere, Host};
 use crate::lanes::{calls::clean_message, NoWork, Sent, Work};
 use crate::proto::{CoreAnswer, CoreAsk, Msg, WirePlace, WireSent};
 use crate::repos::is_repo_id;
 use crate::rule::{Guest, Whose};
 use crate::team::{complain_of, lock, Inner};
-use crate::text::random_hex;
+use crate::text::{clean_line, random_hex};
 use crate::{repo, Fingerprint, Stream};
 use argus_projects::hands::{Hands, Numbers, FAILED};
 use argus_projects::ProjectInfo;
@@ -20,7 +20,7 @@ use serde_json::Value;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::SeqCst;
-use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -49,6 +49,13 @@ const LAST_CALLS: Duration = Duration::from_secs(60);
 
 /// The tools that change something.
 const WRITES: [&str; 4] = ["write_file", "edit_file", "delete_file", "move_file"];
+/// The tool that runs a command, where the user of this computer lets the agents of members do so.
+pub(crate) const RUN: &str = "run_command";
+/// Commands of all members together that run at a time. Another one waits for so long.
+const COMMANDS: usize = 2;
+const COMMAND_WAITS: Duration = Duration::from_secs(300);
+/// Characters of a command in the list for the user here.
+const COMMAND_CHARS: usize = 200;
 /// What one user's agent remembers is not for another one.
 const MEMORY: [&str; 2] = ["recall_memory", "retain_memory"];
 
@@ -56,6 +63,8 @@ const MEMORY: [&str; 2] = ["recall_memory", "retain_memory"];
 pub(crate) trait Tools: Send + Sync {
     fn call(&self, tool: &str, args: &Value, mask: &dyn Fn(&str, &str) -> String) -> Result<String, String>;
     fn numbers(&self) -> Numbers;
+    /// Look for the files that something else than these tools made, such as a command.
+    fn notice(&self) {}
 }
 
 impl Tools for Hands {
@@ -66,6 +75,18 @@ impl Tools for Hands {
     fn numbers(&self) -> Numbers {
         Hands::numbers(self)
     }
+
+    fn notice(&self) {
+        // What it does not find now it finds after the next command, and the commit at the end
+        // looks for itself.
+        let _ = Hands::notice(self);
+    }
+}
+
+/// A command that runs, or waits for its place.
+struct Command {
+    line: String,
+    stop: AtomicBool,
 }
 
 /// A repository a session has.
@@ -94,6 +115,7 @@ struct Now {
     /// Since when its member is not connected.
     lost: Option<Instant>,
     running: u32,
+    commands: Vec<Arc<Command>>,
     places: Vec<Arc<PlaceHere>>,
     /// The copies of the branch and the folders to read in. They are free when this is dropped.
     work: Option<Work>,
@@ -126,6 +148,28 @@ pub(crate) struct Session {
     bytes: AtomicU64,
     now: Mutex<Now>,
     changed: Condvar,
+}
+
+/// Said where commands are not allowed, or not any more.
+const NO_COMMAND: &str = "No command can be run on this computer: its person has not allowed it. Say in your answer \
+                          what to run.";
+
+/// A command in the list of its session, as long as it runs.
+struct Listed<'a>(&'a Session, &'a Arc<Command>);
+
+impl Drop for Listed<'_> {
+    fn drop(&mut self) {
+        self.0.now().commands.retain(|one| !Arc::ptr_eq(one, self.1));
+    }
+}
+
+/// One of the places for commands.
+struct CommandPlace<'a>(&'a AtomicUsize);
+
+impl Drop for CommandPlace<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, SeqCst);
+    }
 }
 
 /// One call that runs.
@@ -166,6 +210,16 @@ impl Session {
         self.now().over
     }
 
+    /// The command that it runs, for the user here.
+    pub(super) fn command(&self) -> Option<String> {
+        self.now().commands.first().map(|one| one.line.clone())
+    }
+
+    /// The user here does not allow them any more.
+    pub(super) fn stop_commands(&self) {
+        self.now().commands.iter().for_each(|one| one.stop.store(true, SeqCst));
+    }
+
     /// Ended long ago.
     pub(super) fn is_forgotten(&self) -> bool {
         self.now().ended.is_some_and(|at| at.elapsed() >= REMEMBERED)
@@ -193,6 +247,7 @@ impl Session {
     pub(super) fn let_go(&self) {
         let mut now = self.now();
         now.over = now.over.or(Some("over"));
+        now.commands.iter().for_each(|one| one.stop.store(true, SeqCst));
         let (work, reading) = (now.work.take(), std::mem::take(&mut now.reading));
         now.places.clear();
         drop(now);
@@ -466,6 +521,7 @@ impl Inner {
                 used: Instant::now(),
                 lost: None,
                 running: 0,
+                commands: Vec::new(),
                 places: Vec::new(),
                 work: None,
                 reading: Vec::new(),
@@ -490,6 +546,7 @@ impl Inner {
             text: without_folders(&refused.text, &self.data_dir, None, None),
             ..refused
         };
+        let runs = session.write && self.may_run_here(&session.workspace) && host.runs_commands();
         let mut places = Vec::new();
         let mut told = Vec::new();
         let mut cut = false;
@@ -527,6 +584,10 @@ impl Inner {
                         .project_here(&**host, &copy.project_id)
                         .map_err(failed)
                         .map_err(hidden)?;
+                    if runs {
+                        // A test without the packages says nothing. One that misses some says so.
+                        let _ = argus_projects::lane::modules::clone_later(&project, &copy.dir);
+                    }
                     let (name, start) = self.lane_of_guest(&session.workspace, lid, &copy.rid);
                     let place = WirePlace {
                         rid: copy.rid,
@@ -570,6 +631,7 @@ impl Inner {
             on: self.my_name_in(&session.workspace),
             places: told,
             cut,
+            runs,
             ..CoreAnswer::default()
         })
     }
@@ -617,7 +679,7 @@ impl Inner {
             why: "full",
             text: text.to_string(),
         };
-        let writes = WRITES.contains(&ask.tool.as_str());
+        let writes = WRITES.contains(&ask.tool.as_str()) || ask.tool == RUN;
         let (place, _running) = {
             let mut now = session.now();
             if now.stage != Stage::Open || now.over.is_some() {
@@ -661,6 +723,13 @@ impl Inner {
                 };
                 host.graph_tool(&place.folder, name, &args).map(hide).map_err(hide)
             }
+            None if ask.tool == RUN => {
+                let hide = |text: String| {
+                    let text = without_folders(&text, &self.data_dir, Some(&place.project), Some(&place.folder));
+                    mask("output.txt", &text)
+                };
+                self.guest_runs(host, &session, &place, &args).map(hide).map_err(hide)
+            }
             None => place.tools.call(&ask.tool, &args, &mask),
         };
         if said.as_ref().is_err_and(|why| why == FAILED) {
@@ -678,6 +747,67 @@ impl Inner {
         self.still_may(&session)?;
         let said = said.map(|text| cut_to(text, TEXT_MAX));
         said.map_err(|text| Refused { why: "failed", text })
+    }
+
+    /// A command in the folder of a guest. The daemon puts the walls around it.
+    fn guest_runs(
+        &self,
+        host: &dyn Host,
+        session: &Session,
+        place: &PlaceHere,
+        args: &Value,
+    ) -> Result<String, String> {
+        let line = args.get("command").and_then(Value::as_str).unwrap_or_default();
+        let command = Arc::new(Command {
+            line: clean_line(line, COMMAND_CHARS),
+            stop: AtomicBool::new(false),
+        });
+        let folders: Vec<PathBuf> = {
+            let mut now = session.now();
+            if now.stage != Stage::Open || now.over.is_some() {
+                return Err("This turn is over.".to_string());
+            }
+            now.commands.push(command.clone());
+            now.places.iter().map(|place| place.folder.clone()).collect()
+        };
+        let _listed = Listed(session, &command);
+        let _place = self.command_begins(&command.stop)?;
+        // Asked when it is its turn: the switch can have gone off while it waited.
+        if !self.may_run_here(&session.workspace) {
+            return Err(NO_COMMAND.to_string());
+        }
+        let said = host.run_command(&CommandHere {
+            folder: &place.folder,
+            write: &folders,
+            args,
+            stop: &command.stop,
+        });
+        let places = session.now().places.clone();
+        places.iter().for_each(|place| place.tools.notice());
+        said
+    }
+
+    /// Wait for one of the [`COMMANDS`] places.
+    fn command_begins(&self, stop: &AtomicBool) -> Result<CommandPlace<'_>, String> {
+        let until = Instant::now() + COMMAND_WAITS;
+        let all = &self.core.commands;
+        loop {
+            if stop.load(SeqCst) || self.stop.load(SeqCst) {
+                return Err("The command was stopped before it began.".to_string());
+            }
+            let now = all.load(SeqCst);
+            if now < COMMANDS && all.compare_exchange(now, now + 1, SeqCst, SeqCst).is_ok() {
+                return Ok(CommandPlace(all));
+            }
+            if Instant::now() >= until {
+                return Err(
+                    "This computer runs commands of other agents now. Go on without it, and say in your \
+                            answer what you did not run."
+                        .to_string(),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     /// The question of each call. A session whose member may not work here any more is over with
@@ -753,6 +883,8 @@ impl Inner {
                 Stage::Ended => return now.over.map_or_else(|| Ok(now.sent.clone()), Err),
                 Stage::Open => {
                     now.stage = Stage::Ending;
+                    // Nobody reads what they print any more.
+                    now.commands.iter().for_each(|one| one.stop.store(true, SeqCst));
                     break;
                 }
             }

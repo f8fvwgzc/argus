@@ -1,10 +1,10 @@
 //! A conversation as items of the Responses API.
 
-use crate::input::{Head, Output, ToolCall};
+use crate::input::{Exchange, Head, Output, ToolCall};
 use crate::text::one_line;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// A tool output shorter than this is not worth cutting.
 const SHORT: usize = 400;
@@ -108,6 +108,22 @@ pub(crate) fn open_calls(input: &[Value]) -> Vec<String> {
     ids("function_call")
         .filter(|id| !answered.contains(id))
         .map(str::to_string)
+        .collect()
+}
+
+/// The calls with an output, in the order of these.
+pub(crate) fn exchanges(input: &[Value]) -> Vec<Exchange> {
+    let calls: HashMap<String, ToolCall> = calls(input).into_iter().map(|call| (call.id.clone(), call)).collect();
+    let outputs = input.iter().filter(|item| is(item, "function_call_output"));
+    outputs
+        .filter_map(|item| {
+            let call = calls.get(field(item, "call_id"))?;
+            Some(Exchange {
+                tool: call.name.clone(),
+                args: call.args.clone().ok()?,
+                output: field(item, "output").to_string(),
+            })
+        })
         .collect()
 }
 

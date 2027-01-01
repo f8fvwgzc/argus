@@ -519,6 +519,9 @@ pub struct CoreAnswer {
     /// The last turn there ended early.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cut: bool,
+    /// For `begin`: this turn has the tool `run_command` too. An older Argus says nothing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub runs: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sent: Vec<WireSent>,
 }

@@ -21,7 +21,7 @@ mod copies;
 mod halfway;
 mod joined;
 mod known;
-mod modules;
+pub mod modules;
 mod reading;
 mod settle;
 mod undo;

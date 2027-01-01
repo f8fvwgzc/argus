@@ -63,13 +63,13 @@ impl ProviderId {
         matches!(self, ProviderId::Codex | ProviderId::Claude)
     }
 
-    /// Only the CLIs can change files; only the APIs are driven by the
+    /// Over an API, Argus's own agent changes the files. Only the APIs are driven by the
     /// Reviewer.
     pub fn can(self) -> &'static [Work] {
         if self.is_cli() {
             &[Work::Discuss, Work::Plan, Work::Work]
         } else {
-            &[Work::Discuss, Work::Plan, Work::Review]
+            &[Work::Discuss, Work::Plan, Work::Work, Work::Review]
         }
     }
 

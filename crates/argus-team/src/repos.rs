@@ -816,7 +816,7 @@ impl Inner {
                 Some(id) => {
                     let added = self.add_repo(host, workspace, id, word("name"), word("kind"));
                     let open = call.body.get("open").and_then(Value::as_bool);
-                    added.and_then(|_| open.map_or(Ok(()), |open| self.open_here(all, workspace, open)))
+                    added.and_then(|_| open.map_or(Ok(()), |open| self.open_here(all, workspace, Some(open), None)))
                 }
             },
             ("POST", [rid]) => match (call.body.get("project_id"), call.body.get("remove")) {

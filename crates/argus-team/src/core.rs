@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 use session::{Session, Tools};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -52,6 +53,8 @@ pub(crate) struct Core {
     tidied: Mutex<Option<Instant>>,
     /// Copies that could not go, and when that was tried.
     held: Mutex<HashMap<PathBuf, Instant>>,
+    /// Commands of all guests that run now.
+    pub commands: AtomicUsize,
     #[cfg(test)]
     pub make_tools: Mutex<Option<MakeTools>>,
     #[cfg(test)]
@@ -244,6 +247,13 @@ impl Inner {
         }
     }
 
+    /// Whether the agents of members may run commands here too.
+    pub(crate) fn may_run_here(&self, workspace: &str) -> bool {
+        let st = self.state();
+        let space = st.spaces.get(workspace);
+        space.is_some_and(|space| space.rec.agents_here == Some(true) && space.rec.runs_here)
+    }
+
     /// What a turn asks for as it begins: its repositories with their projects, and the life of
     /// the workspace.
     #[allow(clippy::type_complexity)]
@@ -287,23 +297,43 @@ impl Inner {
 
     // ------------------------------------------------------------------- clicks
 
-    /// The switch: the user lets the agents of members work on the repositories that are connected
-    /// here, or does not. Off ends what they do now.
-    pub(crate) fn open_here(self: &Arc<Self>, host: &Arc<dyn Host>, workspace: &str, open: bool) -> Result<()> {
-        {
+    /// The two switches: the user lets the agents of members work on the repositories that are
+    /// connected here, and lets them run commands too, or does not. Off ends what they do now.
+    pub(crate) fn open_here(
+        self: &Arc<Self>,
+        host: &Arc<dyn Host>,
+        workspace: &str,
+        open: Option<bool>,
+        runs: Option<bool>,
+    ) -> Result<()> {
+        if runs == Some(true) && !host.runs_commands() {
+            bail!("Commands of other members' agents can be run only on macOS.");
+        }
+        let may_run = {
             let mut st = self.state();
             let space = crate::act::space_mut(&mut st, workspace)?;
-            if open {
+            let open = open.or(space.rec.agents_here);
+            if runs == Some(true) && open != Some(true) {
+                bail!("Let the agents of members work on this computer first.");
+            }
+            if open == Some(true) {
                 space.may_act()?;
                 if space.connected().is_empty() {
                     bail!("Connect a repository on this computer first.");
                 }
             }
             let mut rec = space.rec.clone();
-            rec.agents_here = Some(open);
+            rec.agents_here = open;
+            rec.runs_here = open == Some(true) && runs.unwrap_or(rec.runs_here);
             Rows(host.store()).put(&[workspace_record(&rec, host.now())?])?;
             space.rec = rec;
             self.broadcast_known(space, &space.repos_msg());
+            space.rec.runs_here
+        };
+        if !may_run {
+            let all: Vec<Arc<Session>> = lock(&self.core.sessions).values().cloned().collect();
+            let its = all.iter().filter(|one| one.workspace == workspace);
+            its.for_each(|one| one.stop_commands());
         }
         self.look_at_sessions(host);
         Ok(())
@@ -318,10 +348,20 @@ impl Inner {
         call: &argus_projects::Call,
     ) -> Option<Result<Value>> {
         let done = match (call.method, rest) {
-            ("POST", []) => match call.body.get("open").and_then(Value::as_bool) {
-                Some(open) => self.open_here(host, workspace, open),
-                None => Err(anyhow!("`open` is true or false.")),
-            },
+            ("POST", []) => {
+                let word = |key: &str| match call.body.get(key) {
+                    None => Ok(None),
+                    Some(said) => said
+                        .as_bool()
+                        .map(Some)
+                        .ok_or_else(|| anyhow!("`{key}` is true or false.")),
+                };
+                match (word("open"), word("runs")) {
+                    (Ok(None), Ok(None)) => Err(anyhow!("`open` is true or false.")),
+                    (Ok(open), Ok(runs)) => self.open_here(host, workspace, open, runs),
+                    (Err(error), _) | (_, Err(error)) => Err(error),
+                }
+            }
             ("POST", ["stop"]) => self.stop_guest(host, workspace, call.body),
             _ => return None,
         };
@@ -365,10 +405,12 @@ impl Inner {
                 "since": rfc3339(one.since),
                 "files": one.files.load(SeqCst),
                 "write": one.write,
+                "command": one.command(),
             })
         });
         json!({
             "open": space.rec.agents_here,
+            "runs": space.rec.agents_here == Some(true) && space.rec.runs_here,
             "asks": asks.collect::<Vec<_>>(),
             "works": works.collect::<Vec<_>>(),
         })

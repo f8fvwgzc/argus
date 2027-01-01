@@ -96,7 +96,7 @@ impl Team {
                 let your_name = body.get("your_name").and_then(Value::as_str);
                 let id = inner.create(h, &ids, text(body, "name")?, your_name)?;
                 if let Some(open) = body.get("open").and_then(Value::as_bool) {
-                    inner.open_here(host, &id, open)?;
+                    inner.open_here(host, &id, Some(open), None)?;
                 }
                 Ok(json!({ "workspace": inner.workspace_json(h, &id)? }))
             }

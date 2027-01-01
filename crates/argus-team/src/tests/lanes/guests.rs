@@ -220,7 +220,7 @@ fn an_agent_works_where_the_repository_is_when_its_person_said_yes() {
     // Nobody decided it yet: that is no, and Bat is asked when somebody's agent waits for it.
     assert_eq!(
         bat.workspace(&id)["core"],
-        json!({ "open": null, "asks": [], "works": [] })
+        json!({ "open": null, "runs": false, "asks": [], "works": [] })
     );
     assert_eq!(saraa.workspace(&id)["core"], Value::Null);
     let ask = turn("t1", Some(&lid), &cart, true);
@@ -785,6 +785,110 @@ fn a_program_that_makes_no_call_hears_of_the_end_too() {
 fn the_switch_off_ends_it() {
     let stops = |bat: &Computer, _: &Computer, id: &str| drop(opens(bat, id, false));
     ends_and_goes_on("the switch ends it", stops, |bat, _, id| drop(opens(bat, id, true)));
+}
+
+fn may_run(core: &Computer, workspace: &str, runs: bool) -> Value {
+    let path = format!("team/workspaces/{workspace}/core");
+    core.post(&path, json!({ "runs": runs })).unwrap()["core"].clone()
+}
+
+fn runs(member: &Computer, work: &WorkThere, rid: &str, command: &str) -> Result<String, String> {
+    let args = json!({ "command": command });
+    member.team.call_there(&work.id, rid, "run_command", &args)
+}
+
+/// What the person at `core` sees of the command that runs.
+fn shown(core: &Computer, workspace: &str) -> Value {
+    core.workspace(workspace)["core"]["works"][0]["command"].clone()
+}
+
+#[test]
+fn a_command_runs_there_only_when_the_person_allows_it() {
+    let (bat, saraa, id, _) = one_has_it();
+    let cart = rid(&bat, &id, "cart-demo");
+    let lid = makes(&bat, &id, "total", &[&cart]);
+    let path = format!("team/workspaces/{id}/core");
+    let early = bat.post(&path, json!({ "runs": true })).unwrap_err().to_string();
+    assert!(early.contains("first"), "{early}");
+    assert_eq!(
+        opens(&bat, &id, true)["core"]["runs"],
+        false,
+        "the one is not the other"
+    );
+    is_ready(&saraa, &id, &lid, &cart);
+
+    // Without that word there is no such tool, also for a program that asks nevertheless.
+    let work = goes(&saraa, &id, "t1", &lid, &cart);
+    assert!(!work.runs);
+    let said = runs(&saraa, &work, &cart, "write a.rs").unwrap_err();
+    assert!(said.contains("its person has not allowed it"), "{said}");
+    saraa.team.end_there(&work.id, "Nothing", true);
+
+    assert_eq!(may_run(&bat, &id, true)["runs"], true);
+    let work = goes(&saraa, &id, "t2", &lid, &cart);
+    assert!(work.runs);
+    let said = runs(&saraa, &work, &cart, "write a.rs").unwrap();
+    assert!(
+        said.starts_with("write a.rs in ") && !said.contains(bat.dir.path().to_str().unwrap()),
+        "{said}"
+    );
+    // What it made is a part of the turn.
+    let sent = saraa.team.end_there(&work.id, "Add a.rs", true);
+    assert!(
+        sent.len() == 1 && sent[0].commit.is_some() && sent[0].files == 1,
+        "{sent:?}"
+    );
+
+    // A turn that only reads has none.
+    let ask = turn("t3", Some(&lid), &cart, false);
+    let work = saraa.team.begin_there(&saraa.host, &id, &ask).unwrap();
+    assert!(!work.runs);
+    assert!(runs(&saraa, &work, &cart, "write b.rs").is_err());
+    saraa.team.end_there(&work.id, "", true);
+    assert_eq!(*bat.daemon.commands.lock().unwrap(), ["write a.rs"]);
+
+    // Whoever closes the computer closes it for commands too, and opening it does not bring them back.
+    assert_eq!(opens(&bat, &id, false)["core"]["runs"], false);
+    assert_eq!(opens(&bat, &id, true)["core"]["runs"], false);
+}
+
+#[test]
+fn a_command_ends_with_the_switch_and_with_its_turn() {
+    let (bat, saraa, id, _) = one_has_it();
+    let cart = rid(&bat, &id, "cart-demo");
+    let lid = makes(&bat, &id, "total", &[&cart]);
+    opens(&bat, &id, true);
+    may_run(&bat, &id, true);
+    is_ready(&saraa, &id, &lid, &cart);
+    let work = goes(&saraa, &id, "t1", &lid, &cart);
+    let begun = |count: usize| bat.daemon.commands.lock().unwrap().len() == count;
+    std::thread::scope(|scope| {
+        let waits = scope.spawn(|| runs(&saraa, &work, &cart, "wait"));
+        wait("the person sees the command", || shown(&bat, &id) == "wait");
+        assert_eq!(may_run(&bat, &id, false)["runs"], false);
+        assert!(waits.join().unwrap().is_ok(), "what it printed is told");
+    });
+    assert_eq!(shown(&bat, &id), Value::Null);
+    // The turn goes on without them.
+    assert!(reads(&saraa, &work, &cart, "cart.rs").is_ok());
+    assert!(runs(&saraa, &work, &cart, "wait").unwrap_err().contains("not allowed"));
+
+    // Two run at a time, of all members together. The third begins when one of them is done.
+    may_run(&bat, &id, true);
+    std::thread::scope(|scope| {
+        let all: Vec<_> = (0..3)
+            .map(|_| scope.spawn(|| runs(&saraa, &work, &cart, "wait")))
+            .collect();
+        wait("two of them run", || begun(3));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(begun(3), "the third waits");
+        // The end of the turn ends them all, the one that waits too.
+        saraa.team.end_there(&work.id, "Done", true);
+        let said: Vec<_> = all.into_iter().map(|one| one.join().unwrap()).collect();
+        assert!(said.iter().any(|one| one.is_err()), "{said:?}");
+    });
+    assert!(begun(3), "the third never ran");
+    assert_eq!(bat.team.inner.core.commands.load(SeqCst), 0);
 }
 
 #[test]

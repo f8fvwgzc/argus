@@ -9,7 +9,7 @@
 //! but the user of this computer: a block is asked for inside a run that the
 //! user started, and never by itself.
 
-use crate::model::Issue;
+use crate::model::{Issue, Mode};
 use crate::talk::Talk;
 use crate::Host;
 use argus_providers::ProviderId;
@@ -60,22 +60,25 @@ pub struct TeamBlock {
 pub enum TeamAgent {
     Codex,
     Claude,
+    /// Argus's own one, over an API.
+    Argus,
 }
 
 impl TeamAgent {
-    /// `codex` or `claude`.
+    /// `codex`, `claude` or `argus`.
     pub fn id(self) -> &'static str {
         match self {
             TeamAgent::Codex => "codex",
             TeamAgent::Claude => "claude",
+            TeamAgent::Argus => "argus",
         }
     }
 
-    fn of(provider: ProviderId) -> Option<TeamAgent> {
+    fn of(provider: ProviderId, mode: Mode) -> Option<TeamAgent> {
         match provider {
             ProviderId::Codex => Some(TeamAgent::Codex),
             ProviderId::Claude => Some(TeamAgent::Claude),
-            ProviderId::Openai | ProviderId::Anthropic => None,
+            ProviderId::Openai | ProviderId::Anthropic => (mode == Mode::Work).then_some(TeamAgent::Argus),
         }
     }
 }
@@ -141,12 +144,12 @@ pub(crate) fn branch_of(issue: &Issue) -> String {
 
 /// What a run on `issue` by `provider` is for the team; `task`: the place of the
 /// one task it does, from 0.
-pub(crate) fn run_of(issue: &Issue, provider: ProviderId, task: Option<usize>) -> TeamRun {
+pub(crate) fn run_of(issue: &Issue, provider: ProviderId, mode: Mode, task: Option<usize>) -> TeamRun {
     TeamRun {
         project_id: issue.project_id.clone(),
         issue_number: issue.number,
         branch: branch_of(issue),
-        agent: TeamAgent::of(provider),
+        agent: TeamAgent::of(provider, mode),
         task: task.map(|place| TeamTask {
             n: place + 1,
             of: issue.tasks.len(),
@@ -243,10 +246,14 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_is_one_of_the_two_programs() {
-        assert_eq!(TeamAgent::of(ProviderId::Codex).map(TeamAgent::id), Some("codex"));
-        assert_eq!(TeamAgent::of(ProviderId::Claude).map(TeamAgent::id), Some("claude"));
-        assert_eq!(TeamAgent::of(ProviderId::Openai), None);
-        assert_eq!(TeamAgent::of(ProviderId::Anthropic), None);
+    fn an_agent_is_who_can_change_files() {
+        let id = |provider, mode| TeamAgent::of(provider, mode).map(TeamAgent::id);
+        for mode in [Mode::Discuss, Mode::Work] {
+            assert_eq!(id(ProviderId::Codex, mode), Some("codex"));
+            assert_eq!(id(ProviderId::Claude, mode), Some("claude"));
+        }
+        for api in [ProviderId::Openai, ProviderId::Anthropic] {
+            assert_eq!((id(api, Mode::Discuss), id(api, Mode::Work)), (None, Some("argus")));
+        }
     }
 }

@@ -2,7 +2,7 @@
 //! missed, and the sentences of Argus itself.
 
 use crate::handles::Whom;
-use crate::host::Host;
+use crate::host::{Agent, Host};
 use crate::lanes::is_lane_id;
 use crate::proto::Msg;
 use crate::records::{post_record, workspace_record, PostRec, PullRef, Refs, Rows, WorkRef};
@@ -156,7 +156,7 @@ impl Inner {
         }
         post.agent = post
             .agent
-            .filter(|agent| post.by == "agent" && matches!(agent.as_str(), "codex" | "claude"));
+            .filter(|agent| post.by == "agent" && Agent::parse(agent).is_some());
         post.refs = clean_refs(std::mem::take(&mut post.refs));
         post.text = match post.kind.as_str() {
             // A fact of Argus holds no word its sender chose: its sentence is written
@@ -364,7 +364,7 @@ pub(crate) fn clean_refs(refs: Refs) -> Refs {
         of: refs.of.filter(|of| *of <= 10_000),
         files: refs.files.filter(|files| *files <= 1_000_000),
         shared: refs.shared.filter(shared),
-        agent: refs.agent.filter(|agent| matches!(agent.as_str(), "codex" | "claude")),
+        agent: refs.agent.filter(|agent| Agent::parse(agent).is_some()),
         re: list(refs.re, RE_MAX, |name: &String| is_post_name(name)),
         lane: refs.lane.filter(|lane| is_lane_id(lane)),
         work: list(refs.work, WORK_MAX, |work: &WorkRef| {

@@ -7,15 +7,15 @@
 use crate::answer::{self, Known as Folder};
 use crate::ending::{self, Ending, Wish};
 use crate::host::{
-    BlockAsk, Copied, End, Host, Level, NoWork, NotReady, Place, Post, PostRefs, PullAsk, Ran, Ready, Repo, Run, Sent,
-    ThereAsk, View, Work, WorkRef, WorkThere,
+    BlockAsk, CodeAt, Copied, End, Host, Level, NoWork, NotReady, Place, Post, PostRefs, PullAsk, Ran, Ready, Repo,
+    Run, Sent, ThereAsk, View, Work, WorkRef, WorkThere,
 };
 use crate::mate::{posts_after, Inner, AGAIN};
 use crate::prompt::{self, Who};
 use crate::queue;
 use crate::records::{Follow, Kind, Pending, Rights, Settled, State, Talk, Thread, Turn, Waiting, DAY};
 use crate::words::{self, Code};
-use crate::RE_MAX;
+use crate::{OWN, RE_MAX};
 use anyhow::{anyhow, Result};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
@@ -629,16 +629,19 @@ impl Doing<'_> {
     }
 
     /// The repository a turn looks into first, and what its graph knows: the one the posts
-    /// name, else the one that knows most about them, else the first. Nothing of one with a
-    /// copy: that graph is of the user's own folder, with another branch and lines that are
-    /// not committed, and the turn works on the code of its branch.
+    /// name, else the one that knows most about them, else the first. For one with a copy it is
+    /// the graph of the copy: that of the user's own folder has another branch and lines that
+    /// are not committed, and the turn works on the code of its branch.
     fn knows(&self, copies: &[Copied]) -> (Option<&Repo>, String) {
         let here: Vec<&Repo> = self.view.repos.iter().filter(|repo| repo.is_here()).collect();
         let question = self.question();
         let ask = |repo: &Repo| {
-            let has_copy = copies.iter().any(|copy| copy.repo == repo.id);
-            let project = repo.project_id.as_deref().filter(|_| !has_copy);
-            project.map_or_else(String::new, |project| self.host.graph(project, &question))
+            let copy = copies.iter().find(|copy| copy.repo == repo.id);
+            let at = match copy {
+                Some(copy) => Some(CodeAt::Copy(&copy.path)),
+                None => repo.project_id.as_deref().map(CodeAt::Project),
+            };
+            at.map_or_else(String::new, |at| self.host.graph(at, &repo.name, &question))
         };
         let in_branch = self.turn.repos.first().and_then(|id| self.view.repo(id));
         let named = || {
@@ -659,12 +662,18 @@ impl Doing<'_> {
         most.map_or((None, String::new()), |(repo, text)| (Some(repo), text))
     }
 
-    /// The repository a turn at another computer looks into first: the one the posts name, else
-    /// the first.
-    fn looks_into(&self) -> Option<&Repo> {
+    /// The repository a turn at another computer looks into first, and what the graph there
+    /// knows: the one the posts name, else the first.
+    fn knows_there(&self) -> (Option<&Repo>, String) {
+        let question = self.question();
         let its = |repo: &&Repo| self.turn.repos.contains(&repo.id);
-        let named = queue::named(&self.view, &self.question()).into_iter().find(its);
-        named.or_else(|| self.turn.repos.first().and_then(|id| self.view.repo(id)))
+        let named = queue::named(&self.view, &question).into_iter().find(its);
+        let repo = named.or_else(|| self.turn.repos.first().and_then(|id| self.view.repo(id)));
+        let knows = repo.map(|repo| {
+            let (turn, repo, name) = (self.turn.id.as_str(), repo.id.as_str(), &repo.name);
+            self.host.graph(CodeAt::There { turn, repo }, name, &question)
+        });
+        (repo, knows.unwrap_or_default())
     }
 
     /// The empty folder of the turns that change nothing on this computer: the program runs
@@ -733,8 +742,8 @@ impl Doing<'_> {
             },
         };
         let (repo, graph) = match kind {
-            _ if there.is_some() => (self.looks_into(), String::new()),
             Kind::Settle => (self.turn.repos.first().and_then(|id| self.view.repo(id)), String::new()),
+            _ if there.is_some() => self.knows_there(),
             _ => self.knows(copies),
         };
         let text_kind = match kind {
@@ -789,6 +798,14 @@ impl Doing<'_> {
                 who,
                 others,
             );
+            let text = match there.is_some_and(|work| work.runs) {
+                true => prompt::with_commands(&text),
+                false => text,
+            };
+            let text = match ready.program.as_str() {
+                OWN => prompt::for_own(&text),
+                _ => text,
+            };
             // The last moment at which nothing was sent to anybody.
             if self.inner.is_stopped(&self.turn.id) {
                 let mut told = failed("");
@@ -1146,8 +1163,8 @@ impl Doing<'_> {
             true => String::new(),
             false => format!(", asked by {}", words::and(&names)),
         };
-        let co_author = words::co_author(&self.turn.program);
-        let message = format!("{title}\n\nMade by {by}{asked}.\n\n{co_author}");
+        let co_author = words::co_author(&self.turn.program).map_or_else(String::new, |line| format!("\n\n{line}"));
+        let message = format!("{title}\n\nMade by {by}{asked}.{co_author}");
         answer::without_mentions(&message)
     }
 

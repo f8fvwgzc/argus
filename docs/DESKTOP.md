@@ -979,8 +979,7 @@ says "The task was not rewritten." and why, with **Try again** and **Dismiss**.
   the other task is still being rewritten, wait for it or stop it there.
 - A proposal is not kept when Argus is started again.
 
-**7. Approve.** **Approve and start** in the bar at the foot starts the work; only Codex and Claude
-can do it. When the button is off, a line over it says why: no task is chosen, every task is done
+**7. Approve.** **Approve and start** in the bar at the foot starts the work. When the button is off, a line over it says why: no task is chosen, every task is done
 (take the mark off a task to run it again), the open sheet holds a change that is not saved, or
 the model for the work cannot run. No key
 approves: it takes the click. Then the plan goes up into a chip in the strip, the message box comes
@@ -1185,7 +1184,7 @@ key**.
 
 **Set it up** in Settings → [AI providers](#ai-providers): add a key and a model. Reviews are
 billed to that key, not to your ChatGPT or Claude plan. Settings → Code review has how many
-tokens one review may use. Pull requests come through the GitHub CLI: run `gh auth login` once.
+tokens one review may use, and one turn of [Argus's own agent](#arguss-own-agent). Pull requests come through the GitHub CLI: run `gh auth login` once.
 
 **Start a review** with **+** over the list ("New review"), or from the row **Review** in the panel
 of an issue, which chooses the issue's project and its open pull request or its worktree for you:
@@ -1272,7 +1271,8 @@ Settings → **AI providers** has the models Argus can use and which one does th
   instead, billed to it.
 - **OpenAI API** and **Anthropic API** need a key. It is saved in `~/.argus/secrets.json`,
   readable only by you, and is shown nowhere again; `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` in
-  the daemon's environment work too. They can answer, plan and review code, but not change files.
+  the daemon's environment work too. With them [Argus's own agent](#arguss-own-agent) answers, plans, reviews, changes
+  code and runs tests. Each of its requests is billed to that key.
 
 Then add the models you want, each with its reasoning level. One model is the **default** of the
 whole app and is marked so; **Make default** on another one changes it. It is the same choice as
@@ -1285,9 +1285,69 @@ the most exact rule decides ("*Plans* in *repo-a* with *any context* and *any st
 the default, and without one the first provider that is connected. What was passed over is said
 where the work starts. The reasoning level of this work is always the one you chose.
 
+For the work on an issue there is one more rule. An API is paid by what it is used for, and such work takes many
+requests. So when the **default** is a model of an API, Codex or Claude does that work as long as one of them is
+connected, as in earlier versions. The API does it when you choose its model in the issue, when a rule for *Work* names
+it, or when neither Codex nor Claude can.
+
 The choices are in `~/.argus/providers.json`. When Argus cannot read that file or the saved keys, the
 page says so at the top, with what holds now. A damaged `providers.json` is copied to
 `providers.json.unreadable`; a damaged key file is left as it is until you repair or delete it.
+
+### Argus's own agent
+
+With a model of the **OpenAI API** or the **Anthropic API** Argus does the work itself, without Codex and without Claude
+Code. Its agent is small: some rules, ten tools and a loop, written in Rust inside Argus. It needs a key.
+
+**When it works**
+
+- On the [Board](#6-board): **Start** and **Continue work** of an issue, when you chose a model of an API in that issue
+  or a rule for *Work* names one.
+- In a [workspace](TEAM.md): as your agent there, when you chose such a model in the dialog **My agent**. It can also work
+  on the computer of a member who has the repository, like every other agent.
+- By itself when neither Codex nor Claude can do the work.
+
+**What it does.** It lists, reads and searches files, changes, moves and deletes them, asks the graph, and runs commands
+such as a test, a type check or a build. It reads the `AGENTS.md` or `CLAUDE.md` of the repository. On the page of the
+issue you see each step while it works, and you can stop it, as with the others. It does not commit or push: that is your
+click on the board, and in a workspace Argus does it after the turn.
+
+**What keeps its requests small**
+
+- A request begins with about 2,000 tokens of rules and tools. They are the same bytes in every conversation, so the
+  provider can take them from its cache.
+- The conversation grows only at its end. Nothing in front of that is written anew, as each change there makes the
+  provider read everything behind it again. Only once a request has more than 120,000 tokens, older outputs are left out,
+  all in one go.
+- What the graph knows about the task stands in the first message. So the agent begins at the right places and does not
+  look for them first.
+- Several files are read with one request.
+- The same lines of a file, or the same search, are not sent a second time while they have not changed: one line says so.
+  When the model asks once more, it gets the whole text.
+- The output of tests and builds is shortened as it is for Codex. A run that passed is a few lines, a failure stays whole.
+- A conversation that has become large and that the provider has most likely dropped from its cache is not paid for
+  again: the next turn begins a new one, with the issue, what was done, and the changes so far.
+
+These are ways in which it works. Nobody has measured yet what they save with a real provider.
+
+One turn uses at most as many tokens as Settings → **Code review** says for one review, 2,000,000 at first, and ends after
+120 requests. Near the end the agent is told to finish what it has begun.
+
+**What holds it in.** It changes files only in its worktree, and never files that say what other agents may do
+(`.claude`, `.codex`, `.mcp.json`) or that hold keys. A command runs in a closed box of macOS:
+
+- It writes only in the worktree, in a temporary folder of its own and in a folder for the caches of build tools. It
+  reads those, the repository, the tools for building and what everybody on this Mac can read, but not your home folder
+  and not `.env`. What git keeps of the repository it reads and does not change.
+- It has no internet: a package that is missing has to be installed by you. It can start a server on this Mac and ask it,
+  but it does not reach a program that listened before, such as a database or Argus.
+- After at most 10 minutes it is stopped, and with it everything that it started.
+
+**What it does not have.** The page Chat works with Codex only. The agent has no search in the web, no pictures, and none
+of your own MCP servers. On a computer that is not a Mac it runs no commands.
+
+**Not tried.** It was tried with programs that stand in for the servers of OpenAI and Anthropic, and never with the real
+ones, because there was no key. When your first issue with it fails, the page of the issue says what the server answered.
 
 ---
 

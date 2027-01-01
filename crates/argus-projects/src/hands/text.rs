@@ -7,7 +7,7 @@
 use super::disk::No;
 use super::paths::{folded, is_same_text, path, shown};
 use super::repository::{above, Kind, Tracked};
-use super::{Hands, Mask, FAILED};
+use super::{Hands, Mask, FAILED, FAILED_HERE};
 use crate::commit::{holds_key, looks_secret};
 use argus_core::stable_id;
 use std::collections::{BTreeMap, HashMap};
@@ -175,7 +175,11 @@ pub(super) fn secret(path: &str) -> String {
 impl Hands {
     /// The answer when something failed here: the reason can name places on this computer.
     pub(super) fn or_failed<T>(&self, result: anyhow::Result<T>) -> Result<T, String> {
-        result.map_err(|_| FAILED.to_string())
+        result.map_err(|_| self.failed())
+    }
+
+    fn failed(&self) -> String {
+        if self.own { FAILED_HERE } else { FAILED }.to_string()
     }
 
     /// Why the file `path` is not opened, for the agent.
@@ -197,7 +201,7 @@ impl Hands {
             No::Strange => format!("{name} is no file with a text."),
             No::Repository => format!("{name} is in a repository of its own, which cannot be reached here."),
             No::Taken => format!("There is something at {name} already."),
-            No::Failed => FAILED.to_string(),
+            No::Failed => self.failed(),
         }
     }
 

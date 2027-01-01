@@ -6,9 +6,21 @@ use argus_store::GraphStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 /// The most changed file names one worktree tells the others.
 pub const CHANGED_FILES: usize = 200;
+
+/// A command that the agent of another member runs here.
+pub struct CommandHere<'a> {
+    /// Where it starts.
+    pub folder: &'a Path,
+    /// What it may change: the folders of this turn.
+    pub write: &'a [PathBuf],
+    /// As the agent gave them: `command`, and `seconds`.
+    pub args: &'a Value,
+    pub stop: &'a AtomicBool,
+}
 
 /// The daemon, as the workspace layer sees it.
 pub trait Host: Send + Sync + 'static {
@@ -45,6 +57,16 @@ pub trait Host: Send + Sync + 'static {
     fn graph_tool(&self, _folder: &Path, _name: &str, _args: &Value) -> Result<String, String> {
         Err("The graph of this repository cannot be asked here.".to_string())
     }
+    /// Whether commands can be run on this computer at all in walls that hold them.
+    fn runs_commands(&self) -> bool {
+        false
+    }
+    /// Run a command for the agent of another member, in walls: it writes only in `ask.write`, and
+    /// reaches neither the other files of this user nor a network. What it printed, or a sentence
+    /// for that agent. It is asked on a thread that may wait, and ends soon when `ask.stop` is set.
+    fn run_command(&self, _ask: &CommandHere) -> Result<String, String> {
+        Err("No command can be run here.".to_string())
+    }
     /// Argus removed this folder, in which the agents of members read or worked. What was kept
     /// about it, such as its graph, can go. It is told outside every lock of this crate.
     fn folder_gone(&self, _folder: &Path) {}
@@ -65,14 +87,18 @@ pub trait Host: Send + Sync + 'static {
 pub enum Agent {
     Codex,
     Claude,
+    /// Argus's own one. A computer with an Argus before 0.10 does not know the word and shows
+    /// no program.
+    Argus,
 }
 
 impl Agent {
-    /// `codex` or `claude`.
+    /// `codex`, `claude` or `argus`.
     pub fn id(self) -> &'static str {
         match self {
             Agent::Codex => "codex",
             Agent::Claude => "claude",
+            Agent::Argus => "argus",
         }
     }
 
@@ -80,6 +106,7 @@ impl Agent {
         match text {
             "codex" => Some(Agent::Codex),
             "claude" => Some(Agent::Claude),
+            "argus" => Some(Agent::Argus),
             _ => None,
         }
     }

@@ -21,6 +21,12 @@ const LOCKS: [&str; 6] = [
     "bun.lockb",
 ];
 
+/// The same for a copy that is there already. What is in it stays.
+pub fn clone_later(project: &ProjectInfo, copy: &Path) -> anyhow::Result<()> {
+    clone_into(project, &Place::of(&project.root, copy)?);
+    Ok(())
+}
+
 /// Clone the `node_modules` folders of the project's main folder that fit into the copy: where the
 /// lock file that says what is in them is the same in both. One that cannot be cloned is left out,
 /// as somebody can load it.

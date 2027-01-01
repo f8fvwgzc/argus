@@ -700,7 +700,13 @@ fn a_run_for_a_branch_is_told_nothing_of_the_users_own_folder() {
         bat.round();
         let run = bat.last();
         assert_eq!(run.write.is_empty(), level == "answers");
-        assert!(!run.prompt.contains("set_cookie"), "{level}: {}", run.prompt);
+        assert!(
+            !run.prompt.contains("set_cookie in src/auth.ts:42"),
+            "{level}: {}",
+            run.prompt
+        );
+        // The graph of the copy is asked in its place.
+        assert!(run.prompt.contains("/copies/api/prices."), "{level}: {}", run.prompt);
         // It is still the repository that it looks into first.
         assert!(run.graph.unwrap().ends_with("code/api"), "{level}");
     }

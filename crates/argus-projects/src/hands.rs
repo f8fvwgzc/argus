@@ -1,5 +1,6 @@
-//! The tools with which the agent of another member reads and changes a repository here: one
-//! folder that Argus made for it, and nothing outside.
+//! The tools with which an agent reads and changes a repository here: one folder, and nothing
+//! outside. Two kinds of agents have them: that of another member, in a folder that Argus made
+//! for it ([`Hands::new`]), and Argus's own one on the computer of its user ([`Hands::own`]).
 //!
 //! What the agent sends can be from anybody: each argument is taken for the word of somebody who
 //! wants out of the folder ([`paths`], [`disk`]). It sees the files that git tracks and those that
@@ -14,7 +15,7 @@ mod change;
 mod changes;
 mod disk;
 mod look;
-mod paths;
+pub(crate) mod paths;
 mod repository;
 #[cfg(all(test, unix))]
 mod tests;
@@ -44,8 +45,15 @@ type Mask<'a> = &'a dyn Fn(&str, &str) -> String;
 pub const FAILED: &str =
     "This did not work on the other computer. Try it once more. If it fails again, tell the person \
                       you work for.";
+/// The same for one that works on the computer of its own user.
+const FAILED_HERE: &str = "This did not work. Try it once more. If it fails again, say so in your answer.";
+const GONE: &str = "The folder on the other computer is not there any more. Stop, and tell the person you work for.";
+const GONE_HERE: &str = "The folder is not there any more. Stop, and say so in your answer.";
+/// New files that git does not track, of a folder in which a person works too. With more of them
+/// somebody forgot to tell git what to ignore.
+const UNTRACKED: usize = 2_000;
 
-/// One folder in the hands of a guest, for one turn.
+/// One folder in the hands of an agent, for one turn.
 pub struct Hands {
     place: Place,
     root: Root,
@@ -53,6 +61,8 @@ pub struct Hands {
     start: Option<String>,
     began: String,
     write: bool,
+    /// The agent is that of the user of this computer.
+    own: bool,
     calls: AtomicU64,
     /// What git tracked when it was asked last.
     tracked: Mutex<Option<Arc<Tracked>>>,
@@ -96,14 +106,40 @@ impl Hands {
         if place.is_main() {
             bail!("{} is not a copy that Argus made", folder.display());
         }
+        Hands::at(place, start.map(String::from), began.to_string(), write, false)
+    }
+
+    /// A folder of the user whose own agent works: a worktree, or the main folder for a turn that
+    /// only reads. `against`: what its branch is compared with, such as `origin/main`. The agent
+    /// sees the new files too that git does not track yet, whoever made them.
+    pub fn own(project: &ProjectInfo, folder: &Path, against: Option<&str>, write: bool) -> Result<Hands> {
+        let place = Place::of(&project.root, folder)?;
+        if write && place.is_main() {
+            bail!("{} is not a copy that Argus made", folder.display());
+        }
+        let git = Quiet::in_place(&place, repository::LIMIT)?;
+        let commit = |name: &str| -> Option<String> {
+            let name = format!("{name}^{{commit}}");
+            let said = git.text(&["rev-parse", "--verify", "--quiet", "--end-of-options", &name]);
+            said.ok().map(|id| id.trim().to_string()).filter(|id| is_commit_id(id))
+        };
+        let began = commit("HEAD").context("there is no commit in this folder yet")?;
+        let start = against.and_then(commit);
+        let hands = Hands::at(place, start, began, write, true)?;
+        hands.notice()?;
+        Ok(hands)
+    }
+
+    fn at(place: Place, start: Option<String>, began: String, write: bool, own: bool) -> Result<Hands> {
         let root = Root::open(&place.folder).context("cannot open the folder")?;
         let hands = Hands {
             git: Quiet::in_place(&place, repository::LIMIT)?,
             place,
             root,
-            start: start.map(String::from),
-            began: began.to_string(),
+            start,
+            began,
             write,
+            own,
             calls: AtomicU64::new(0),
             tracked: Mutex::default(),
             changing: Mutex::default(),
@@ -119,9 +155,19 @@ impl Hands {
     /// track them, and they count as made by this turn. Only for a folder in which nobody but
     /// the agent of one member works.
     pub fn goes_on(self) -> Result<Hands> {
-        let left = self.untracked()?;
+        self.notice()?;
+        Ok(self)
+    }
+
+    /// Look which new files there are by now that git does not track. Something else than these
+    /// tools made them, such as a command.
+    pub fn notice(&self) -> Result<()> {
+        let mut left = self.untracked()?;
         if left.is_empty() {
-            return Ok(self);
+            return Ok(());
+        }
+        if self.own {
+            left.truncate(UNTRACKED);
         }
         let tracked = self.tracked()?;
         let is_one = |path: &&str| {
@@ -132,7 +178,7 @@ impl Hands {
         };
         let made: Vec<&str> = left.iter().map(String::as_str).filter(is_one).collect();
         self.turn().made = made.into_iter().map(String::from).collect();
-        Ok(self)
+        Ok(())
     }
 
     /// The new files of this turn that git does not track yet, by their paths.
@@ -149,11 +195,7 @@ impl Hands {
         self.calls.fetch_add(1, Ordering::Relaxed);
         let args = Args::of(tool, args, self.write)?;
         if self.still_there().is_err() {
-            return Err(
-                "The folder on the other computer is not there any more. Stop, and tell the person you work \
-                        for."
-                    .into(),
-            );
+            return Err(if self.own { GONE_HERE } else { GONE }.into());
         }
         match tool {
             "list_files" => self.list_files(&args),

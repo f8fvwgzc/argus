@@ -87,3 +87,59 @@ impl fmt::Display for NoAnswer {
 }
 
 impl std::error::Error for NoAnswer {}
+
+/// One turn of Argus's own agent: a model behind an API that works with tools until what it was
+/// asked for is done.
+#[derive(Debug, Clone)]
+pub struct WorkAsk {
+    pub pick: Use,
+    /// All that the model is told of this turn.
+    pub prompt: String,
+    /// The conversation to go on in.
+    pub thread: Option<String>,
+    /// The turn ends after this time.
+    pub limit: std::time::Duration,
+    /// Set to stop it.
+    pub cancel: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkEnd {
+    Answered,
+    Failed,
+    Stopped,
+    TimedOut,
+}
+
+/// What came of such a turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worked {
+    /// The conversation to go on in next time.
+    pub thread: Option<String>,
+    /// The conversation to go on in is over, and nothing was asked: what it is about has to be
+    /// told from the beginning.
+    pub thread_lost: bool,
+    pub end: WorkEnd,
+    /// Its last message. There exactly when it is [`WorkEnd::Answered`].
+    pub answer: Option<String>,
+    /// Why there is none, for the user of this computer.
+    pub why: Option<String>,
+    /// Of all requests it took.
+    pub tokens: Tokens,
+    pub requests: u32,
+}
+
+impl Worked {
+    /// One that did not begin.
+    pub fn failed(thread: Option<String>, why: String) -> Worked {
+        Worked {
+            thread,
+            thread_lost: false,
+            end: WorkEnd::Failed,
+            answer: None,
+            why: Some(why),
+            tokens: Tokens::default(),
+            requests: 0,
+        }
+    }
+}

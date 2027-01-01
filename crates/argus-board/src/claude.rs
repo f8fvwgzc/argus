@@ -2,7 +2,7 @@
 //! it prints (code.claude.com/docs, "Headless mode" and "Sandboxing"). A
 //! message this version does not know is skipped.
 
-use crate::cli::{Dialect, Fence, Start, There, CODE, GRAPH, MEMORY, THERE_SECONDS};
+use crate::cli::{Dialect, Fence, Start, There, CODE, CODE_SECONDS, GRAPH, MEMORY, THERE_SECONDS};
 use crate::events::{error_text, is_thread_id, plain_values, shown_path, step_there, text_of, Event};
 use crate::model::Mode;
 use crate::permissions;
@@ -100,8 +100,10 @@ fn server(url: &str) -> String {
 /// question could go out before their tools are known, and nothing else reaches the code. An
 /// answer can take longer than the minute Claude Code waits for a request by itself.
 fn servers_there(there: &There) -> String {
-    let server = |url: &str| json!({ "type": "http", "url": url, "timeout": THERE_SECONDS * 1000, "alwaysLoad": true });
-    json!({ "mcpServers": { CODE: server(&there.code), GRAPH: server(&there.graph) } }).to_string()
+    let server =
+        |url: &str, seconds: u64| json!({ "type": "http", "url": url, "timeout": seconds * 1000, "alwaysLoad": true });
+    let (code, graph) = (server(&there.code, CODE_SECONDS), server(&there.graph, THERE_SECONDS));
+    json!({ "mcpServers": { CODE: code, GRAPH: graph } }).to_string()
 }
 
 /// What a run with a fence may do, as tried with Claude Code 2.1.302.
@@ -516,8 +518,9 @@ mod tests {
         let args = arguments(&start);
         let after = |name: &str| args[args.iter().position(|arg| arg == name).unwrap() + 1].clone();
         let server = |name: &str| {
-            json!({ "type": "http", "url": format!("http://127.0.0.1:1/mcp/there/k/{name}"), "timeout": 120_000,
-                    "alwaysLoad": true })
+            let seconds = if name == "code" { 1_000 } else { 120 };
+            json!({ "type": "http", "url": format!("http://127.0.0.1:1/mcp/there/k/{name}"),
+                    "timeout": seconds * 1_000, "alwaysLoad": true })
         };
         assert_eq!(
             serde_json::from_str::<Value>(&after("--mcp-config")).unwrap(),

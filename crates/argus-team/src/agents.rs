@@ -255,7 +255,7 @@ fn clean_agent(told: AgentTold) -> Option<AgentTold> {
     }
     let word = |why: &String| (1..=24).contains(&why.len()) && why.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
     Some(AgentTold {
-        by: told.by.filter(|by| matches!(by.as_str(), "codex" | "claude")),
+        by: told.by.filter(|by| Agent::parse(by).is_some()),
         lid: told.lid.filter(|lid| crate::lanes::is_lane_id(lid)),
         since: told.since.filter(|at| *at >= 0),
         until: told.until.filter(|at| *at >= 0),
@@ -493,7 +493,7 @@ impl Team {
         if text.chars().count() > AGENT_CHARS {
             bail!("A post of an agent has at most 3,900 characters.");
         }
-        let agent = Agent::parse(agent).ok_or_else(|| anyhow!("An agent is codex or claude."))?;
+        let agent = Agent::parse(agent).ok_or_else(|| anyhow!("An agent is codex, claude or argus."))?;
         let some = |list: Vec<_>| (!list.is_empty()).then_some(list);
         let refs = Refs {
             re: (!refs.re.is_empty()).then_some(refs.re),

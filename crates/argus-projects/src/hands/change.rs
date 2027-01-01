@@ -73,6 +73,17 @@ fn places(lines: &[usize]) -> String {
     }
 }
 
+/// By how much the lines behind a change have other numbers now: who has read them need not read
+/// them again for that.
+fn moved(old: &str, new: &str) -> String {
+    let breaks = |text: &str| text.matches('\n').count();
+    match (breaks(old), breaks(new)) {
+        (old, new) if old == new => String::new(),
+        (old, new) if old < new => format!(", and the lines below moved by +{}", number(new - old)),
+        (old, new) => format!(", and the lines below moved by -{}", number(old - new)),
+    }
+}
+
 /// Why `old` is not in the text, in words that lead to the right one.
 fn not_there(flat: &str, old: &str, name: &str) -> String {
     let wanted: Vec<&str> = old.trim_matches('\n').split('\n').map(str::trim).collect();
@@ -372,8 +383,9 @@ impl Hands {
         let now = count(lines_of(&text).len(), "line");
         Ok(match found.len() {
             1 => format!(
-                "Changed {name} from line {} on. It has {now} now.",
-                number(lines[0] + 1)
+                "Changed {name} from line {} on. It has {now} now{}.",
+                number(lines[0] + 1),
+                moved(&old, &new)
             ),
             n => format!(
                 "Changed {name} in {} places, on {}. It has {now} now.",

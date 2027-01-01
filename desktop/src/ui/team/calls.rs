@@ -250,6 +250,11 @@ pub fn set_core(client: &Client, id: &str, open: bool) -> Result<Workspace, ApiE
     post(client, &workspace::core_path(id), &workspace::core_body(open))
 }
 
+/// The same for commands: whether these agents may run some here, such as tests.
+pub fn set_core_runs(client: &Client, id: &str, runs: bool) -> Result<Workspace, ApiError> {
+    post(client, &workspace::core_path(id), &workspace::core_runs_body(runs))
+}
+
 /// `POST .../core/stop`: ends what the agent of a member does here now.
 pub fn stop_guest(client: &Client, id: &str, work: &str) -> Result<Workspace, ApiError> {
     post(client, &workspace::core_stop_path(id), &workspace::core_stop_body(work))

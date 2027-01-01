@@ -327,7 +327,7 @@ wire! {
     pub struct Running {
         /// The number of the issue on that member's board.
         pub issue: i64,
-        /// `"codex" | "claude"`.
+        /// `"codex" | "claude" | "argus"`.
         pub agent: String,
         /// The task that is worked on, counted from 1, of `of`; 0 of 0 without a list.
         pub task: i64,
@@ -434,7 +434,7 @@ wire! {
         pub name: String,
         /// `"person" | "agent" | "argus"`.
         pub kind: String,
-        /// `"codex" | "claude"`, of an agent.
+        /// `"codex" | "claude" | "argus"`, of an agent.
         pub agent: Option<String>,
         /// It is of this computer.
         pub me: bool,

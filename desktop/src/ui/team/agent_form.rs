@@ -37,7 +37,7 @@ fn closed(there: Option<&str>) -> String {
     match there {
         Some(name) => format!(
             "The program runs here and the code stays on {name}'s computer. It cannot read your files here. Over \
-             there it cannot read files like .env, and it runs no commands."
+             there it cannot read files like .env, and it runs commands such as tests only when {name} allows it."
         ),
         None => CLOSED.into(),
     }

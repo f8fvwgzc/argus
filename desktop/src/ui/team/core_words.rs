@@ -16,7 +16,7 @@ use super::agent_words::{branch_name, person};
 use super::ready_card::and;
 use super::words::files;
 use crate::api::team::Workspace;
-use crate::api::workspace::{CoreAsk, CoreWork, Elsewhere, GuestCopy, Repo, elsewhere};
+use crate::api::workspace::{Core, CoreAsk, CoreWork, Elsewhere, GuestCopy, Repo, elsewhere};
 
 /// The switch of the person whose computer has the code.
 pub const SWITCH: &str = "Members' agents work on this computer";
@@ -39,6 +39,13 @@ pub const NOT_NOW: &str = "Not now";
 pub const ALLOWED: &str = "Members' agents can work on this computer now.";
 pub const NOT_ALLOWED: &str =
     "Members' agents do not work on this computer. You can allow it on the page Repositories.";
+/// The second switch of this person: these agents may run commands here too.
+pub const RUNS: &str = "They can run commands here, such as tests";
+pub const RUNS_MEAN: &str = "A command runs in a closed box: it changes only the agent's own copy of the code, and it \
+                             reaches neither your other files nor the internet. It takes time and memory of this \
+                             computer. At most two run at a time.";
+pub const RUNS_ALLOWED: &str = "Members' agents can run commands on this computer now.";
+pub const RUNS_NOT_ALLOWED: &str = "Members' agents run no commands on this computer.";
 /// What a member who joins gets, while an invite is made or open.
 pub const COMES_IN: &str = "Whoever takes part can let an agent work on this computer. You can turn that off on the \
                             page Repositories.";
@@ -106,6 +113,18 @@ pub fn works_here(work: &CoreWork, workspace: &Workspace) -> String {
         ..=0 => format!("{who} works here{place}"),
         n => format!("{who} works here{place}, {}", files(n)),
     }
+}
+
+/// Whether the second switch is on. `None`: it is not shown, because nobody works here or the
+/// engine cannot do it.
+pub fn runs_switch(core: &Core) -> Option<bool> {
+    core.runs.filter(|_| core.open == Some(true))
+}
+
+/// "Runs: npm test", while an agent of a member runs a command here.
+pub fn runs_now(work: &CoreWork) -> Option<String> {
+    let command = work.command.as_deref().map(str::trim).filter(|line| !line.is_empty())?;
+    Some(format!("Runs: {command}"))
 }
 
 /// What turning the switch off does to those who work now; `None`: nobody does.
@@ -397,6 +416,35 @@ mod tests {
         }
         assert!(LEAVES.contains(SWITCH) && LEAVES.contains("No copy of the repository"));
         assert!(FOR_ALL.contains("all members") && NOT_ALLOWED.contains("Repositories"));
+    }
+
+    #[test]
+    fn the_second_switch_is_there_once_the_first_is_on() {
+        let core = |open: Option<bool>, runs: Option<bool>| Core {
+            open,
+            runs,
+            ..Default::default()
+        };
+        assert_eq!(runs_switch(&core(None, Some(false))), None);
+        assert_eq!(runs_switch(&core(Some(false), Some(false))), None);
+        assert_eq!(runs_switch(&core(Some(true), None)), None, "an earlier engine");
+        assert_eq!(runs_switch(&core(Some(true), Some(false))), Some(false));
+        assert_eq!(runs_switch(&core(Some(true), Some(true))), Some(true));
+        // What the person says yes to stands there whole.
+        for part in [
+            "only the agent's own copy",
+            "neither your other files nor the internet",
+            "two run at a time",
+        ] {
+            assert!(RUNS_MEAN.contains(part), "{part}");
+        }
+        let work = |command: Option<&str>| CoreWork {
+            command: command.map(str::to_string),
+            ..Default::default()
+        };
+        assert_eq!(runs_now(&work(None)), None);
+        assert_eq!(runs_now(&work(Some(" "))), None);
+        assert_eq!(runs_now(&work(Some("npm test"))).as_deref(), Some("Runs: npm test"));
     }
 
     #[test]

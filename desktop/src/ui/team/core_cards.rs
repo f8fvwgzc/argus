@@ -129,21 +129,29 @@ pub(super) fn works_line(
             .loading(data.read(cx).is_busy(&guest_key(&work)))
             .on_click(move |_, _, cx| data.update(cx, |data, cx| data.stop_guest(&workspace, &work, cx)))
     };
+    let runs = core_words::runs_now(work).map(|runs| {
+        div()
+            .w_full()
+            .truncate()
+            .text_size(theme::LABEL)
+            .text_color(p.dim)
+            .child(runs)
+    });
     h_flex()
         .w_full()
         .min_w_0()
         .gap(theme::SM)
         .child(widgets::state_dot(id("dot"), DotState::Working, p))
         .child(
-            div()
+            v_flex()
                 .min_w_0()
-                .truncate()
                 .map(|s| match wide {
                     true => s.flex_1().text_size(theme::CAPTION),
                     false => s.text_size(theme::LABEL),
                 })
                 .text_color(p.ink)
-                .child(core_words::works_here(work, workspace)),
+                .child(div().w_full().truncate().child(core_words::works_here(work, workspace)))
+                .children(runs),
         )
         .child(stop)
         .into_any_element()
@@ -247,7 +255,7 @@ mod tests {
                         name: name.to_string(),
                     })
                     .collect(),
-                works: Vec::new(),
+                ..Default::default()
             }),
             ..Default::default()
         };

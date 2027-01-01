@@ -16,9 +16,10 @@
 //! requests ask the provider to leave out the thinking that does not fit any
 //! more, instead of refusing the request.
 
-use crate::input::{Head, Output};
+use crate::input::{Exchange, Head, Output};
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 /// What the model may write in one answer, its thinking included. Every model
 /// that can be picked allows as much.
@@ -80,6 +81,25 @@ fn marked() -> Value {
     json!({ "type": "ephemeral" })
 }
 
+/// Mark where the cache is read and written, beside the instructions with the
+/// tools, which every conversation shares. The end of this one is marked, and
+/// the end of the request before: the provider looks for what it has only some
+/// blocks back from a mark, and an answer with many calls is longer than that.
+/// A long question brings two marks of its own, and four is what the API takes.
+fn mark(messages: &mut [Value]) {
+    let own = messages
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten();
+    let own = own.filter(|block| block.get("cache_control").is_some()).count();
+    let asked = messages.iter_mut().rev().filter(|message| message["role"] == "user");
+    for message in asked.take(if own == 0 { 2 } else { 1 }) {
+        if let Some(block) = message["content"].as_array_mut().and_then(|blocks| blocks.last_mut()) {
+            block["cache_control"] = marked();
+        }
+    }
+}
+
 /// The same tools as for the other API, in the words of this one. The input of
 /// a call comes as it is written, not checked by the provider: a call whose
 /// input is no JSON gets an error for an answer.
@@ -137,14 +157,8 @@ pub(crate) fn body(
         let keep = results(input).count().saturating_sub(cleared);
         json!({ "edits": [{ "type": "clear_tool_uses_20250919", "trigger": of(cleared), "keep": of(keep) }] })
     });
-    // Two marks: the instructions with the tools, which every conversation
-    // shares, and the end of this one. A long question brings two more, and
-    // four is what the API takes.
     let mut messages = input.to_vec();
-    let last = messages.iter_mut().rev().find(|m| m["role"] == "user");
-    if let Some(block) = last.and_then(|m| m["content"].as_array_mut()?.last_mut()) {
-        block["cache_control"] = marked();
-    }
+    mark(&mut messages);
     let json = serde_json::to_string(&Request {
         model: &head.model,
         max_tokens: MAX_OUTPUT,
@@ -221,6 +235,22 @@ pub(crate) fn open_calls(input: &[Value]) -> Vec<String> {
         .filter_map(|call| call["id"].as_str())
         .map(str::to_string)
         .collect()
+}
+
+/// The calls with an output, in the order of these. A call whose arguments
+/// could not be read had an error for an answer.
+pub(crate) fn exchanges(input: &[Value]) -> Vec<Exchange> {
+    let calls = input.iter().flat_map(|message| blocks(message, "tool_use"));
+    let calls: HashMap<&str, &Value> = calls.filter_map(|call| Some((call["id"].as_str()?, call))).collect();
+    let exchange = |result: &Value| {
+        let call = calls.get(result["tool_use_id"].as_str()?)?;
+        Some(Exchange {
+            tool: call["name"].as_str()?.to_string(),
+            args: call["input"].clone(),
+            output: result["content"].as_str()?.to_string(),
+        })
+    };
+    results(input).filter_map(exchange).collect()
 }
 
 /// How many of the oldest outputs in `input` to leave out so that the newest
@@ -379,16 +409,20 @@ mod tests {
     }
 
     #[test]
-    fn the_tools_and_the_last_message_are_marked_and_nothing_else_changes() {
+    fn the_tools_and_the_ends_of_this_request_and_the_last_are_marked_and_nothing_else_changes() {
         let head = head("claude-opus-5-5", "high");
         let mut input = vec![user_message("one")];
         let (first, _) = sent(&head, &input, 0);
         input.extend(turn("a", 3));
         let (second, _) = sent(&head, &input, 0);
+        input.extend(turn("b", 3));
+        let (third, _) = sent(&head, &input, 0);
         let marks = |body: &Value| body.to_string().matches("cache_control").count();
-        assert_eq!((marks(&first), marks(&second)), (2, 2));
-        assert_eq!(second["messages"][2]["content"][0]["cache_control"], marked());
-        assert_eq!(second["messages"].as_array().unwrap()[..2], input[..2]);
+        assert_eq!([&first, &second, &third].map(marks), [2, 3, 3]);
+        for at in [2, 4] {
+            assert_eq!(third["messages"][at]["content"][0]["cache_control"], marked());
+        }
+        assert_eq!(third["messages"].as_array().unwrap()[..2], input[..2]);
         for part in ["system", "tools"] {
             assert_eq!(first[part], second[part]);
         }
@@ -418,11 +452,12 @@ mod tests {
         input.extend(turn("e", 5));
         let (after, _) = sent(&head, &input, 3);
         assert_eq!(keep(&after), json!(2), "the same three are left out");
-        assert_eq!(
-            after["messages"].as_array().unwrap()[..10],
-            input[..10],
-            "the history is whole"
-        );
+        let text = |message: &Value| message["content"][0]["content"].clone();
+        let history = after["messages"].as_array().unwrap();
+        assert_eq!(history.len(), input.len());
+        for (sent, kept) in history.iter().zip(&input) {
+            assert_eq!(text(sent), text(kept), "the history is whole");
+        }
     }
 
     #[test]

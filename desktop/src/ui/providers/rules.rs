@@ -47,6 +47,10 @@ fn no_rules(providers: &[Provider], default: Option<&Use>) -> &'static str {
         "No rules yet: the default does everything except code reviews, which need an API."
     } else if lacks("work") {
         "No rules yet: the default does everything except changing files, which needs Codex or Claude."
+    } else if default.is_some_and(|p| !p.is_cli()) {
+        // The engine keeps it so: an API bills each request, and a run that changes files has many.
+        "No rules yet: the default does everything, but Codex or Claude changes files while one of them is ready. \
+         Add a rule to let this API change files."
     } else {
         "No rules yet: the default does everything."
     }
@@ -368,6 +372,13 @@ mod tests {
         assert!(said(Some("codex")).ends_with("except code reviews, which need an API."));
         assert!(said(Some("openai")).ends_with("except changing files, which needs Codex or Claude."));
         assert_eq!(said(None), "No rules yet: the default does everything.");
+        // An engine since 0.10 says that an API can change files too.
+        let all = [
+            provider("codex", "ready", &["discuss", "plan", "work"]),
+            provider("openai", "ready", &["discuss", "plan", "work", "review"]),
+        ];
+        let said = no_rules(&all, Some(&pick("openai")));
+        assert!(said.ends_with("Add a rule to let this API change files."), "{said}");
     }
 
     #[test]

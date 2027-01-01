@@ -166,6 +166,8 @@ wire! {
     pub struct Core {
         /// Whether they may. None: its person did not decide, which is as good as no.
         pub open: Option<bool>,
+        /// Whether they may run commands here too. None: an engine that cannot do it.
+        pub runs: Option<bool>,
         /// Whose agents wait for the decision. Only for the person who made the workspace, and
         /// only until it is made.
         pub asks: Vec<CoreAsk>,
@@ -193,6 +195,8 @@ wire! {
         pub files: i64,
         /// It may change files.
         pub write: bool,
+        /// The command that it runs here now.
+        pub command: Option<String>,
     }
 
     /// A project of this computer that is a copy of a repository of the workspace.
@@ -376,7 +380,7 @@ wire! {
         pub chosen: bool,
         /// One of [`level`].
         pub level: String,
-        /// `"codex" | "claude"`.
+        /// `"codex" | "claude" | "argus"`.
         pub program: String,
         /// The program and, when one is set, the model, to read.
         pub label: String,
@@ -441,7 +445,7 @@ wire! {
     pub struct MemberAgent {
         /// The name one writes behind `@`: `saraa-agent`.
         pub handle: String,
-        /// `"codex" | "claude"`.
+        /// `"codex" | "claude" | "argus"`.
         pub by: Option<String>,
         /// One of [`level`].
         pub level: String,
@@ -840,6 +844,11 @@ pub fn repo_name_body(name: &str) -> Value {
 /// Body of `POST .../core`.
 pub fn core_body(open: bool) -> Value {
     json!({ "open": open })
+}
+
+/// The same for the commands: whether they may run some here.
+pub fn core_runs_body(runs: bool) -> Value {
+    json!({ "runs": runs })
 }
 
 /// Body of `POST .../core/stop`: which of [`Core::works`].

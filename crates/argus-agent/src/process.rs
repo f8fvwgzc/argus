@@ -37,6 +37,10 @@ impl Cancel {
         self.0.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn flag(&self) -> &AtomicBool {
+        &self.0
+    }
+
     pub(crate) fn check(&self) -> Result<()> {
         if self.is_set() {
             bail!("stopped");

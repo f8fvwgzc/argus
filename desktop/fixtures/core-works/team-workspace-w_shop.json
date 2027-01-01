@@ -282,6 +282,7 @@
   "needs": 0,
   "core": {
     "open": true,
+    "runs": true,
     "asks": [],
     "works": [
       {
@@ -296,7 +297,8 @@
         ],
         "since": "2026-12-29T10:41:00Z",
         "files": 1,
-        "write": true
+        "write": true,
+        "command": "npm test -- src/cart"
       },
       {
         "id": "g_2",

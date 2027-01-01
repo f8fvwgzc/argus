@@ -5,7 +5,7 @@
 //! every read, search and change is a call over the link. The code stays on the other computer,
 //! which decides anew at each call whether this one may.
 
-use crate::core::session::{ARGS_MAX, AT_ONCE, TEXT_MAX};
+use crate::core::session::{ARGS_MAX, AT_ONCE, RUN, TEXT_MAX};
 use crate::host::Host;
 use crate::lanes::{Sent, Settler};
 use crate::proto::{CoreAnswer, CoreAsk, KNOWS};
@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 /// How long a call waits for a connection that was lost.
 const CALL_WAITS: Duration = Duration::from_secs(30);
+/// How long a command can take with its wait for a place. The other computer ends it earlier.
+const RUN_WAITS: Duration = Duration::from_secs(960);
 /// How long to wait before the other computer is asked once more.
 const AGAIN: Duration = Duration::from_millis(500);
 /// Without the member for so long the work there is over: that computer ends it then too.
@@ -76,6 +78,8 @@ pub struct WorkThere {
     pub places: Vec<PlaceThere>,
     /// The last turn there ended early: its files are still there and not committed.
     pub cut: bool,
+    /// Commands can be run there, with the tool `run_command`.
+    pub runs: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -524,6 +528,7 @@ fn work_of(answer: CoreAnswer, id: &str, member: &Fingerprint, name: &str, ask: 
             .take(ask.repos.len())
             .collect(),
         cut: answer.cut,
+        runs: answer.runs && ask.write,
     }
 }
 
@@ -655,7 +660,8 @@ impl Team {
         };
         let until = Instant::now() + CALL_WAITS;
         loop {
-            let is_late = match inner.ask_core(&work.member, &ask, &sent, inner.pace.transfer) {
+            let limit = if tool == RUN { RUN_WAITS } else { inner.pace.transfer };
+            let is_late = match inner.ask_core(&work.member, &ask, &sent, limit) {
                 Ok((answer, text)) if answer.ok => {
                     wrote();
                     return Ok(text);
@@ -672,6 +678,12 @@ impl Team {
                         return Err(busy());
                     }
                     false
+                }
+                Err(Lost::NoAnswer) if tool == RUN => {
+                    return Err(format!(
+                        "The connection to {name}'s computer was lost while the command ran, so what came of it is \
+                         not known. Run it again if you need it."
+                    ));
                 }
                 Err(Lost::NoAnswer) if !only_reads => {
                     wrote();

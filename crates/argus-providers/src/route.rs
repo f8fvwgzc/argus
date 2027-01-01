@@ -185,13 +185,15 @@ pub(crate) fn route(ask: &Ask, saved: &Saved, state: &dyn Fn(ProviderId) -> Stat
     // the one Argus starts with, Codex as it is set up, where there is no Codex.
     let has_default = saved.default.as_ref().is_some_and(|d| {
         let absent = d.model.is_empty() && state(d.provider) == State::NotInstalled;
-        d.provider.can().contains(&ask.work) && !absent
+        d.provider.can().contains(&ask.work) && !absent && !waits_for_a_cli(ask.work, d)
     });
     if !has_default {
         let before = joined(&passed, " and ");
         for id in ProviderId::ALL.into_iter().filter(|id| id.can().contains(&ask.work)) {
-            let pick = saved.first_choice(id);
+            let default = saved.default.as_ref().filter(|d| d.provider == id && !id.is_cli());
+            let pick = default.cloned().unwrap_or_else(|| saved.first_choice(id));
             match lacks(&pick) {
+                None if before.is_empty() && default.is_some() => return shown(&pick, "The default".to_string()),
                 None if before.is_empty() => return shown(&pick, "The first connected provider".to_string()),
                 None => return shown(&pick, format!("{before}, so the first connected provider is used")),
                 Some(missing) => passed.push(missing),
@@ -205,6 +207,13 @@ pub(crate) fn route(ask: &Ask, saved: &Saved, state: &dyn Fn(ProviderId) -> Stat
         why: String::new(),
         error: Some(nothing_usable(ask.work, &passed, !has_default)),
     }
+}
+
+/// Whether the default `pick` does this work only where neither Codex nor Claude can. An API is
+/// paid by what it is used for, and the work on an issue takes many requests: it goes there when
+/// the user says so for the work or for the issue, or when there is nothing else.
+fn waits_for_a_cli(work: Work, pick: &Use) -> bool {
+    work == Work::Work && !pick.provider.is_cli()
 }
 
 /// What the user decided for this work, in the order it counts.
@@ -224,7 +233,8 @@ fn by_the_user<'a>(ask: &Ask, saved: &'a Saved) -> Vec<(&'a Use, Reason)> {
         };
         (&rule.pick, reason)
     });
-    let default = saved.default.iter().map(|pick| {
+    let default = saved.default.iter().filter(|pick| !waits_for_a_cli(ask.work, pick));
+    let default = default.map(|pick| {
         let reason = Reason {
             first: "The default".to_string(),
             after: "the default is used".to_string(),
@@ -262,7 +272,9 @@ fn nothing_set_up(work: Work) -> String {
         Work::Review => {
             format!("Code reviews need the OpenAI API or the Anthropic API. Add a key and a model in {PAGE}.")
         }
-        Work::Work => "Changing files needs Codex or Claude. Install one of them and sign in.".to_string(),
+        Work::Work => format!(
+            "Nothing here can change files yet. Install Codex or Claude and sign in, or add a key and a model in {PAGE}."
+        ),
         Work::Discuss | Work::Plan => {
             format!("No model is set up yet. Install Codex or Claude, or add a key and a model in {PAGE}.")
         }

@@ -194,6 +194,12 @@ impl Closed {
         self.named
             .extend(names.into_iter().map(|name| (folder.to_path_buf(), name)));
     }
+
+    /// Close only what is always a key by its name, in a `folder` for files that come and go: a
+    /// test makes a certificate there and reads it.
+    pub(crate) fn close_keys(&mut self, folder: &Path) {
+        self.named.extend(SECRETS.map(|name| (folder.to_path_buf(), name)));
+    }
 }
 
 /// What to close so that in the folder `home` only the paths of `open` can be read: its

@@ -20,6 +20,9 @@ pub(crate) const CODE: &str = "team_code";
 /// How long a program waits for one of the two servers when the code is at another computer:
 /// the link can be away for half a minute, and the work there takes its time too.
 pub(crate) const THERE_SECONDS: u64 = 120;
+/// The same for the one with the files, which runs commands too: a test can take ten minutes, and
+/// it can wait for its place. The other computer ends it before that.
+pub(crate) const CODE_SECONDS: u64 = 1_000;
 /// Its tools for the facts that the developer's agents learned.
 pub(crate) const MEMORY: [&str; 2] = ["recall_memory", "retain_memory"];
 

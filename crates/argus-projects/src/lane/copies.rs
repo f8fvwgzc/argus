@@ -65,8 +65,8 @@ pub fn make_copy(project: &ProjectInfo, data_dir: &Path, name: &str, whose: Whos
 }
 
 /// The same for the agent of another member, `argus/fix-login-bat-agent` for the `member` `bat`, a
-/// [`super::slug`] too. Nothing is ever started in it, so it gets no `node_modules`, and also the
-/// filters of the account do not run for its files.
+/// [`super::slug`] too. It gets `node_modules` only where commands may run in it
+/// ([`super::modules::clone_later`]), and the filters of the account do not run for its files.
 ///
 /// `keep` stores which one it will be before anything of it is there. When the program ends
 /// before this returns, [`take_back_copy`] takes away what there is of it.

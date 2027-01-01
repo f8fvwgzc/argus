@@ -136,7 +136,7 @@ fn a_choice_is_taken_whole_or_not_at_all() {
         json!({"level": "changes", "per_day": 5000}),
         json!({"level": "changes", "draft": "yes"}),
         json!({"level": "changes", "since": 0}),
-        json!({"level": "changes", "use": {"provider": "openai", "model": "gpt-6"}}),
+        json!({"level": "changes", "use": {"provider": "nobody", "model": "gpt-6"}}),
         json!([]),
         Value::Null,
     ] {

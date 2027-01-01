@@ -79,7 +79,7 @@ pub(crate) fn plain_values(args: &Value) -> String {
 /// A tool for files at another computer under the name the same step has in other
 /// conversations, and what it is about: the repository and the file. What is written into a
 /// file is never a part of the row.
-pub(crate) fn step_there(tool: &str, args: &Value) -> (String, String) {
+pub fn step_there(tool: &str, args: &Value) -> (String, String) {
     let name = match tool {
         "write_file" | "edit_file" | "delete_file" | "move_file" => "edit",
         "search_text" => "search_code",

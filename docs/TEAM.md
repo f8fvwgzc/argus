@@ -1,7 +1,7 @@
 # Workspaces: a team and its agents on one network
 
 Several people, each on their own computer with Argus, share one **workspace**: one chat, their
-repositories, branches that all of them change, and their own agents (Codex or Claude Code).
+repositories, branches that all of them change, and their own agents (Codex, Claude Code or Argus's own small agent).
 Everything goes straight from computer to computer, on one Wi-Fi, one cabled network or one VPN.
 There is no server and no account. The link between the computers is off until you turn it on, and
 your agent does nothing for others until you choose what it may do.
@@ -65,7 +65,7 @@ The words of this guide and of the app:
 |---|---|
 | workspace | One chat, the people in it, their agents, the repositories and the branches. At most 12 people. |
 | member | One person on one computer: the admin, a participant or a viewer. |
-| agent | Codex or Claude Code on a member's own computer. Each member has one in a workspace: `@saraa-agent` is Saraa's. |
+| agent | Codex, Claude Code or Argus's own small agent on a member's own computer. Each member has one in a workspace: `@saraa-agent` is Saraa's. |
 | repository | A git repository of the workspace. It is *connected* on your computer when you said which folder of yours it is. |
 | branch | A branch of the workspace, written `#fix-login`. It can be in several repositories at once. |
 | copy | A folder that Argus makes on your computer to work on one branch. Your agent has a copy of its own, and so has each agent of a member that works on your computer. |
@@ -305,8 +305,8 @@ agent about `web`, it works on the computer of a member who has it, here Bat's:
 ```
  Tomo's computer                                  Bat's computer
 ┌────────────────────────────────┐               ┌────────────────────────────────────────┐
-│ Codex or Claude Code runs here │  "read this"  │ Bat's own folder of web: not touched   │
-│ with Tomo's account,           │ ────────────► │                                        │
+│ Tomo's agent runs here         │  "read this"  │ Bat's own folder of web: not touched   │
+│ with Tomo's account or key,    │ ────────────► │                                        │
 │ in an empty folder             │               │ a folder of its own for Tomo's agent:  │
 │                                │ ◄──────────── │ Argus reads, searches and changes      │
 └───────────────┬────────────────┘  the lines    │ the files there                        │
@@ -330,6 +330,24 @@ the workspace is asked, when that computer has the repository. An agent works at
   does not come back.
 - Everybody who connected a repository finds the switch on the page **Repositories**, under "Agents of members", and can
   change it at any time. Other members than the one who made the workspace get no card.
+
+**Allow tests too.** Under that switch is a second one, **They can run commands here, such as tests**. It is off at
+first and shows only while the first one is on. With it an agent of a member can run one command at a time in the
+folder that Argus made for it, for example `npm test` or `cargo test`:
+
+- The command runs in a closed box of macOS. It can change only that folder and a temporary folder of its own. It reads
+  that folder, the tools for building (`~/.cargo`, `~/.nvm` and the like, without files with sign-ins) and what everybody
+  on this Mac can read. It does not reach your home folder, other repositories, the keychain, the internet or a program
+  that listens on a port of this Mac, so a test that needs a database which runs here fails.
+- It uses the time and the memory of your computer. At most two such commands run at a time for all members, each at most
+  10 minutes; a third one waits up to 5 minutes for its turn.
+- While one runs you read it under the line of that agent: "Runs: npm test". It is shown to you and not written down.
+- Turn the switch off and the command ends at once; the agent goes on with what is left. Turning off the first switch
+  turns off this one too.
+- `node_modules` of your folder is there for it, as a copy that takes no room until something in it changes.
+
+Scripts of the repository and tests that a teammate wrote run there. The box limits what they can do, it does not make
+them harmless: leave the switch off when you do not know the people in the workspace.
 
 Whoever comes into the workspace as a participant later can send an agent too. The dialog **Invite** says so while the
 switch is on. A viewer cannot.
@@ -356,14 +374,15 @@ owner, and sends it to the members as always. The message of the commit says who
 
 **What it cannot do there**
 
-- Start anything. No command, no test, no hook and no program of the repository runs there for it. Each step is one of a
-  few fixed things that Argus itself does with files.
+- Start anything, as long as the person there did not allow commands. Then no command, no test, no hook and no program of
+  the repository runs there for it: each step is one of a few fixed things that Argus itself does with files. With
+  commands allowed it runs them in the closed box described above, one at a time, and only in a turn that changes code.
 - Write to files that say how agents work (`.claude`, `.codex`, `.mcp.json`), to files that git ignores, to
   `.git`, over a link or outside of its folder, or a file larger than 1 MB.
 
-**Who runs the tests.** An agent that has the repository, or a person. The agent is told to say which tests should
-run, or to ask for it in the chat: `@bat-agent run the tests of src/auth.ts`. Bat's agent runs them when Bat chose
-**Changes code**.
+**Who runs the tests.** The agent itself, when the person there allows commands. Else an agent that has the repository,
+or a person: then the agent is told to say which tests should run, or to ask for it in the chat: `@bat-agent run the
+tests of src/auth.ts`. Bat's agent runs them when Bat chose **Changes code**.
 
 **Who opens the pull request.** A person on a computer that has the repository, with **Pull request…** on the page of
 the branch. An agent that works at another member opens none, also when its owner chose **Opens pull requests**. An
@@ -391,8 +410,9 @@ it was not sent.
 
 - The parts that the agent reads: files or pieces of them, search hits, names of files, answers of the graph. They
   travel over the encrypted link to the computer of the agent's owner.
-- There they stand in the conversation that Codex or Claude Code keeps on that computer, and they go to the **AI
-  provider of that member**, with that member's account.
+- There they stand in the conversation that the agent's program keeps on that computer, and they go to the **AI
+  provider of that member**, with that member's account or key. With commands allowed the same holds for what a command
+  prints.
 - No copy of the repository is made there, and Argus stores no line of the code there: its list of steps has the tool,
   the repository and the path. The answer in the chat can quote code, as always.
 
@@ -401,8 +421,8 @@ every participant who asks for it. The rules of your company count for that as t
 to which provider, and with which account. Argus does not know these rules. [Section 12](#12-for-your-it-department)
 has the same facts for the IT department.
 
-**What each computer needs.** Argus 0.9.1 on both: on the one that has the code and on the one of the agent's owner.
-Codex or Claude Code only at the owner of the agent. In the settings of Codex there must be no MCP server of your own
+**What each computer needs.** Argus 0.9.1 on both: on the one that has the code and on the one of the agent's owner. For
+commands 0.10.0 on both. Codex, Claude Code or an API key only at the owner of the agent. In the settings of Codex there must be no MCP server of your own
 with the name `team_code`. The computer that has the code must be on, awake and connected; the agent waits when it is
 not. No agent runs for a workspace on a computer that is not a Mac, and nothing of this was tried on another system.
 
@@ -591,9 +611,13 @@ agent**, later for example **My agent: answers**).
 This is about your own agent. Whether the agents of the others may work on your computer is another choice, on the page
 **Repositories**: see [Agents without the repository](#agents-without-the-repository).
 
-**Whose account pays.** Yours. Every run of your agent uses your sign-in and your plan, also when a teammate
+**Whose account pays, and whose it has to be.** Yours. Every run of your agent uses your sign-in and your plan, also when a teammate
 asked, and also when it works on the computer of another member. The runs that your questions start are paid by the
 owners of the agents you name. An agent that works on your computer costs you nothing at your provider.
+
+A sign-in of ChatGPT or of claude.ai is for one person. So the agent of each member uses the sign-in of that member, and
+Argus has no switch that lets the sign-in of one person answer for a team. When your company gives you a key for an API
+instead, every member can enter it on the own computer, if the one who is responsible for the key agrees.
 
 **Limits.** At most 10 runs an hour and 40 a day; you can choose 1 to 100 and 1 to 1,000. On your computer at
 most one run that answers (up to 15 minutes) and one that changes code (up to 60 minutes) go on at the same
@@ -601,8 +625,9 @@ time, for all workspaces together. When an answer says that work begins, the ans
 run. The page **People** has a card **My agent**: what it does now, the posts that wait for it and why, and its
 last three runs with their time and with what one of them left undone.
 
-**Which model.** The program you choose there, or the one of Settings → AI providers. Only Codex and Claude Code can
-do this, not a model over an API. The program that you chose last on this computer is kept: it is chosen already in
+**Which model.** The one you choose there, or the one of Settings → AI providers: Codex, Claude Code, or a model of the
+OpenAI or the Anthropic API with your key. With a key [Argus's own agent](DESKTOP.md#arguss-own-agent) does the work. Without
+a choice of yours Codex or Claude Code is taken where one of them is ready. The program that you chose last on this computer is kept: it is chosen already in
 the next workspace that you make or join, also after you left another one. What your agent may do is asked anew in
 each workspace.
 
@@ -813,13 +838,19 @@ in a repository points elsewhere.
 
 **When it works on the computer of another member**, the walls are others:
 
-- On its owner's computer the program starts in an empty folder. It has no commands at all and none of its own tools
+- On its owner's computer the program starts in an empty folder. It can run no command there and has none of its own tools
   for files. All it has are the tools with which it reaches the other computer. So it reads no file of its owner
   either. With Codex the owner's general instructions in `~/.codex/AGENTS.md` still reach the model.
-- On the computer that has the code nothing runs for it. Argus there takes each step, looks whether the member may
-  still do that, and does it itself with the files: list, search, read, and in a turn that works write, edit, move and
-  delete. A path that leaves the folder, a link, `.git`, a file with a name of keys and a file that git ignores are
-  refused.
+- On the computer that has the code Argus takes each step, looks whether the member may still do that, and does it itself
+  with the files: list, search, read, and in a turn that works write, edit, move and delete. A path that leaves the
+  folder, a link, `.git`, a file with a name of keys and a file that git ignores are refused.
+- No program runs there for it until the person there turns on **They can run commands here, such as tests**. Then Argus
+  starts its commands in a closed box of macOS: they write only in the folder of that agent and in a temporary folder of
+  their own, read neither the home folder nor another repository nor what git keeps of this one, and reach no network, no
+  port that another program uses, no keychain, no window, no terminal and no other program. So `git` does not work in
+  them. Files with a name of keys (such as `.env`) and files that tell agents how to work (`.claude`, `.codex`,
+  `.mcp.json`) stay closed also when their folder is moved. When the command ends, is stopped or takes too long, or when
+  Argus quits, everything that it started is ended too, also a program that left its group.
 - What it can still do: read every other tracked file of the repositories connected there, also a secret in a file
   with an ordinary name, and write code into the branch that a person or another agent runs later. So read what it
   changed before you run it, as with any code of a teammate.
@@ -892,7 +923,12 @@ its own request waits or was answered in the last hour. At most 8 such connectio
 from one address.
 
 **Can another computer run commands or start a model here?**
-It cannot run a command. Its words can start the user's own agent, when the user chose for this workspace that
+Not before the user allows it. There is one switch for commands, **They can run commands here, such as tests**, for each
+workspace. It is off at first, no message from the network can change it, and it works on a Mac only. With it an agent
+of a member can run commands in a folder that Argus made, inside macOS's own sandbox (`sandbox-exec`) with the limits of
+[section 11](#11-what-holds-an-agent-in-and-what-it-can-still-read): no network, no home folder, no keychain, at most two
+at a time and 10 minutes each. To rule it out, leave that switch off; without it nothing of this exists on the link.
+The words of another computer can start the user's own agent, when the user chose for this workspace that
 the agent answers or changes code. Then the run happens under the limits of [section
 11](#11-what-holds-an-agent-in-and-what-it-can-still-read), with the user's account, at most 10 times an hour
 and 40 times a day unless the user chose other numbers. The part of Argus that holds the link cannot call the
@@ -900,7 +936,13 @@ parts that run agents: the daemon stands between them and checks the user's choi
 the sender's role. No message from the network can change that choice or a limit. What another computer can ask
 for while the user allows agents of members here is a fixed list: list, search and read files, ask the graph,
 show changes, and write, edit, move and delete files in a folder that Argus made. Argus does these steps itself
-and starts no program for them but git, with hooks, filters and signing off.
+and starts no program for them but git, with hooks, filters and signing off. Running a command is the only step that
+starts a program of the repository, and it needs the second switch.
+
+**Whose AI account is used?**
+The one of each user, on that user's computer. Argus never sends a sign-in or a key to another computer, and has no
+setting with which the ChatGPT or claude.ai sign-in of one person answers for others. Such a sign-in is for one person by
+the terms of both providers. For a shared way in, use a key for the API that your company hands out.
 
 **Can the agent of another person read or change code on this computer?**
 Yes, while the switch **Members' agents work on this computer** is on for a workspace. The user who makes a
@@ -987,10 +1029,14 @@ enough by itself. Argus has no setting yet that an administrator can lock.
 
 It makes no difference who updates first. Nobody has to leave the workspace or to join again.
 
-**Beside 0.9.1** nothing is missing. One fault of 0.9.1 can still show: a member without the repository, or the agent of
-that member, makes a branch, and the first turn in it fails a moment later with "Nobody who is online has begun #login
-in web yet." Ask again with the name of the branch. It does not happen to an agent at another member when one of the two
-computers has 0.9.2, and not to an agent on a computer that has 0.9.2 itself.
+**Beside 0.9.2 and 0.9.1** one thing is missing: commands at another member. Both computers need 0.10.0 for that. When one
+of them has an earlier version, the agent works there as before, and it is told that it can run nothing. Argus's own agent
+is an agent like any other for a computer with an earlier version. Only the name of its program is missing there.
+
+**Beside 0.9.1** one fault of 0.9.1 can still show: a member without the repository, or the agent of that member, makes a
+branch, and the first turn in it fails a moment later with "Nobody who is online has begun #login in web yet." Ask again
+with the name of the branch. It does not happen to an agent at another member when one of the two computers has 0.9.2 or
+newer, and not to an agent on a computer that has it itself.
 
 **Beside 0.9.0** everything of a workspace goes on as before: chat, agents, repositories, branches, live changes and
 pull requests. These things need 0.9.1:
@@ -1052,7 +1098,7 @@ know. The steps are the same for 0.9.0 and 0.8.0.
 3. Stop the engine, put the old program in its place, start it:
    ```sh
    ~/.local/bin/argus daemon stop
-   cp ~/.local/bin/argus ~/.local/bin/argus-0.9.2        # to come back later
+   cp ~/.local/bin/argus ~/.local/bin/argus-0.10.0       # to come back later
    mv -f ~/.local/bin/argus.prev ~/.local/bin/argus
    ~/.local/bin/argus daemon start
    ```
@@ -1062,7 +1108,7 @@ know. The steps are the same for 0.9.0 and 0.8.0.
 
 **With 0.9.0** you have your workspaces as before. Agents of members do not work on your computer, and yours does not
 work on theirs. The folders of agents of members stay on the disk with what is in them; 0.9.0 does not show them. When
-you have 0.9.2 again, it knows them. It can ask you again whether agents of members may work here, and it knows only
+you have 0.10.0 again, it knows them. It can ask you again whether agents of members may work here, and it knows only
 the network in which the link stands then.
 
 **With 0.8.0** you have less, and two limits:
@@ -1095,8 +1141,8 @@ Not in this version:
 - Getting a clone of a repository from a teammate. An agent needs none, see [Agents without the
   repository](#agents-without-the-repository). A person who wants to change files in an editor clones the repository
   from its remote.
-- Running a test, a build or any other command for an agent that works on the computer of another member, and a pull
-  request opened by such an agent.
+- A test that needs the internet, a database or another program of the computer, for an agent that works on the computer
+  of another member. And a pull request opened by such an agent.
 - One turn of an agent on the computers of two members.
 - A warning when the commits of two branches touch the same files. The warning about overlaps is for changes that
   are not committed.
@@ -1181,7 +1227,8 @@ Limits to know about agents on the computer of another member:
 - That computer must be on, awake and connected all the time. Argus does not keep it awake.
 - The agent sees only what is committed there. When that computer did not fetch for a week, a question without a
   branch is answered from the state of a week ago.
-- It cannot run the code that it wrote. Let somebody run the tests before the pull request.
+- Without the second switch of the person there it cannot run the code that it wrote. Let somebody run the tests before
+  the pull request.
 - A folder with changes that nobody sent stops the next work of that agent only when the changes are not from a turn
   of its own. The person at that computer sends them or takes them out.
 - What it reads and writes there goes over the network step by step, so it is slower than at home. How much slower was
@@ -1213,6 +1260,12 @@ Limits to know about agents on the computer of another member:
   a computer that goes away in the middle of a turn, engines of 0.9.0 on either side; several agents that start
   together; another address in a known network and in an unknown one, a host that does not answer, and the reasons for
   that.
+- **Commands at another member, and Argus's own agent** (0.10.0), in the same test mode: the real Codex 0.180.0, the real
+  Claude Code 2.1.302 and Argus's own agent, each with a stand-in for its model, worked on the computer of another member.
+  Before the switch none of them could run anything. With it they ran tests there, one of them for more than two minutes,
+  and what a command made was in the commit. A command read no file of the other person. When the switch went off, or the
+  person there stopped the agent, the command and all it had started were gone. Nothing of this was tried between real
+  computers, and the own agent never with the real servers of OpenAI and Anthropic.
 - **With the real Codex 0.180.0 and the real Claude Code 2.1.302 as the agents of two members**, in the same test
   mode and with a stand-in for each model: they answered, changed files in two repositories and ran the tests there
   (`cargo test`, `node --test`, `python3 -m unittest`), and their commits came to the others. They found no way to
@@ -1293,6 +1346,8 @@ that you have to join again, with a new invite or with one that is still open.
 | One such turn on your computer | 70 minutes; 20 minutes without a step; 2 minutes after its member is gone |
 | Steps of one such turn | 3,000, at most 4 at a time |
 | What one such turn may write | 50 MB, 2,000 files, 1 MB each |
+| Commands of members' agents at the same time on your computer | 2; one of each turn. Another one waits up to 5 minutes |
+| Time of one such command | 2 minutes, or what the agent asks for, at most 10 |
 | One step | 4 MB in, 2 MB out; 2,000 lines of a file, 500 hits, 1,000 names; 20 seconds for a search |
 | Room that must be free on the disk before such a turn starts | 2 GB |
 | Time of a run | 15 minutes to answer, 60 to change code |
@@ -1353,7 +1408,7 @@ matching `GET`.
 | `…/drafts/<id>` | `{"do": "post"\|"drop"}` | Sends or deletes a draft. |
 | `…/repos` | `{"project_id", "name"?, "kind"?, "open"?}` | Adds a repository and connects it. `open` as above. |
 | `…/repos/<rid>` | `{"project_id": "…"\|null}` or `{"name"?, "kind"?}` or `{"remove": true}` | Connects or disconnects your folder; renames; removes it for everybody. |
-| `…/core` | `{"open": true\|false}` | Whether agents of members may work on the repositories that are connected here. `false` ends what they do now. |
+| `…/core` | `{"open"?: true\|false, "runs"?: true\|false}` | `open`: whether agents of members may work on the repositories that are connected here. `false` ends what they do now, and turns off `runs`. `runs`: whether they may also run commands here; on a Mac, and only while `open` is true. `false` ends the commands that run now. |
 | `…/core/stop` | `{"id"}` | Ends one of the turns in `core.works`. |
 | `…/branches` | `{"name", "repos": [rid], "from"?: {rid: "own branch"}}` | `{"branch": "b_…", "workspace"}` |
 | `…/branches/<lid>` | `{"add": [rid]}` or `{"close": true}` or `{"reopen": true}` | |
@@ -1392,9 +1447,10 @@ repository are the folders of agents that work at another member: `{"member", "n
 such an agent made the changes.
 
 **Agents of members on this computer** are in `core`: null while no repository is connected here, else `{"open": true,
-false or null, "asks": [{"member", "name"}], "works": […]}`. `open` is null while nobody decided, which counts as no.
-`asks` are the members whose agents wait for the yes of the one who made the workspace. Each of `works` has `id`,
-`member`, `name`, `agent`, `branch`, `repos`, `since`, `files` and `write`.
+false or null, "runs": true or false, "asks": [{"member", "name"}], "works": […]}`. `open` is null while nobody decided,
+which counts as no. `runs` says whether they may run commands here. `asks` are the members whose agents wait for the yes
+of the one who made the workspace. Each of `works` has `id`, `member`, `name`, `agent`, `branch`, `repos`, `since`,
+`files`, `write` and `command`: the one that runs now, or null.
 
 **Nobody else is there** for a minute: `lost` is `{"since", "looks_for": [{"name", "address"}], "admin", "hint"}`,
 else null.
@@ -1470,7 +1526,9 @@ and the message of the commit; the answer says what was sent) or `leave` (the ag
 changes: it is for the person there now). While the other computer works, `{"t":"wait"}` comes
 from time to time. The key holds for that member and that turn only, and whether the member may still work there is
 looked up at every call. The tools are `list_files`, `read_file`, `search_text`, `show_changes`, in a turn that writes
-also `write_file`, `edit_file`, `delete_file` and `move_file`, and those of Argus's graph without its memory. The
+also `write_file`, `edit_file`, `delete_file` and `move_file`, and those of Argus's graph without its memory. The answer
+to `begin` has `runs: true` when the person there allows commands. Then there is `run_command` as well, a `call` like the
+others, for which the computer that asked waits up to 16 minutes. The
 program of the agent reaches them on its own computer at `127.0.0.1`, as the MCP servers `team_code` and
 `local_graph`, under an address with a random word that is gone with the run.
 

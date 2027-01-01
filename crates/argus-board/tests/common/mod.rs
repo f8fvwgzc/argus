@@ -6,9 +6,9 @@
 
 use anyhow::bail;
 use argus_board::{
-    Board, Brief, BriefAsk, Call, Host, ProjectInfo, Recording, Reviewed, TeamAsk, TeamBlock, TeamEvent, Work,
+    Board, Brief, BriefAsk, Call, Host, OwnTurn, ProjectInfo, Recording, Reviewed, TeamAsk, TeamBlock, TeamEvent, Work,
 };
-use argus_providers::{Answer, ApiAsk, Heard, Providers, Tokens};
+use argus_providers::{Answer, ApiAsk, Heard, Providers, Tokens, Use, WorkAsk, Worked};
 use argus_store::{GraphStore, Store};
 use serde_json::{json, Value};
 use std::io::Write;
@@ -78,6 +78,9 @@ pub type WorkAsked = (String, Option<u64>, Option<PathBuf>, String);
 /// What the API answers in a test.
 pub type Api = dyn Fn(&ApiAsk, &mut dyn FnMut(Heard)) -> anyhow::Result<Answer> + Send + Sync;
 
+/// What Argus's own agent does in a test, in the folder of its turn.
+pub type Own = dyn Fn(&Path, &WorkAsk, &mut dyn FnMut(Heard)) -> Worked + Send + Sync;
+
 /// What the team's workspace has for a turn in a test.
 pub type Team = dyn Fn(&TeamAsk) -> Option<TeamBlock> + Send + Sync;
 
@@ -106,6 +109,10 @@ pub struct TestHost {
     pub counted: Mutex<Vec<Tokens>>,
     pub api: Mutex<Arc<Api>>,
     pub asked: Mutex<Vec<ApiAsk>>,
+    /// Argus's own agent, what it was asked, and the conversations it can go on in.
+    pub own: Mutex<Arc<Own>>,
+    pub own_asked: Mutex<Vec<(PathBuf, WorkAsk)>>,
+    pub open_threads: Mutex<Vec<String>>,
     /// The GitHub CLI of a test; none unless it makes one.
     pub gh: Mutex<Option<PathBuf>>,
     /// What the Reviewer and the profiles have, and the work a review was looked for:
@@ -207,6 +214,17 @@ impl Host for TestHost {
         self.asked.lock().unwrap().push(ask.clone());
         let api = self.api.lock().unwrap().clone();
         api(&ask, hear)
+    }
+
+    fn work(&self, turn: &OwnTurn, hear: &mut dyn FnMut(Heard)) -> Worked {
+        let asked = (turn.dir.to_path_buf(), turn.ask.clone());
+        self.own_asked.lock().unwrap().push(asked);
+        let own = self.own.lock().unwrap().clone();
+        own(turn.dir, &turn.ask, hear)
+    }
+
+    fn goes_on(&self, thread: &str, _pick: &Use) -> bool {
+        self.open_threads.lock().unwrap().iter().any(|open| open == thread)
     }
 
     // Never the one of this machine.
@@ -352,6 +370,11 @@ impl Bench {
             counted: Mutex::default(),
             api: Mutex::new(Arc::new(|_, _| bail!("no API in this test"))),
             asked: Mutex::default(),
+            own: Mutex::new(Arc::new(|_, ask, _| {
+                Worked::failed(ask.thread.clone(), "no agent in this test".into())
+            })),
+            own_asked: Mutex::default(),
+            open_threads: Mutex::default(),
             gh: Mutex::default(),
             review: Mutex::default(),
             reviews_asked: Mutex::default(),
