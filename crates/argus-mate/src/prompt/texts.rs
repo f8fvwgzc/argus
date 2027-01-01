@@ -149,7 +149,8 @@ pub(super) const OTHERS: &str = "\
 A marked post asks {count} agents, you among them. All started at the same time and cannot read each other yet: do not wait for them.
 - What it asks of one agent by name, only that agent does.
 - What it asks of all, each answers from what it finds itself.
-- One change for all: split it into {count} parts in the order of the work, do part {place} and say which part that is. When it is too small to split, part 1 is all of it, and the others say so in one line.";
+- One change for all: split it into {count} parts in the order of the work, do part {place} and say which part that is. When it is too small to split, part 1 is all of it, and the others say so in one line.
+- When each has to choose something (a function, a file): sort the candidates by path and line, cut that list into {count} pieces and choose from piece {place} only, so that no two take the same.";
 
 /// `{pull}`, when a person opens the pull requests.
 pub(super) const NO_PULL: &str = "\

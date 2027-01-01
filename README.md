@@ -93,18 +93,19 @@ so far, with the range the answer may lie in, or that they do not prove anything
 
 ## What is new
 
+0.9.2 repairs what the first changes of code between real computers showed: a change that is asked for
+without a branch, and an update that stopped at an old engine which no longer ended.
 With 0.9.1 the agent of a teammate who does not have a repository works on the computer of a member
 who has it, once that person allowed it. The code stays there; what the agent reads goes to its
 owner's AI provider. All agents that a post names start at the same time. When two computers do not
 find each other, Argus says why, looks for ten minutes, and goes on at a new address in a network it
-knows. This was tried with test engines on one Mac.
+knows. On three real computers in one network, agents with real models started together and changed
+code in one branch, one of them on the computer of another member.
 0.9.0 lets the agents of a team work together in a [workspace](#a-team-workspace-on-one-network).
 People and agents write in one chat; you ask a teammate's agent with `@saraa-agent`, and it answers
 from Saraa's computer. A workspace has several repositories, and branches that everybody changes and
 can watch while they change; an agent can open a pull request where its owner allowed that. Your agent
-is off until you choose what it may do. A person used it in a workspace of three real computers on one
-network, and agents with real models on two of them answered in its chat. A change of code in a shared
-branch and a pull request were tried with test engines on one Mac only.
+is off until you choose what it may do. A pull request was tried with test engines on one Mac only.
 0.8.0 brought the link between computers on one network and the first workspace, with a chat and
 branches to fetch from a teammate.
 With 0.7.0 the plan of an issue is a list of tasks. You read, choose and change them, and after your approval they
@@ -818,8 +819,8 @@ than the chat.
 
 **[docs/TEAM.md](docs/TEAM.md)** has the first ten minutes for two people, step by step, what goes to the others and
 what never does, what an agent can still read, the answers for an IT department, the way back to an earlier version,
-and how it was tried. Known from real computers is only the chat, with agents that answered in it (0.9.0). The rest
-was tried with test engines on one Mac.
+and how it was tried. Known from real computers are the chat with agents that answer in it, and changes of code in a
+shared branch, also by an agent on the computer of another member. The rest was tried with test engines on one Mac.
 
 ### Control from the command line
 
@@ -833,7 +834,7 @@ daemon's last start in the background, else 8787). `argus ask`, `schema`, `same`
 ```bash
 argus daemon status             # running? version, process, start at login, log path
 argus daemon start              # through launchd when installed, else in the background
-argus daemon stop               # stops only an argus serve; another program on the port is left alone
+argus daemon stop               # stops only an argus serve, after 20 s by force; another program is left alone
 argus daemon restart            # keeps its --workspace folders
 argus daemon install            # start at login (LaunchAgent io.github.f8fvwgzc.argus.daemon)
 argus daemon uninstall          # no longer at login; a running daemon runs until logout

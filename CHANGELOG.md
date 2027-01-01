@@ -1,5 +1,39 @@
 # Changelog
 
+## v0.9.2 (2027-01-01)
+
+A small version with repairs. They come from the first day on which agents changed code between real computers.
+
+**Repaired**
+
+- **A change that is asked for without a branch.** An agent without the repository made the branch itself and began to
+  write within the same second. The computers that have the code need some seconds to begin a branch that was made
+  elsewhere, so this turn failed with "Nobody who is online has begun …". Argus waits for that now. The update of one
+  computer is enough: the one of the agent's owner, or the one that has the code. The own agent of that computer could
+  stop in the same way in such a branch. For it the update of that computer counts.
+- **An update that stopped at the old engine.** An engine of 0.9.0 could go on answering and no longer end when it was
+  asked to. The install script then said "did not stop within 10 s" and kept the old version. Now the old engine has 20
+  seconds to end by itself. After that Argus ends it and goes on with the update. It does this only to an engine of
+  Argus.
+- **Several agents that each have to choose something.** Three agents were asked for a test each, for three different
+  functions, and all chose the same function. Each is told now to choose from a part of the list of its own. A model can
+  still choose otherwise. Then the change that comes second does not fit, and its agent puts the two together, as
+  before.
+
+**Known from real computers since today**, with 0.9.1 on three computers of one network, with Codex and Claude Code and
+real models:
+
+- One post named all three agents. All of them began within about one second.
+- An agent whose computer does not have the repository read the code on the computer of the person who made the
+  workspace, wrote a test there in a branch of the workspace, and asked the agent of that computer to check it. That
+  agent did so.
+- All three changed code in one branch at the same time. Two of the changes did not fit, and their agents put them
+  together.
+- With 0.9.2 on the computer of the agent's owner alone, a change that was asked for without a branch came in one go.
+
+Not known from real computers are still a pull request and a firewall between the computers. `docs/TEAM.md`, 16 has the
+whole list.
+
 ## v0.9.1 (2027-01-01)
 
 The agent of a teammate who does not have a repository works on the computer of a member who has it. The code stays on

@@ -348,6 +348,90 @@ fn an_agent_works_where_the_repository_is_when_its_person_said_yes() {
     assert!(!folder.exists() && guest(&bat, &id, &lid, &cart, &saraa).is_null());
 }
 
+/// Agents are faster than the computers that begin a branch: Saraa's agent made it a moment ago.
+#[test]
+fn a_branch_that_was_made_without_the_repository_is_waited_for() {
+    let slow = TeamOptions {
+        pace: Pace {
+            check: Duration::from_millis(700),
+            ..fast().pace
+        },
+        ..fast()
+    };
+    let (bat, saraa, id, _) = one_has_it_with(slow);
+    opens(&bat, &id, true);
+    let cart = rid(&bat, &id, "cart-demo");
+    wait("saraa's agent can work there", || {
+        state_of(&saraa, &id, &cart) == Some(Open::Yes)
+    });
+
+    let lid = makes(&saraa, &id, "total", &[&cart]);
+    assert_eq!(line(&saraa, &id, &lid, &cart), None, "nobody has begun it yet");
+    let work = goes(&saraa, &id, "t1", &lid, &cart);
+    writes(&saraa, &work, &cart, "sum.rs", "fn sum() {}\n");
+    let sent = saraa.team.end_there(&work.id, "Add sum", true);
+    assert!(sent[0].commit.is_some(), "{sent:?}");
+
+    // The same for an agent and for a person who have it.
+    let agents = makes(&saraa, &id, "agents", &[&cart]);
+    wait("bat hears of it", || branch(&bat, &id, &agents).is_object());
+    let work = begins(&bat, &id, &agents, &cart).unwrap_or_else(|why| panic!("{why:?}"));
+    ends(&bat, work, true);
+    let own = makes(&saraa, &id, "own", &[&cart]);
+    wait("bat hears of it", || branch(&bat, &id, &own).is_object());
+    assert!(copy(&bat, &id, &own, &cart).join("cart.rs").is_file());
+}
+
+/// The same when another computer than the one with the code begins the branch: to hear of its
+/// beginning is not yet to have it.
+#[test]
+fn a_branch_that_a_third_computer_begins_is_waited_for() {
+    let slow = || TeamOptions {
+        pace: Pace {
+            check: Duration::from_millis(700),
+            ..fast().pace
+        },
+        ..fast()
+    };
+    // The smallest one of those who have the repository begins it: that is Tomo here.
+    let is_low = |computer: &Computer| computer.me().hex().as_bytes()[0] < b'8';
+    let (bat, root, id) = loop {
+        let made = admin_with(slow());
+        if !is_low(&made.0) {
+            break made;
+        }
+    };
+    let tomo = loop {
+        let tomo = Computer::on("Tomo");
+        if is_low(&tomo) {
+            break tomo;
+        }
+    };
+    tomo.clone_of(&root);
+    joins(&bat, &tomo, &id, "Tomo", "participant");
+    has_tools(&bat);
+    let saraa = comes(&bat, &id, "Saraa");
+    opens(&bat, &id, true);
+    let cart = rid(&bat, &id, "cart-demo");
+    wait("saraa's agent can work there", || {
+        state_of(&saraa, &id, &cart) == Some(Open::Yes)
+    });
+
+    for (name, guest) in [("one", true), ("two", false), ("three", true), ("four", false)] {
+        let lid = makes(&saraa, &id, name, &[&cart]);
+        if guest {
+            let work = goes(&saraa, &id, name, &lid, &cart);
+            writes(&saraa, &work, &cart, "sum.rs", "fn sum() {}\n");
+            let sent = saraa.team.end_there(&work.id, "Add sum", true);
+            assert!(sent[0].commit.is_some(), "{sent:?}");
+        } else {
+            wait("bat hears of it", || branch(&bat, &id, &lid).is_object());
+            let work = begins(&bat, &id, &lid, &cart).unwrap_or_else(|why| panic!("{why:?}"));
+            ends(&bat, work, true);
+        }
+    }
+}
+
 #[test]
 fn who_may_not_work_there_gets_a_word_and_nothing_else() {
     let (bat, saraa, id, root) = one_has_it();

@@ -39,7 +39,10 @@ pub const STARTED_AT: &str = "proxy and page on http://";
 const POLL: Duration = Duration::from_millis(250);
 /// How long a started daemon may take to answer (it may move `~/.lge` and open its databases first).
 const START_WAIT: Duration = Duration::from_secs(30);
-const STOP_WAIT: Duration = Duration::from_secs(10);
+/// How long a daemon has to end by itself: as long as launchd gives its jobs before it kills them.
+const STOP_WAIT: Duration = Duration::from_secs(20);
+/// How long until one that was killed is gone.
+const KILL_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(clap::Args)]
 pub struct DaemonArgs {
@@ -513,18 +516,25 @@ impl<'a> Daemon<'a> {
                 }
             }
         }
-        let gone = self.wait_for(STOP_WAIT, |d| {
+        let left = |d: &Self| -> Vec<u32> {
             let now = d.listening_pids();
-            !ours.iter().any(|p| now.contains(p))
-        });
-        if !gone {
-            let list: Vec<String> = ours.iter().map(u32::to_string).collect();
-            return Err(Failure::new(format!(
-                "Argus (pid {}) did not stop within {} s",
-                list.join(", "),
-                STOP_WAIT.as_secs()
-            ))
-            .with_state(&self.status()));
+            ours.iter().copied().filter(|pid| now.contains(pid)).collect()
+        };
+        if !self.wait_for(STOP_WAIT, |d| left(d).is_empty()) {
+            // Argus 0.9.0 could lose the thread that hears the signal. It went on answering, and no
+            // update could take its place. The databases are left to their log, as at every end.
+            for pid in left(self) {
+                let _ = self.host.kill(pid);
+            }
+            if !self.wait_for(KILL_WAIT, |d| left(d).is_empty()) {
+                let list: Vec<String> = ours.iter().map(u32::to_string).collect();
+                return Err(Failure::new(format!(
+                    "Argus (pid {}) did not stop within {} s",
+                    list.join(", "),
+                    (STOP_WAIT + KILL_WAIT).as_secs()
+                ))
+                .with_state(&self.status()));
+            }
         }
         Ok((ours.len(), others))
     }
@@ -605,7 +615,8 @@ impl<'a> Daemon<'a> {
             return Ok(false);
         }
         let out = self.launchctl(&["bootout", &self.service(label)]);
-        if self.wait_for(STOP_WAIT, |d| d.job(label).is_none()) {
+        // launchd kills one that does not end by itself.
+        if self.wait_for(STOP_WAIT + KILL_WAIT, |d| d.job(label).is_none()) {
             return Ok(true);
         }
         let why = if out.ok() { "it did not end".into() } else { out.why() };
@@ -1314,9 +1325,36 @@ mod tests {
             [format!("launchctl bootout gui/501/{LAUNCHD_LABEL}")]
         );
         assert_eq!(host.calls_to("terminate"), ["terminate 10"]);
+        assert!(host.calls_to("kill").is_empty(), "it ended by itself");
         let message = s.message.unwrap();
         assert!(message.starts_with("Argus stopped"), "{message}");
         assert!(message.contains("nginx"), "{message}");
+    }
+
+    #[test]
+    fn a_daemon_that_does_not_end_when_it_is_asked_to_is_killed_and_no_other_program_is() {
+        let home = tempfile::tempdir().unwrap();
+        let host = FakeHost::new();
+        // It goes on listening and answering, as 0.9.0 did without the thread that hears the signal.
+        host.answer("lsof", vec![Output::new(0, "10\n20\n", "")]);
+        host.answer(
+            "ps",
+            vec![
+                Output::new(0, "/opt/argus/bin/argus serve --port 8787\n", ""),
+                Output::new(0, "nginx: master process\n", ""),
+            ],
+        );
+        host.healths(vec![health("0.9.0")]);
+        let stopped = Daemon::new(&host, places(home.path()), None, None).stop().unwrap();
+        assert!(stopped.message.unwrap().starts_with("Argus stopped"));
+        assert_eq!(host.calls_to("terminate"), ["terminate 10"]);
+        assert_eq!(host.calls_to("kill"), ["kill 10"]);
+        // It had its time before.
+        let calls = host.calls();
+        let asked = calls.iter().position(|call| call == "terminate 10").unwrap();
+        let killed = calls.iter().position(|call| call == "kill 10").unwrap();
+        let looked = calls[asked..killed].iter().filter(|call| call.starts_with("lsof"));
+        assert!(looked.count() as u128 >= STOP_WAIT.as_millis() / POLL.as_millis());
     }
 
     #[test]

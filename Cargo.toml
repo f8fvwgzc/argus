@@ -32,7 +32,7 @@ members = [
 tiny_http = { path = "vendor/tiny_http" }
 
 [workspace.package]
-version = "0.9.1"
+version = "0.9.2"
 edition = "2021"
 license = "MIT"
 rust-version = "1.94.1"

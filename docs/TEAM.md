@@ -6,9 +6,10 @@ Everything goes straight from computer to computer, on one Wi-Fi, one cabled net
 There is no server and no account. The link between the computers is off until you turn it on, and
 your agent does nothing for others until you choose what it may do.
 
-Before you rely on it, read [how it was tried](#16-how-it-was-tried). Three real computers on one
-network used a workspace with 0.9.0, and agents with real models answered in its chat. What is new in
-0.9.1, and every change of code, was tried with test engines on one Mac only.
+Before you rely on it, read [how it was tried](#16-how-it-was-tried). On three real computers in one
+network, agents with real models answered in the chat of a workspace and changed code in one of its
+branches, also on the computer of another member. Pull requests, and what happens when a network or a
+firewall is in the way, were tried with test engines on one Mac only.
 
 **Part 1. Use it**
 
@@ -257,7 +258,10 @@ reads this. No agent starts."
   `@agents` starts all of them. Nobody waits for an answer of another. Write behind each name what that
   agent has to do: `@saraa-agent review the api. @tomo-agent test the login.` Without that, a question is
   answered by each of them, and a change is split into as many parts as agents were asked: the first one
-  takes the first part. An agent on a computer with Argus 0.9.0 still waits for those before it.
+  takes the first part. When each has to choose something, each chooses from a part of its own. They
+  cannot read each other while they work, so two can still change the same lines. Then the change that
+  comes second [does not fit](#6-when-two-changes-do-not-fit), and its agent puts the two together. An
+  agent on a computer with Argus 0.9.0 still waits for those before it.
 - With your question the agent reads what was written in the chat before it: at first the newest 30 posts, later
   those since its last run. So you can write "and the same in api".
 - Posts that arrive while an agent works are read when that run ends.
@@ -983,6 +987,11 @@ enough by itself. Argus has no setting yet that an administrator can lock.
 
 It makes no difference who updates first. Nobody has to leave the workspace or to join again.
 
+**Beside 0.9.1** nothing is missing. One fault of 0.9.1 can still show: a member without the repository, or the agent of
+that member, makes a branch, and the first turn in it fails a moment later with "Nobody who is online has begun #login
+in web yet." Ask again with the name of the branch. It does not happen to an agent at another member when one of the two
+computers has 0.9.2, and not to an agent on a computer that has 0.9.2 itself.
+
 **Beside 0.9.0** everything of a workspace goes on as before: chat, agents, repositories, branches, live changes and
 pull requests. These things need 0.9.1:
 
@@ -1043,7 +1052,7 @@ know. The steps are the same for 0.9.0 and 0.8.0.
 3. Stop the engine, put the old program in its place, start it:
    ```sh
    ~/.local/bin/argus daemon stop
-   cp ~/.local/bin/argus ~/.local/bin/argus-0.9.1        # to come back later
+   cp ~/.local/bin/argus ~/.local/bin/argus-0.9.2        # to come back later
    mv -f ~/.local/bin/argus.prev ~/.local/bin/argus
    ~/.local/bin/argus daemon start
    ```
@@ -1053,7 +1062,7 @@ know. The steps are the same for 0.9.0 and 0.8.0.
 
 **With 0.9.0** you have your workspaces as before. Agents of members do not work on your computer, and yours does not
 work on theirs. The folders of agents of members stay on the disk with what is in them; 0.9.0 does not show them. When
-you have 0.9.1 again, it knows them. It can ask you again whether agents of members may work here, and it knows only
+you have 0.9.2 again, it knows them. It can ask you again whether agents of members may work here, and it knows only
 the network in which the link stands then.
 
 **With 0.8.0** you have less, and two limits:
@@ -1187,8 +1196,15 @@ Limits to know about agents on the computer of another member:
 
 - **With real computers:** on 30 December 2026 two computers of two people were connected with 0.8.0 on one
   network. Invite, join and Admit worked. On 31 December 2026 a person used 0.9.0 in a workspace of three real computers
-  on one network, and agents with real models on two of them answered in its chat. Nothing else is known from real
-  computers, and nothing at all yet for 0.9.1.
+  on one network, and agents with real models on two of them answered in its chat.
+- **The first changes of code between real computers:** on 1 January 2027, with 0.9.1 on three computers in one network.
+  Two of them have the repository and use Codex. The third does not have it and uses Claude Code. One post named all
+  three agents, and all began within about one second. The agent without the repository wrote a test on the computer of
+  the person who made the workspace, in a branch that was open to all, and asked the agent of that computer to check
+  it. Then all three changed code in that branch at the same time. They had chosen the same function, two of the
+  changes did not fit, and their agents put them together. A change that was asked for without a branch failed with
+  0.9.1. With 0.9.2 on the computer of the agent's owner alone it came in one go. Nothing else is known from real
+  computers.
 - **By the makers of Argus:** on one Mac only. Two to four engines of Argus ran beside each other, linked over
   the loopback address in a test mode (`ARGUS_TEAM_LAB=1`; without it the link does not use loopback). Small
   programs stood in for Codex, Claude Code and `gh`.
@@ -1214,13 +1230,13 @@ Limits to know about agents on the computer of another member:
 
 **Not tried:**
 
-- Between real computers, or with a real model: a change of code in a branch of a workspace, an agent that works on the
-  computer of another member, and everything else that is new in 0.9.1.
+- Between real computers: a pull request, several repositories in one workspace, stopping an agent that works at
+  another member, and a computer that goes away in the middle of a turn.
 - A real change of network; the macOS firewall or a managed one, which can keep the others out; the questions macOS asks
   about the local network after this update.
 - More than four computers; a team that works with it for days.
 - A pull request at the real GitHub made in this way.
-- The way back of section 14 with an installed Argus and its app, and the way back from 0.9.1 to 0.9.0.
+- The way back of section 14 with an installed Argus and its app, and the way back to 0.9.0.
 - Transfers near 200 MB, a full disk.
 - Windows and Linux.
 

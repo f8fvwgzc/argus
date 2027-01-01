@@ -86,6 +86,8 @@ pub trait Host {
     fn spawn_detached(&self, program: &Path, args: &[String], cwd: &Path, log: &Path) -> io::Result<u32>;
     /// Ask a process to stop (SIGTERM).
     fn terminate(&self, pid: u32) -> io::Result<()>;
+    /// End a process that does not end when it is asked to (SIGKILL).
+    fn kill(&self, pid: u32) -> io::Result<()>;
     /// The JSON object `GET <url>/health` answers with, `None` when nothing answers so.
     fn health(&self, url: &str) -> Option<Value>;
     /// Where a program the user installed is, looked up on PATH and in the usual folders.
@@ -97,6 +99,21 @@ pub trait Host {
 
 /// The real machine.
 pub struct System;
+
+#[cfg(unix)]
+fn signal(pid: u32, signal: libc::c_int) -> io::Result<()> {
+    let pid = libc::pid_t::try_from(pid).map_err(|_| io::Error::other("no such process id"))?;
+    // SAFETY: kill only sends a signal to the process id given.
+    match unsafe { libc::kill(pid, signal) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(not(unix))]
+fn no_signals() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, "signals are sent on Unix only")
+}
 
 impl System {
     /// An absolute program path that does not exist here (Linux keeps lsof and ps elsewhere)
@@ -198,25 +215,24 @@ impl Host for System {
         Ok(command.spawn()?.id())
     }
 
+    #[cfg(unix)]
     fn terminate(&self, pid: u32) -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            let pid = libc::pid_t::try_from(pid).map_err(|_| io::Error::other("no such process id"))?;
-            // SAFETY: kill only sends a signal to the process id given.
-            if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
-                Ok(())
-            } else {
-                Err(io::Error::last_os_error())
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = pid;
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "signals are sent on Unix only",
-            ))
-        }
+        signal(pid, libc::SIGTERM)
+    }
+
+    #[cfg(unix)]
+    fn kill(&self, pid: u32) -> io::Result<()> {
+        signal(pid, libc::SIGKILL)
+    }
+
+    #[cfg(not(unix))]
+    fn terminate(&self, _pid: u32) -> io::Result<()> {
+        Err(no_signals())
+    }
+
+    #[cfg(not(unix))]
+    fn kill(&self, _pid: u32) -> io::Result<()> {
+        Err(no_signals())
     }
 
     fn health(&self, url: &str) -> Option<Value> {
@@ -408,6 +424,13 @@ pub mod fake {
 
         fn terminate(&self, pid: u32) -> io::Result<()> {
             self.calls.borrow_mut().push(format!("terminate {pid}"));
+            Ok(())
+        }
+
+        /// What is killed listens no more.
+        fn kill(&self, pid: u32) -> io::Result<()> {
+            self.calls.borrow_mut().push(format!("kill {pid}"));
+            self.answer("lsof", vec![Output::new(1, "", "")]);
             Ok(())
         }
 

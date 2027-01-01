@@ -254,6 +254,12 @@ impl Inner {
         }
     }
 
+    /// How long a branch may have no beginning before it is said that nobody has begun it. Whoever
+    /// begins it waits for [`Waits::soon`], in case that another computer does.
+    pub(crate) fn begins_within(&self) -> Duration {
+        self.waits().soon * 6
+    }
+
     /// Every second, on the worker: threads begin where a repository with a branch is
     /// connected and end where none is any more, and what the others know is told again.
     pub(crate) fn tick_lanes(self: &Arc<Self>, host: &Arc<dyn Host>) {

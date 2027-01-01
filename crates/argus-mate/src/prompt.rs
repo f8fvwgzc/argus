@@ -252,7 +252,7 @@ mod tests {
             let whole = text.chars().count() + FRAME.chars().count() + 2;
             let most = if which.ends_with("all lines") { 2_570 } else { 2_300 };
             let most = if which.contains("with others") {
-                most + 520
+                most + 720
             } else {
                 most
             };
@@ -299,6 +299,7 @@ mod tests {
             let one = text(kind, false, first, Level::Changes, true, BAT, Some((3, 2)));
             assert!(one.contains("\n\nA marked post asks 3 agents, you among them."));
             assert!(one.contains("split it into 3 parts in the order of the work, do part 2 and say"));
+            assert!(one.contains("cut that list into 3 pieces and choose from piece 2 only"));
             // Nothing else changes.
             let start = one.find("\n\nA marked post asks").unwrap();
             let end = start + 2 + one[start + 2..].find("\n\n").unwrap();

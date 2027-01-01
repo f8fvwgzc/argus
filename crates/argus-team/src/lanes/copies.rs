@@ -15,6 +15,7 @@ use crate::records::LaneRec;
 use crate::rule::{self, place, CopyNow, Guest, Place, Whose};
 use crate::team::{complain, Inner, Space};
 use crate::text::{clean_line, NAME_CHARS};
+use crate::Fingerprint;
 use anyhow::{anyhow, bail, Result};
 use argus_projects::commit::{commit_all, Author, Committed, LeftOut};
 use argus_projects::lane::{self, Copy, Settling};
@@ -38,6 +39,8 @@ const LATELY: u32 = 24;
 const SELDOM: u32 = 4;
 /// So long the end of a turn waits for its repository, and this long at a time.
 const END: Duration = Duration::from_secs(5 * 60);
+/// How often it is looked whether somebody has begun a branch.
+const LOOK: Duration = Duration::from_millis(500);
 const SLICE: Duration = Duration::from_secs(2);
 /// Why an agent does not begin with a conflict in a picture, or in a file that one side changed
 /// and the other one took out. Nothing in such a file says whether it is settled, so a person has
@@ -334,6 +337,27 @@ impl Inner {
         }
     }
 
+    /// Wait until the computer of `member` has the branch in each of these repositories, at most
+    /// until `until`. A branch that was made on a computer without the repository has no commit
+    /// yet: one that has the repository begins it some seconds later, see [`crate::rule`], and the
+    /// others fetch it from there. An agent is faster than that.
+    pub(crate) fn until_begun(
+        &self,
+        workspace: &str,
+        member: &Fingerprint,
+        rids: &[String],
+        lid: &str,
+        until: Instant,
+    ) {
+        let until = until.min(Instant::now() + self.begins_within());
+        let begun = || {
+            let st = self.state();
+            let space = st.spaces.get(workspace);
+            space.is_none_or(|space| space.has_begun(member, rids, lid))
+        };
+        while !begun() && Instant::now() < until && self.pause(LOOK) {}
+    }
+
     /// The copy of the branch there, made when there is none.
     pub(crate) fn copy_at(&self, host: &dyn Host, at: &At, whose: Whose) -> Result<(CopyRec, bool)> {
         let stand = self.stand(at)?;
@@ -342,6 +366,14 @@ impl Inner {
                 return Ok((rec.clone(), false));
             }
         }
+        let stand = match (&stand.line, &stand.trouble) {
+            (None, None) => {
+                let (rids, until) = (std::slice::from_ref(&at.rid), Instant::now() + self.begins_within());
+                self.until_begun(&at.workspace, &self.me(), rids, &at.lid, until);
+                self.stand(at)?
+            }
+            _ => stand,
+        };
         let line = stand.line.ok_or_else(|| match stand.trouble {
             // It was begun, and what came of it cannot be taken here.
             Some(trouble) => anyhow!("{trouble}"),

@@ -487,6 +487,22 @@ mod tests {
     }
 
     #[test]
+    fn an_old_daemon_that_does_not_end_by_itself_does_not_hold_the_update_up() {
+        let home = home();
+        let bin = home.path().join(".local/bin/argus");
+        write(&bin, "old");
+        let host = host([vec![health("0.9.0")], vec![None; 3], vec![health(VERSION)]].concat());
+        host.answer("argus --version", says("0.9.0"));
+        host.answer("lsof", vec![Output::new(0, "10\n", "")]);
+        host.answer("ps", vec![Output::new(0, "/x/argus serve --port 8787\n", "")]);
+        installer(&host, home.path(), false).install().unwrap();
+        assert_eq!((read(&bin), read(sibling(&bin, "prev"))), ("new".into(), "old".into()));
+        let order = ["terminate 10", "kill 10", "spawn"];
+        let at = order.map(|call| host.calls().iter().position(|c| c.starts_with(call)).unwrap());
+        assert!(at.is_sorted(), "{:?}", host.calls());
+    }
+
+    #[test]
     fn a_daemon_without_a_login_item_keeps_its_port_and_its_folders() {
         for (given, folders) in [
             (vec![], "--workspace /My Projects"),

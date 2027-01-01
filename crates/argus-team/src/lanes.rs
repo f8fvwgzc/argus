@@ -555,11 +555,28 @@ impl Space {
     pub(crate) fn keeper_now(&self, rid: &str, lid: &str) -> Option<(Fingerprint, &WireHead)> {
         let keeper = self.lane_repo(rid, lid)?.k.keeper.as_deref()?;
         let keeper = Fingerprint::parse(keeper).filter(|id| self.has_a_part(id))?;
-        let head = match keeper == self.me {
-            true => &self.lanes.now.get(&(rid.to_string(), lid.to_string()))?.row,
-            false => self.head_of(&keeper, rid, lid)?,
-        };
+        let head = self.row_of(&keeper, rid, lid)?;
         (head.can && head.line.is_some()).then_some((keeper, head))
+    }
+
+    /// Where the branch stands on the computer of `member`. This computer too.
+    fn row_of(&self, member: &Fingerprint, rid: &str, lid: &str) -> Option<&WireHead> {
+        match *member == self.me {
+            true => self
+                .lanes
+                .now
+                .get(&(rid.to_string(), lid.to_string()))
+                .map(|now| &now.row),
+            false => self.head_of(member, rid, lid),
+        }
+    }
+
+    /// Whether the computer of `member` has the branch in each of these repositories: somebody has
+    /// begun it, and the commits are there. One that is closed gets no more.
+    pub(crate) fn has_begun(&self, member: &Fingerprint, rids: &[String], lid: &str) -> bool {
+        let is_open = self.lanes.all.get(lid).is_some_and(|lane| lane.told.open);
+        let has_it = |rid: &String| self.row_of(member, rid, lid).is_some_and(|row| row.line.is_some());
+        !is_open || rids.iter().all(has_it)
     }
 
     /// What does not fit into the branch, as its keeper says it.

@@ -574,6 +574,9 @@ impl Team {
         };
         let until = Instant::now() + ask.limit;
         inner.pay_first(&member);
+        if let Some(lane) = &ask.lane {
+            inner.until_begun(workspace, &member, &ask.repos, lane, until);
+        }
         let answer = loop {
             // The same turn gets the same answer there, however often it is asked for.
             let left = until.saturating_duration_since(Instant::now());
