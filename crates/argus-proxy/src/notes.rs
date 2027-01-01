@@ -578,6 +578,11 @@ impl Request {
         })
     }
 
+    /// The first request of the work after a compaction.
+    pub(crate) fn is_after_compaction(&self) -> bool {
+        self.asked == Asked::Work && self.new_summary.is_some()
+    }
+
     /// The request is done: move the windows on and remember what the next
     /// request is compared with. Returns the window this request is in.
     pub(crate) fn finish(mut self, memory: &mut Memory, graph: Option<&Graph>, opts: &Options) -> Option<u64> {

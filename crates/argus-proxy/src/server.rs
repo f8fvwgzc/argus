@@ -58,6 +58,7 @@ use tiny_http::{Header, Method, Request, Response};
 mod graph_calls;
 mod guests;
 mod listen;
+mod local;
 mod mate;
 mod own;
 mod team;
@@ -1442,6 +1443,8 @@ struct Rewritten {
     guardian: Option<GuardianPending>,
     /// The window after a compaction this request is in: its usage counts there.
     window: Option<u64>,
+    /// It is the first one after a compaction: its length is what that left.
+    after_compaction: bool,
     /// The trace of this request, completed with the response's numbers. It
     /// travels with the request: Codex may send the next request of the same
     /// conversation before this response has been fully relayed.
@@ -1482,6 +1485,8 @@ pub struct Daemon {
     models: Mutex<Option<models::Sent>>,
     /// The compaction limit, and since when it is set, as far as this process knows.
     limit_since: Mutex<(u64, i64)>,
+    /// The most that a compaction left of a conversation lately, and when (Unix seconds).
+    left: Mutex<(u64, i64)>,
     /// What each thread used since the start of Argus, with its compactions and its agents.
     used: Mutex<HashMap<String, Tokens>>,
     /// The prompt templates, read again from `<data dir>/prompts` at most
@@ -1524,6 +1529,8 @@ pub struct Daemon {
     /// How Codex is set up, as last read ([`Config::codex_setup`]).
     codex_setup: Mutex<Option<(Instant, CodexSetup)>>,
     providers: argus_providers::Providers,
+    /// The open-weight models that run on this computer.
+    local_models: Arc<argus_local::Local>,
     /// The team workspaces and their link to other computers, made at the first need.
     team: team::TeamSide,
     /// The user's agent in those workspaces. Its worker starts with the team.
@@ -2427,6 +2434,8 @@ impl Daemon {
             };
             e.context(format!("cannot open the usage log{hint}"))
         })?;
+        // It ends a server that an Argus left behind. Only now is it sure that none is running.
+        let local_models = Arc::new(argus_local::Local::open(&cfg.data_dir));
         if let Some(copy) = usage.damaged_log() {
             eprintln!(
                 "argus: warning: Argus was stopped in the middle of a write to the usage log. What was written before is \
@@ -2467,6 +2476,7 @@ impl Daemon {
             codex_limit: CodexLimit::default(),
             models: Mutex::new(None),
             limit_since: Mutex::new((limit, unix_now())),
+            left: Mutex::default(),
             used: Mutex::default(),
             templates: Mutex::new(None),
             prompts: Mutex::new(std::collections::VecDeque::new()),
@@ -2486,6 +2496,7 @@ impl Daemon {
             providers,
             team: team::TeamSide::default(),
             mate: mate::MateSide::default(),
+            local_models,
             bound: OnceLock::new(),
             socket: Mutex::default(),
             traces: Mutex::new(Traces::default()),
@@ -2567,7 +2578,7 @@ impl Daemon {
         if let (CodexRoute::Open, Some(address)) = (&setup.route, self.address()) {
             options.push(("openai_base_url".to_string(), json!(format!("{address}/v1"))));
         }
-        let limit = lock(&self.settings).compact_limit;
+        let limit = self.compact_limit();
         if limit > 0 && setup.compact_limit.is_none() {
             options.push(("model_auto_compact_token_limit".to_string(), json!(limit)));
         }
@@ -3382,6 +3393,7 @@ impl Daemon {
         let (mut new_changes, number);
         let cause;
         let window;
+        let after_compaction;
         let trace;
         let label;
         let mut effort_decided = false;
@@ -3632,6 +3644,7 @@ impl Daemon {
             }
             cause = c.session.break_cause().map(str::to_string);
             window = c.session.window();
+            after_compaction = c.session.is_after_compaction();
             if !seen.prompts.is_empty() {
                 let mut shown = lock(&self.prompts);
                 for p in &seen.prompts {
@@ -3797,6 +3810,7 @@ impl Daemon {
             request_at: now,
             guardian,
             window,
+            after_compaction,
             trace,
         })
     }
@@ -3861,6 +3875,9 @@ impl Daemon {
             c.sync_record();
             c.record.clone()
         };
+        if let Some(left) = u64::try_from(usage.input_tokens).ok().filter(|_| r.after_compaction) {
+            self.note_left(left);
+        }
         if let Err(e) = self.usage.put_usage(&record) {
             eprintln!("argus: the usage of a session could not be stored: {e:#}");
         }
@@ -3947,9 +3964,34 @@ impl Daemon {
         }
     }
 
-    /// The compaction limit that is set, and since when, as far as this process knows.
+    /// The compaction limit that Codex gets: the one that is set, or a higher one while
+    /// compactions leave so much of a conversation that the next one would come at once.
+    fn compact_limit(&self) -> u64 {
+        let set = lock(&self.settings).compact_limit;
+        let (left, at) = *lock(&self.left);
+        match self.now() - at < models::LEFT_SECONDS {
+            true => models::with_room(set, left),
+            false => set,
+        }
+    }
+
+    /// A compaction left `tokens` of a conversation.
+    fn note_left(&self, tokens: u64) {
+        let (before, now) = (self.compact_limit(), self.now());
+        let mut left = lock(&self.left);
+        if tokens >= left.0 || now - left.1 >= models::LEFT_SECONDS {
+            *left = (tokens, now);
+        }
+        drop(left);
+        let limit = self.compact_limit();
+        if limit > before {
+            eprintln!("argus: a compaction left {tokens} tokens, so Codex compacts at {limit} instead of {before}");
+        }
+    }
+
+    /// The compaction limit of now, and since when, as far as this process knows.
     fn limit_since(&self) -> (u64, i64) {
-        let limit = lock(&self.settings).compact_limit;
+        let limit = self.compact_limit();
         let mut since = lock(&self.limit_since);
         if since.0 != limit {
             *since = (limit, self.now());
@@ -3990,10 +4032,10 @@ impl Daemon {
     }
 
     /// `body`, the list of models a client asked for, as it goes out: Codex's with
-    /// the compaction limit in it, any other and one that is not `readable` as it
-    /// came. With it what the status says of Codex's list.
+    /// the compaction limit and the models of this computer in it, any other and one
+    /// that is not `readable` as it came. With it what the status says of Codex's list.
     fn models_out(&self, body: Vec<u8>, readable: bool, chatgpt: bool) -> (Vec<u8>, Option<models::Sent>) {
-        let limit = lock(&self.settings).compact_limit;
+        let limit = self.compact_limit();
         let (written, models) = match readable.then(|| models::with_limit(&body, limit)).flatten() {
             Some((written, models)) => (written, Some(models)),
             None if chatgpt => (None, None),
@@ -4005,7 +4047,15 @@ impl Daemon {
             chatgpt,
             models,
         };
-        (written.map_or(body, String::into_bytes), Some(sent))
+        let body = written.map_or(body, String::into_bytes);
+        (
+            if readable {
+                self.local_models.in_list(body)
+            } else {
+                body
+            },
+            Some(sent),
+        )
     }
 
     fn proxy(self: &Arc<Self>, mut request: Request) {
@@ -4031,6 +4081,7 @@ impl Daemon {
             .iter()
             .map(|h| (h.field.as_str().as_str().to_string(), h.value.as_str().to_string()))
             .collect();
+        let mut original_headers = original_headers;
         let mut original_body = Vec::new();
         if request
             .as_reader()
@@ -4044,49 +4095,55 @@ impl Daemon {
                 &json!({ "error": { "message": "argus proxy: the request body could not be read" } }),
             );
         }
+        let sent_as = |headers: &[(String, String)], name: &str| {
+            let header = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name));
+            header.map(|(_, v)| v.clone())
+        };
+        let encoding = sent_as(&original_headers, "content-encoding").map(|v| v.to_ascii_lowercase());
+        let mut plain: Option<Vec<u8>> = match encoding.as_deref() {
+            _ if method != "POST" => None,
+            None | Some("identity") => Some(original_body.clone()),
+            Some("zstd") => ruzstd::decoding::StreamingDecoder::new(&original_body[..])
+                .ok()
+                .and_then(|mut d| {
+                    let mut out = Vec::new();
+                    d.read_to_end(&mut out).ok().map(|_| out)
+                }),
+            Some(_) => None,
+        };
+        let thread = sent_as(&original_headers, "thread-id");
+        // For a model of this computer: whatever the path, nothing of it goes to the provider.
+        if let Some((slug, plain)) = plain
+            .as_deref()
+            .and_then(|p| Some((argus_local::Local::named_in(p)?, p)))
+        {
+            return self.answer_here(request, &slug, plain, thread.as_deref());
+        }
+        // What such a model wrote for a conversation that became too long, the provider reads
+        // as a message.
+        if let Some(readable) = plain.as_deref().and_then(argus_local::for_others) {
+            original_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-encoding"));
+            original_body = readable.clone();
+            plain = Some(readable);
+        }
         let mut headers = original_headers.clone();
         let mut body = original_body.clone();
 
         // Rewrite a Responses request; anything else, and any failure, passes as it came.
         let mut rewritten: Option<Rewritten> = None;
-        let mut plain: Option<Vec<u8>> = None;
-        let mut thread: Option<String> = None;
         let mut origin = Origin::default();
         // One line per model request in the log, without any content: what came
         // in, what was done with it, and whether the usage was read.
         let mut note = String::new();
         let is_responses = method == "POST" && path.trim_end_matches('/').ends_with("/responses");
         if is_responses {
-            let encoding = headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-                .map(|(_, v)| v.to_ascii_lowercase());
-            plain = match encoding.as_deref() {
-                None | Some("identity") => Some(body.clone()),
-                Some("zstd") => ruzstd::decoding::StreamingDecoder::new(&body[..])
-                    .ok()
-                    .and_then(|mut d| {
-                        let mut out = Vec::new();
-                        d.read_to_end(&mut out).ok().map(|_| out)
-                    }),
-                Some(_) => None,
-            };
-            thread = headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("thread-id"))
-                .map(|(_, v)| v.clone());
             if thread.is_some() && !is_chatgpt_login(&headers) {
                 // This Codex may ask for no list: what one with a ChatGPT login got
                 // says nothing of it.
                 let mut sent = lock(&self.models);
                 sent.take_if(|sent| sent.chatgpt);
             }
-            let header = |name: &str| {
-                headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                    .map(|(_, v)| v.clone())
-            };
+            let header = |name: &str| sent_as(&headers, name);
             origin = Origin {
                 subagent: header(SUBAGENT_HEADER),
                 turn_metadata: header(TURN_METADATA_HEADER),
@@ -4520,11 +4577,7 @@ impl Daemon {
         // there: its later calls go by the working folder again.
         if let Some(repo) = paths.iter().find_map(|p| self.holding(p)) {
             if let Some(id) = asker {
-                let mut folders = lock(&self.mcp_folders);
-                if folders.len() >= 512 {
-                    folders.clear();
-                }
-                folders.insert(id.to_string(), repo.root.clone());
+                self.asks_about(id, &repo.root);
             }
             return (Some(repo), Found::Sure);
         }
@@ -4547,6 +4600,15 @@ impl Daemon {
         }
         let repo = last().filter(fits).and_then(known);
         (repo.or_else(|| only().filter(fits).and_then(known)), Found::Guessed)
+    }
+
+    /// The graph tools answer `asker` for the folder `root` where no call says another.
+    fn asks_about(&self, asker: &str, root: &Path) {
+        let mut folders = lock(&self.mcp_folders);
+        if folders.len() >= 512 {
+            folders.clear();
+        }
+        folders.insert(asker.to_string(), root.to_path_buf());
     }
 
     /// Somebody begins who will ask about `root`: its first index begins too.
@@ -5595,7 +5657,7 @@ impl Daemon {
             .filter(|r| r.mode != BACKGROUND_MODE && r.finished_at > now - 24 * 3600 && !r.model.is_empty())
             .map(|r| r.model.as_str());
         let compaction = models::status(
-            settings.compact_limit,
+            (settings.compact_limit, self.compact_limit()),
             self.codex_setup(),
             lock(&self.models).as_ref(),
             in_use,
@@ -5708,7 +5770,8 @@ impl Daemon {
                 background += 1;
                 continue;
             }
-            if session.session_id.is_empty() {
+            // What a model of this computer read is no use of a provider.
+            if session.session_id.is_empty() || argus_usage::is_local(&session.model) {
                 skipped += 1;
                 continue;
             }
@@ -5931,16 +5994,18 @@ impl Daemon {
             }),
             (method, path) if argus_chat::Chats::handles(path) => {
                 let host: Arc<dyn argus_chat::Host> = self.clone();
-                self.chats.handle(
-                    &host,
-                    &argus_projects::Call {
-                        method: method.as_str(),
-                        path,
-                        query,
-                        body: &body,
-                        local,
-                    },
-                )
+                let call = argus_projects::Call {
+                    method: method.as_str(),
+                    path,
+                    query,
+                    body: &body,
+                    local,
+                };
+                let said = self.chats.handle(&host, &call);
+                match (call.method, path) {
+                    ("GET", "chat") => said.map(|said| self.local_models.of_chats(said)),
+                    _ => said,
+                }
             }
             (method, path) if argus_agent::Reviewer::handles(path) => {
                 let host: Arc<dyn argus_agent::Host> = self.clone();
@@ -5964,14 +6029,25 @@ impl Daemon {
                     local,
                 })
             }
+            (method, path) if argus_local::Local::handles(path) => self.local_models.handle(&argus_projects::Call {
+                method: method.as_str(),
+                path,
+                query,
+                body: &body,
+                local,
+            }),
             (method, path) if argus_providers::Providers::handles(path) => {
-                self.providers.handle(&argus_projects::Call {
+                let said = self.providers.handle(&argus_projects::Call {
                     method: method.as_str(),
                     path,
                     query,
                     body: &body,
                     local,
-                })
+                });
+                match path {
+                    "providers/codex/models" => said.map(|said| self.local_models.of_provider(said)),
+                    _ => said,
+                }
             }
             _ => Err(anyhow!("no such endpoint")),
         };
@@ -6028,6 +6104,7 @@ fn only_the_user_asks(path: &str) -> bool {
         || argus_team::Team::handles(path)
         || argus_agent::Reviewer::handles(path)
         || argus_providers::Providers::handles(path)
+        || argus_local::Local::handles(path)
         || argus_projects::Projects::acts(path)
         // Making, naming and forgetting a project: `POST` is taken on both of its paths.
         || argus_projects::Projects::changes("POST", path)
@@ -6366,6 +6443,7 @@ impl Daemon {
 
     /// End the Codex runs of the issue board and the chats and let no other
     /// start, for a process about to exit. At once without any, else within 5 s.
+    /// The server of the local models ends with them.
     /// Before them the agent of the workspaces stops to begin turns, as the board ends the
     /// ones that go on. The team link is closed after them, so the others see this computer
     /// as away.
@@ -6373,6 +6451,7 @@ impl Daemon {
         self.mate.close();
         std::thread::scope(|s| {
             s.spawn(|| self.chats.close());
+            s.spawn(|| self.local_models.close());
             self.board.close();
         });
         self.close_team();

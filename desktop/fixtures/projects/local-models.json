@@ -1,0 +1,109 @@
+{
+ "on": true,
+ "program": {
+  "set": "",
+  "path": "/Users/sam/.argus/tools/llama-blood-server",
+  "problem": null,
+  "offer": null
+ },
+ "idle_minutes": 10,
+ "disk_gb": 8,
+ "memory_gb": "16",
+ "models": [
+  {
+   "id": "qwen3-4b",
+   "slug": "local/qwen3-4b",
+   "name": "Qwen3 4B",
+   "window": 32768,
+   "reply": 4096,
+   "thinks": true,
+   "file": "/Users/sam/.argus/models/Qwen3-4B-Q4_K_M.gguf",
+   "own": true,
+   "size_gb": "2.5",
+   "needs_gb": "7.3",
+   "trained": 40960,
+   "windows": [
+    {
+     "tokens": 8192,
+     "needs_gb": "3.7"
+    },
+    {
+     "tokens": 12288,
+     "needs_gb": "4.3"
+    },
+    {
+     "tokens": 16384,
+     "needs_gb": "4.9"
+    },
+    {
+     "tokens": 24576,
+     "needs_gb": "6.1"
+    },
+    {
+     "tokens": 32768,
+     "needs_gb": "7.3"
+    },
+    {
+     "tokens": 40960,
+     "needs_gb": "8.5"
+    }
+   ],
+   "note": null,
+   "problem": null
+  },
+  {
+   "id": "gemma3",
+   "slug": "local/gemma3",
+   "name": "ai/gemma3",
+   "window": 32768,
+   "reply": 4096,
+   "thinks": false,
+   "address": "http://127.0.0.1:12434/engines/v1",
+   "served": "docker.io/ai/gemma3:latest",
+   "windows": [
+    {
+     "tokens": 8192,
+     "needs_gb": null
+    },
+    {
+     "tokens": 12288,
+     "needs_gb": null
+    },
+    {
+     "tokens": 16384,
+     "needs_gb": null
+    },
+    {
+     "tokens": 24576,
+     "needs_gb": null
+    },
+    {
+     "tokens": 32768,
+     "needs_gb": null
+    },
+    {
+     "tokens": 40960,
+     "needs_gb": null
+    }
+   ],
+   "problem": "No server answers at http://127.0.0.1:12434/engines/v1 now. Start it there."
+  }
+ ],
+ "server": {
+  "state": "running",
+  "text": "Qwen3 4B is ready.",
+  "model": "qwen3-4b",
+  "pid": 4711,
+  "seconds": 3
+ },
+ "last": {
+  "model": "Qwen3 4B",
+  "ok": true,
+  "text": "Read 3612 tokens in 9.1 s, wrote 84."
+ },
+ "tried": {
+  "id": "qwen3-4b",
+  "state": "ok",
+  "text": "A graph is a set of points and the lines between them."
+ }
+}

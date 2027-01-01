@@ -140,6 +140,8 @@ pub(crate) struct Thread {
     pub seq: i64,
     /// The member at whose computer it read the code; empty for this one.
     pub there: String,
+    /// Tokens that all requests of its last turn read.
+    pub read: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

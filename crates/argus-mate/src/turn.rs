@@ -777,6 +777,11 @@ impl Doing<'_> {
         };
         let branch = self.turn.branch.as_deref();
         let mut thread = queue::thread(&self.talk, branch, core, &ready.program, self.host.now());
+        let worked = self
+            .talk
+            .threads
+            .get(branch.unwrap_or(""))
+            .is_some_and(|thread| thread.worked);
         loop {
             let first = match kind {
                 Kind::Talk => !thread.as_ref().is_some_and(|thread| thread.talked),
@@ -800,6 +805,11 @@ impl Doing<'_> {
             );
             let text = match there.is_some_and(|work| work.runs) {
                 true => prompt::with_commands(&text),
+                false => text,
+            };
+            // It worked here, and that conversation is over.
+            let text = match thread.is_none() && kind == Kind::Work && worked {
+                true => prompt::once_more(&text),
                 false => text,
             };
             let text = match ready.program.as_str() {
@@ -860,6 +870,7 @@ impl Doing<'_> {
                 ended: self.host.now(),
                 seq: block.seq,
                 there: core.to_string(),
+                read: ran.tokens.as_ref().map_or(0, |tokens| tokens.input),
             });
             return Ok(Told {
                 ran,

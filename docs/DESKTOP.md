@@ -1265,7 +1265,7 @@ Opened from the menu-bar panel while no window is open, they open the main windo
 
 | Page | What it has |
 |---|---|
-| **AI providers** | The connections, their models, and [which one does the work](#ai-providers). |
+| **AI providers** | The connections, their models, [which one does the work](#ai-providers), and the [models on this computer](#models-on-this-computer). |
 | **Board** | The [statuses](#statuses) of a project's board: pick the project, then name, kind, colour and order of each status. |
 | **Team link** | The [link to your teammates' computers](#the-team-link): the switch (off until you turn it on), the address and the port it listens on, the name and the fingerprint of this computer, your workspaces, what leaves this computer, and **Reset identity…**. The work with them is under [Workspaces](#workspaces). |
 | **Proxy** | Running or not, version, address and process; Start, Restart, Stop (asks first); "Start Argus when you log in" (installs or removes the LaunchAgent `io.github.f8fvwgzc.argus.daemon`; turning it off asks first); the program, log file and the last 200 lines of the log. |
@@ -1291,6 +1291,9 @@ from your message after that. (The terminal app of Codex 0.160.0 needs `codex ap
 it ran before you connected it.) Codex takes it only with a ChatGPT login; with an API key the limit holds
 in Argus's chats and on the Board. The line under it says what holds now: a limit in your own
 `~/.codex/config.toml`, or one that your company sets, wins.
+
+When a compaction leaves so much of a conversation that the next one would come at once, Argus gives Codex a higher limit
+for a day, and the line says that too. Your choice stays as it is.
 
 That 150,000 is a good length is calculated from prices and from what sessions had to read again, not
 measured. More: [The compaction limit](PROXY.md#the-compaction-limit).
@@ -1384,6 +1387,74 @@ of your own MCP servers. On a computer that is not a Mac it runs no commands.
 
 **Not tried.** It was tried with programs that stand in for the servers of OpenAI and Anthropic, and never with the real
 ones, because there was no key. When your first issue with it fails, the page of the issue says what the server answered.
+
+### Models on this computer
+
+Codex can work with an open-weight model that runs on your own computer. Codex stays connected to Argus, on port 8787:
+there is no second address and nothing to change in Codex's settings. Argus holds no model itself. It asks a model server
+on this computer and gives Codex the answer in the form that Codex reads. Nothing of such a request goes to OpenAI.
+
+Settings → **AI providers** → **Models on this computer**:
+
+1. Turn the switch on.
+2. **Installed on this computer** lists the models that are here already: those of Docker Model Runner, Hugging Face,
+   Ollama, LM Studio and llama.cpp, and what a model server that runs here offers. Click **Add**. Argus looks into the
+   folders of these programs only.
+3. When the row of **llama.blood** has the button **Install**, click it. Argus fetches this small model server (1.6 MB) from
+   its release page on GitHub and compares its checksum.
+4. **Try it** asks the model one short question.
+
+**Use it in Codex.** In the terminal: `codex -m local/<name>`, the line that the card shows and can copy, or `/model` and the
+entry that ends with "(this computer)". The menu shows a new model within five minutes, `-m` works at once. With an API key
+Codex asks for no list of models, so there only `-m` works. In Argus it stands beside the other models of Codex: in a
+chat, in an issue and in a rule.
+
+**You have no model yet?** **Download one** offers Qwen3 in three sizes, from Qwen's own pages on Hugging Face (licence
+Apache 2.0). On a Mac with 16 GB of memory the card says:
+
+| Model | Download | Memory it needs | Window |
+|---|---|---|---|
+| Qwen3 4B | 2.5 GB | 8 GB | 32,768 tokens |
+| Qwen3 8B | 5 GB | 8.1 GB | 16,384 tokens |
+| Qwen3 14B | 9 GB | 11.1 GB | 8,192 tokens |
+
+The window is how much the model can have before it: instructions, tools, your conversation and its answer. You choose it in
+the row of the model; a larger one needs more memory. A window that needs more than four fifths of the memory is refused.
+
+**Which program runs it**
+
+- **llama.blood** runs Llama and Qwen3 models (without "MoE" in their name), from the file where it lies: a model of
+  Docker, Hugging Face or Ollama is not copied. Argus starts it when a model is asked for, one model at a time, on a port
+  that only Argus uses, and ends it after 10 minutes without a question. **Stop** ends it now.
+- **The program that keeps the model** runs every other kind, when its server is on. The row says how to turn it on, for
+  Docker Desktop with `docker desktop enable model-runner --tcp 12434`. Argus tells Docker the window you chose; in Ollama
+  and LM Studio you set it yourself.
+- **Another one** takes the path of a model file (one `.gguf` file), or the address of any model server on this computer that
+  speaks like OpenAI's chat completions.
+
+**What to expect**
+
+- Models that fit on a laptop are much weaker at coding than the large ones. They are good for questions and small changes.
+- The first answer takes long, because the model reads Codex's instructions and tools first. llama.blood keeps what it has
+  read on the disk, at most 8 GB, and does not read the same beginning again, also after a restart. That makes the next
+  answers begin sooner. It does nothing for the models of OpenAI.
+- Codex gets short instructions for such a model in place of its own long ones, and a few tools less. Yours stay. Only an
+  `AGENTS.md` that would take more than a third of the window is cut in the middle.
+- When a conversation fills the window, the model writes a summary, and Codex goes on with that. Without Argus such a
+  conversation cannot go on with a model of OpenAI.
+- It reads text only, no pictures. Argus's graph tools and the shorter output of commands work with it. What Argus changes
+  in a request for OpenAI it does not do here, and such a request counts nowhere as saved.
+- Argus never gives work to such a model by itself.
+
+**What still leaves this computer.** Codex itself may ask OpenAI for its list of models, a title or an automatic review. So
+this is not a Codex without a network.
+
+**To remove it.** **Remove** takes the model out of the lists. A model that you got with **Download one** is deleted with it;
+every other file stays. On a Mac of a company, macOS or your IT may refuse the program that Argus fetched. Use a
+model server then that they allow.
+
+**Not tried.** It was tried with the real Codex 0.180.0 and the real llama.blood 1.0.0, but with a tiny made-up model whose
+answers make no sense. The servers of Docker, Ollama and LM Studio were programs that stand in for them.
 
 ---
 

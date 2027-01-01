@@ -38,10 +38,11 @@ argus-projects  projects, services, Codex sessions, git steps  -> core, usage
 argus-providers AI providers: settings, keys, models, routes     -> core, projects
 argus-board     issue board and its runs on every provider       -> core, store, projects, providers, memory
 argus-agent     Reviewer agent and the loop for an API provider  -> core, store, projects, providers, memory
+argus-local     open-weight models on this computer, for Codex   -> core, projects, providers
 argus-chat      chats with Codex through its own server          -> core, projects
 argus-team      workspaces: the link between computers, posts, branches -> core, store, projects
 argus-mate      the user's agent in a workspace: when, what, limits -> core, store, projects, providers
-argus-proxy     daemon: proxy, rules, usage page, MCP over HTTP  -> core, store, retrieve, index, filter, mcp, memory, usage, router, projects, providers, board, agent, chat, team, mate, profile
+argus-proxy     daemon: proxy, rules, usage page, MCP over HTTP  -> core, store, retrieve, index, filter, mcp, memory, usage, router, projects, providers, board, agent, chat, team, mate, profile, local
 argus-wrap      `argus wrap` and the Codex hook                  -> core, filter, retrieve, proxy
 argus-cli       the `argus` binary                               -> everything
 ```
@@ -934,6 +935,23 @@ model does what, and the API keys.
 What a CLI said holds for 5 minutes when it can be used and for 10 seconds when it cannot,
 so a sign-in is seen soon.
 
+## argus-local
+
+Requests for the open-weight models of this computer (`docs/PROXY.md`, "Models on this computer"). The daemon gives it
+each request whose model begins with `local/`, and nothing of that goes to the provider. No database.
+
+| Module | Role |
+|---|---|
+| `settings.rs` | `local-models.json`: the models the user set up, and the checks on each. An address is taken only when it is one of this computer |
+| `gguf.rs` | The head of a model file: its name, kind, window, how it is stored, and how many bytes of memory a token of the conversation takes |
+| `found.rs` | The models in the folders of Docker Model Runner, Hugging Face, Ollama, LM Studio and llama.cpp, and the servers that answer on their usual ports. It looks nowhere else |
+| `get.rs` | The files that Argus may fetch after a click: address, length and SHA-256 are in the code. An interrupted one goes on where it stopped, and one that differs is deleted |
+| `listed.rs` | The entry of a model in Codex's list, and in the lists of the chats and the Board |
+| `ask.rs` | A request of the Responses API as chat completions: items, tools, short instructions, what is cut when it is too long, the request for a summary. Own compaction items as plain words for every other model (`for_others`) |
+| `tell.rs` | The answer, piece by piece, as events of the Responses API |
+| `server.rs` | The process of llama.blood: started for a model, ended when it rests or Argus ends, one at a time. What a crash left behind is ended after a look at its program |
+| `lib.rs`, `api.rs` | One request from its beginning to its end; the calls of Argus.app |
+
 ## argus-router
 
 `route(store, task, cfg) -> Route`. v1 uses `argus_retrieve::impact` from the BM25 seeds:
@@ -1596,6 +1614,9 @@ Saraa writes `@bat-agent where do we check the login?`.
    post, the limits of the hour and the day, the place on this computer, the switch "Pause all
    agents", and agents that the post named first. When something is in the way the post waits with
    a reason, and both people can read it.
+   In the same step it is decided whether the turn goes on in the conversation of the one before: in the talk without a
+   branch for 30 minutes and 5 turns; in a branch for an hour, and after that only while the last turn read less than
+   400,000 tokens. By then the provider has dropped a long conversation from its cache, and would read it all anew.
 4. **It is written down.** The turn is stored before it runs. After a restart in the middle it is
    found as cut, counts, and is not repeated; a program of it that still runs is ended.
 5. **What it is told.** The words of Argus; what the graph knows about the question, but nothing of a

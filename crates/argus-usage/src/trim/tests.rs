@@ -290,6 +290,11 @@ fn trim_whatif_skips_a_short_session_and_leaves_the_home_untouched() {
     let home = home_with(&[
         ("sess-short", short.clone()),
         ("sess-long", long_session("sess-long", 60)),
+        // Nobody is paid for a model of this computer.
+        (
+            "sess-local",
+            long_session("sess-local", 60).replace("gpt-test", "local/qwen3-4b"),
+        ),
     ]);
     let w = whatif(home.path(), 100_000, None, &Options::default());
     assert_eq!(w.rollouts_read, 2);

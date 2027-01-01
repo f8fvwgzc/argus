@@ -34,6 +34,24 @@ pub(crate) const KEPT_SECONDS: i64 = 330;
 /// So many answers in a row name a list that Codex does not have, when it does not ask for it.
 pub(crate) const TOLD_AT_MOST: u32 = 3;
 
+/// A limit counts as roomy when what a compaction leaves is at most three fifths of it. With less
+/// room the conversation is full again after a few steps, and each time it is read and written
+/// anew: Codex 0.180.0 keeps up to 64,000 tokens of what the person wrote beside the summary
+/// (codex-rs/core/src/compact_remote_v2.rs), and its tools and instructions come on top.
+const ROOM: (u64, u64) = (5, 3);
+
+/// So long a compaction that left much counts.
+pub(crate) const LEFT_SECONDS: i64 = 24 * 3600;
+
+/// `limit`, or the higher one that leaves room after a compaction that left `left` tokens.
+pub(crate) fn with_room(limit: u64, left: u64) -> u64 {
+    match limit {
+        0 => 0,
+        // In full thousands: a little more or less each time is no new limit.
+        _ => limit.max((left.saturating_mul(ROOM.0) / ROOM.1).div_ceil(10_000) * 10_000),
+    }
+}
+
 /// The longest list that is read. A longer one goes through as it comes.
 pub(crate) const MAX_LIST: usize = 8 * 1024 * 1024;
 
@@ -155,15 +173,24 @@ fn is_listed(models: &[Listed], model: &str) -> bool {
 /// list since Argus started; `in_use` the models of the latest conversations, the
 /// newest first.
 pub(crate) fn status<'a>(
-    set: u64,
+    (chosen, set): (u64, u64),
     codex: CodexSetup,
     sent: Option<&Sent>,
     in_use: impl Iterator<Item = &'a str>,
 ) -> Value {
-    let (state, text) = in_words(set, &codex, sent, in_use);
+    let (state, mut text) = in_words(set, &codex, sent, in_use);
+    if set > chosen && state != "config" {
+        text.push_str(&format!(
+            " A compaction left so much of a conversation that the next one would have come at once, so the limit is \
+             {} tokens for now instead of {}.",
+            grouped(set),
+            grouped(chosen)
+        ));
+    }
     let (config_limit, config_source) = codex.compact_limit.unzip();
     json!({
-        "limit": set,
+        "limit": chosen,
+        "now": set,
         "state": state,
         "text": text,
         "config_limit": config_limit,

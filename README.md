@@ -93,6 +93,11 @@ so far, with the range the answer may lie in, or that they do not prove anything
 
 ## What is new
 
+0.10.2 lets Codex work with an open-weight model on your own computer. Argus finds the models that Docker, Hugging Face,
+Ollama, LM Studio and llama.cpp keep, and a click on **Add** puts one into Codex's list. Codex stays connected to Argus
+on port 8787 ([how it works](docs/DESKTOP.md#models-on-this-computer)). It was tried with the real Codex and the real
+llama.blood, but with a tiny made-up model. And Argus raises the compaction limit when a compaction leaves so much that
+the next one would come at once.
 0.10.0 has a small coding agent of its own. With a key for the OpenAI or the Anthropic API Argus changes code and runs
 tests itself, on the board and in a workspace, without Codex or Claude Code
 ([how it works](docs/DESKTOP.md#arguss-own-agent)). And the agent of a teammate who works on your computer can run tests
@@ -686,6 +691,17 @@ What else `argus ab` does:
 - **Readings beside the verdict**: billed-equivalent tokens (`--weights IN,CACHED,OUT`,
   default `1,0.1,8`), a bootstrap interval of the median change clustered by task, the
   geometric mean of the per-task ratios, and tasks whose runs varied too much.
+
+### Models on your own computer
+
+Codex can use an open-weight model that runs on this computer, such as one that you got with Docker or from Hugging Face.
+In Argus.app: Settings → AI providers → **Models on this computer** → **Add**. Then `codex -m local/<name>` in the
+terminal, or choose it in a chat or an issue. Argus starts a small model server
+([llama.blood](https://github.com/Heman10x-NGU/llama.blood), fetched after your click) when the model is asked for, or asks
+the server of Docker, Ollama or LM Studio. Nothing of such a request goes to OpenAI.
+
+Models that fit on a laptop are much weaker at coding than the large ones: take them for questions and small changes. More:
+[docs/DESKTOP.md](docs/DESKTOP.md#models-on-this-computer) and [docs/PROXY.md](docs/PROXY.md#models-on-this-computer).
 
 ### Ask the code
 
@@ -1353,6 +1369,9 @@ Not covered yet:
   tested with Codex 0.160.0 and 0.180.0 and a stand-in for the model; a newer Codex can change something
   there before Argus knows it. Codex in the terminal works through Argus either way. What the
   Codex desktop app has and Argus does not is listed in [docs/DESKTOP.md](docs/DESKTOP.md#4-chat).
+- **Models on this computer** were tried with Codex 0.180.0 and llama.blood 1.0.0 and a tiny made-up model. What real models
+  answer, and the servers of Docker, Ollama and LM Studio, were not. llama.blood needs a Mac with an Apple chip and macOS 15
+  or later, and runs Llama and Qwen3 models.
 - **Shorter command output** was tested with Codex 0.160.0 and 0.180.0: with its app server, which the Codex
   desktop app also uses, and a stand-in for the model. The desktop app's own page for trusting
   hooks was not. It runs on macOS and Linux.
@@ -1389,6 +1408,7 @@ Not covered yet:
 | argus-projects | The Projects API: Codex sessions, worktrees, branches, traces and reviews per project; commit, push and pull request on a click; and the git of a workspace's branches, which runs without one (no database) |
 | argus-providers | The AI providers (Codex, Claude, OpenAI API, Anthropic API): settings, keys, state, models, and which one does a piece of work |
 | argus-chat | The chats with Codex: one `codex app-server` for all of them, their messages, questions and answers (no database) |
+| argus-local | Open-weight models on this computer for Codex: finds them, starts llama.blood or asks the server that keeps them, and translates between the two forms of requests (no database) |
 | argus-board | The issue board: issues, contexts, the conversation of an issue, and the runs (Codex, Claude or an API) that discuss, plan and do it |
 | argus-agent | Argus's own agent: the loop over an API that works on code, and the code review agent with its prompt, read-only tools, checks of its findings, memory and GitHub access |
 | argus-team | Workspaces: the encrypted link between computers, members, chat, repositories, and the branches that several computers change (knows neither the board nor a model) |

@@ -1,5 +1,45 @@
 # Changelog
 
+## v0.10.2 (2027-01-02)
+
+Open-weight models that run on your own computer, for Codex and in Argus, at the address that Codex uses already. And two
+changes for long work of agents that reads the same text again and again.
+
+**New: models on this computer**
+
+- **Codex stays connected as it is**, to Argus on port 8787. When you choose a model of this computer, Argus asks the model
+  server here and gives Codex the answer. There is no second address and nothing to change in Codex's settings, and nothing
+  of such a request goes to OpenAI.
+- **Argus finds the models you have.** Settings → AI providers → **Models on this computer** lists those that Docker Model
+  Runner, Hugging Face, Ollama, LM Studio and llama.cpp keep, and the servers that run. Click **Add**, and the model is in
+  Codex's list as "… (this computer)", in the chats and on the Board. **Try it** asks it one question.
+- **llama.blood with one click.** Argus fetches this small model server (1.6 MB) from its release page on GitHub and checks
+  it. It starts the server when a model is asked for and ends it after 10 minutes without a question. It runs Llama and
+  Qwen3 models from the file where it lies, so a model of Docker or Hugging Face is not copied. Other models run in the
+  program that keeps them, when its server is on.
+- **Three models to download** when you have none: Qwen3 4B, 8B and 14B, from Qwen's pages on Hugging Face. The card says how
+  large each is and how much memory it needs. Nothing is fetched without your click.
+- Such a model works only where you chose it. Argus never gives it work by itself.
+
+How it works: [docs/DESKTOP.md](docs/DESKTOP.md#models-on-this-computer).
+
+**Changed: long work of agents**
+
+- **The compaction limit goes up when it is too low for a conversation.** A compaction can leave so much (your own messages,
+  instructions, tools) that the next one comes after a few requests, and then the next. Argus looks at what each one left.
+  When that is more than three fifths of the limit, Codex gets a higher limit for a day. Settings → Tokens says so, and the
+  limit that you chose stays.
+- **An agent in a workspace does not go back into a long conversation after an hour.** By then the provider has most likely
+  dropped it from its cache and would read all of it anew. The agent begins a new one with the chat, the branch and its
+  last changes. A short one goes on as before.
+
+**Good to know**
+
+- Models that fit on a laptop are much weaker at coding than the large ones. They are good for questions and small changes.
+- It was tried with the real Codex 0.180.0 and the real llama.blood 1.0.0, but with a tiny made-up model whose answers make
+  no sense, and with programs that stand in for the servers of Docker and the others.
+- The engine and the app need this version both. In a workspace every computer can be updated on its own.
+
 ## v0.10.1 (2027-01-01)
 
 A small version with one repair: an issue finds the repository of its project.

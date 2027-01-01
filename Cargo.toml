@@ -17,6 +17,7 @@ members = [
     "crates/argus-proxy",
     "crates/argus-projects",
     "crates/argus-providers",
+    "crates/argus-local",
     "crates/argus-board",
     "crates/argus-chat",
     "crates/argus-agent",
@@ -32,7 +33,7 @@ members = [
 tiny_http = { path = "vendor/tiny_http" }
 
 [workspace.package]
-version = "0.10.1"
+version = "0.10.2"
 edition = "2021"
 license = "MIT"
 rust-version = "1.94.1"

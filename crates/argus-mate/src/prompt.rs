@@ -111,6 +111,15 @@ pub(crate) fn with_commands(text: &str) -> String {
         .fold(text.to_string(), |text, (not, runs)| text.replace(not, runs))
 }
 
+/// The words of Argus for an agent that worked in the branch before, in a conversation that is
+/// not taken up again: what it would have known from there.
+pub(crate) fn once_more(text: &str) -> String {
+    format!("{text}\n{ONCE_MORE}")
+}
+
+const ONCE_MORE: &str = "You have worked in this branch before, in a conversation that you do not see here. Your posts below \
+                         and the last changes of the files say how far the work is: read those first, and do nothing twice.";
+
 /// The words of Argus for its own agent, which has one list of tools and no folder that it
 /// starts in. It reads the rules of a repository without being told here.
 pub(crate) fn for_own(text: &str) -> String {

@@ -844,6 +844,7 @@ struct RequestLog {
     notes_added: Vec<String>,
     notes_evicted: Vec<(usize, StoredNote)>,
     window: Option<u64>,
+    after_compaction: bool,
     memory_before: notes::Memory,
 }
 
@@ -2358,6 +2359,7 @@ impl Session {
         if let Some(counts) = request.counted_behind() {
             self.saved.behind.add(counts);
         }
+        self.request.after_compaction = request.is_after_compaction();
         self.request.window = request.finish(&mut self.notes, graph, opts);
         self.retrying = false;
         // Only a request of the work says which notes are still sent: one of
@@ -2396,6 +2398,11 @@ impl Session {
     /// The windows after the compactions seen since the daemon started.
     pub fn windows(&self) -> &[Window] {
         &self.notes.windows
+    }
+
+    /// The current request is the first one of the work after a compaction.
+    pub fn is_after_compaction(&self) -> bool {
+        self.request.after_compaction
     }
 
     /// The window the current request is in, for [`Session::charge_window`].

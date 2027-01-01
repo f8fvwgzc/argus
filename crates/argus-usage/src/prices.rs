@@ -114,6 +114,12 @@ impl Weights {
     }
 }
 
+/// Whether `model` runs on this computer: Argus gives those a name that begins so. Nobody is paid
+/// for what it reads and writes, so the figures of a provider leave it out.
+pub fn is_local(model: &str) -> bool {
+    model.starts_with("local/")
+}
+
 /// The part of `argus.toml` this crate reads. Other tables belong to other crates
 /// and are ignored here.
 #[derive(Deserialize)]

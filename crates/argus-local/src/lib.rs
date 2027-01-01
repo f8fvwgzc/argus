@@ -1,0 +1,668 @@
+//! Open-weight models that run on this computer, for Codex and for Argus's own agent.
+//!
+//! Codex stays connected to Argus as it is. Argus puts the models of this computer into the list
+//! that Codex asks for, and answers the requests for them itself: it asks a model server on this
+//! computer, and nothing of such a request goes to OpenAI. A model is used only where the user
+//! chose it.
+//!
+//! | Part | What it does |
+//! |---|---|
+//! | `settings` | what the user set, and the checks on it |
+//! | `gguf` | what a model file says of its model |
+//! | `found` | the models that Docker and others keep here, and the servers that run already |
+//! | `get` | the files that the user lets Argus fetch |
+//! | `listed` | the entries in Codex's list of models |
+//! | `ask`, `tell` | a request in the form that a model server reads, and its answer in Codex's |
+//! | `server` | the server of the model files: started for a request, ended when it rests |
+//! | `api` | the calls of Argus.app |
+
+mod api;
+mod ask;
+mod found;
+mod get;
+mod gguf;
+mod listed;
+mod server;
+mod settings;
+mod tell;
+#[cfg(test)]
+mod tests;
+
+pub use ask::for_others;
+pub use settings::LOCAL;
+
+use argus_core::programs;
+use argus_providers::outbound::{self, in_turns};
+use ask::{asked, Asked, LOOSE};
+use gguf::Head;
+use serde_json::{json, Value};
+use server::{No, Server, Start};
+use settings::{Model, Saved};
+use std::collections::{HashMap, HashSet};
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+use tell::{Telling, Used, Why};
+
+/// How often the client is asked for while the model is silent.
+const TURN: Duration = Duration::from_millis(500);
+/// How often it is told that the model still works. Codex gives a silent answer up after 300 s.
+const STILL: Duration = Duration::from_secs(15);
+/// A model that reads a long prompt is silent for minutes, and one that hangs for ever.
+const SILENCE_MAX: Duration = Duration::from_secs(900);
+/// A comment between two events, which its reader passes over.
+const COMMENT: &[u8] = b":\n\n";
+/// The parts of a window that are filled, one after the other, until the server takes the prompt.
+const TIGHTER: [f64; 2] = [0.75, 0.55];
+const ERROR_MAX: u64 = 64 * 1024;
+const JSON: &str = "application/json";
+
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Who gets an answer. An error means that they have gone.
+pub trait Client {
+    /// The answer begins, with this HTTP status and kind. Once, and before anything is sent.
+    /// `renew`: Codex does not know the model yet, and should ask for its list of models again.
+    fn begin(&mut self, status: u16, kind: &str, renew: bool) -> io::Result<()>;
+    fn send(&mut self, bytes: &[u8]) -> io::Result<()>;
+}
+
+/// How the last answer of a local model went.
+#[derive(Debug, Clone, PartialEq)]
+struct Last {
+    model: String,
+    used: Used,
+    /// Until the first word, and from there to the last.
+    waited: Duration,
+    wrote: Duration,
+    /// Bytes of the request.
+    asked: usize,
+    why: Option<String>,
+}
+
+impl Last {
+    /// In words, for the settings.
+    fn text(&self) -> String {
+        if let Some(why) = &self.why {
+            return why.clone();
+        }
+        let Used {
+            input, cached, output, ..
+        } = self.used;
+        let cached = match cached {
+            Some(cached) if cached > 0 => format!(", {cached} of them from its cache"),
+            _ => String::new(),
+        };
+        let (waited, wrote) = (self.waited.as_secs_f64(), self.wrote.as_secs_f64());
+        let speed = if wrote >= 0.1 {
+            format!(", {:.0} a second", output as f64 / wrote)
+        } else {
+            String::new()
+        };
+        let mut text = format!("Read {input} tokens{cached} in {waited:.1} s, wrote {output}{speed}.");
+        // No long text has so many letters to a token: a server that was set up for less drops the
+        // beginning of what it is sent, and does not say so.
+        if input > 0 && self.asked > 8_000 && self.asked as u64 / input > 12 {
+            text.push_str(" It read only a part of the request: its own window is shorter than the one set here.");
+        }
+        text
+    }
+}
+
+/// A request that no tool can answer. Ollama has no `tool_choice`; llama.blood wants one.
+fn without_tools(body: &mut Value, model: &Model) {
+    if !model.file.is_empty() {
+        body["tool_choice"] = json!("none");
+    } else if let Some(body) = body.as_object_mut() {
+        body.shift_remove("tools");
+    }
+}
+
+/// What a file says, as long as it is the same one (its length and its date).
+type Heads = HashMap<String, (Option<(u64, i64)>, Result<Head, String>)>;
+
+pub struct Local {
+    data_dir: PathBuf,
+    saved: Mutex<Saved>,
+    /// Why the settings could not be read, until they are saved anew.
+    damage: Mutex<Option<String>>,
+    server: Arc<Server>,
+    http: outbound::Client,
+    heads: Mutex<Heads>,
+    last: Mutex<Option<Last>>,
+    tried: Mutex<Option<api::Tried>>,
+    getting: Mutex<Option<Arc<get::Getting>>>,
+    /// For files of other computers; `http` asks only this one.
+    web: outbound::Client,
+    /// The names of the models in the list that Codex got last.
+    listed: Mutex<HashSet<String>>,
+    /// Bytes of a token, as the server of each model counted them last.
+    tokens: Mutex<HashMap<String, f64>>,
+    /// Docker's models that were given their window since Argus runs.
+    widened: Mutex<HashSet<String>>,
+    home: PathBuf,
+    /// Where servers of models may run already, and what the user calls them.
+    servers: Vec<(&'static str, String)>,
+}
+
+impl Local {
+    pub fn open(data_dir: &Path) -> Local {
+        let (saved, damage) = Saved::load(data_dir);
+        let server = Server::new(data_dir);
+        server.set_idle(saved.idle_minutes);
+        Local {
+            data_dir: data_dir.to_path_buf(),
+            saved: Mutex::new(saved),
+            damage: Mutex::new(damage),
+            server,
+            http: outbound::client(|config| {
+                config
+                    .timeout_connect(Some(Duration::from_secs(5)))
+                    .http_status_as_error(false)
+                    .max_redirects(0)
+            }),
+            heads: Mutex::default(),
+            last: Mutex::default(),
+            tried: Mutex::default(),
+            getting: Mutex::default(),
+            web: outbound::client(|config| {
+                config
+                    .timeout_connect(Some(Duration::from_secs(15)))
+                    .http_status_as_error(false)
+                    .https_only(true)
+            }),
+            listed: Mutex::default(),
+            tokens: Mutex::default(),
+            widened: Mutex::default(),
+            home: std::env::home_dir().unwrap_or_default(),
+            servers: found::SERVERS
+                .map(|(name, address)| (name, address.to_string()))
+                .to_vec(),
+        }
+    }
+
+    /// Where Argus puts the programs and the models that it fetched.
+    fn tools(&self) -> PathBuf {
+        self.data_dir.join("tools")
+    }
+
+    fn own_models(&self) -> PathBuf {
+        self.data_dir.join("models")
+    }
+
+    /// The server of the model files, when there is one.
+    fn program(&self, saved: &Saved) -> anyhow::Result<PathBuf> {
+        server::find(&saved.program, &self.tools().join(server::PROGRAM))
+    }
+
+    /// Argus ends, and the server of its models with it.
+    pub fn close(&self) {
+        self.stop_getting();
+        self.server.close();
+    }
+
+    /// The model that `request` is for, when it is one of this computer.
+    pub fn named_in(request: &[u8]) -> Option<String> {
+        #[derive(serde::Deserialize)]
+        struct Named {
+            model: String,
+        }
+        // Most requests are for another model, and are long.
+        let mark = LOCAL.as_bytes();
+        request.windows(mark.len()).position(|bytes| bytes == mark)?;
+        let named: Named = serde_json::from_slice(request).ok()?;
+        named.model.starts_with(LOCAL).then_some(named.model)
+    }
+
+    /// The models that Argus lets the user choose for Codex in an issue or a rule.
+    pub fn of_provider(&self, answer: Value) -> Value {
+        self.to_choose(answer, listed::of_provider)
+    }
+
+    /// Those of a chat.
+    pub fn of_chats(&self, answer: Value) -> Value {
+        self.to_choose(answer, listed::of_chats)
+    }
+
+    /// `answer`, in which `models` are those that Codex says it has, with the ones of this computer
+    /// as they are set now. Codex knows of a change only when it has read its list again.
+    fn to_choose(&self, mut answer: Value, shape: fn(&Model) -> Value) -> Value {
+        if let Some(list) = answer.get_mut("models").and_then(Value::as_array_mut) {
+            list.retain(|model| !model["id"].as_str().is_some_and(|id| id.starts_with(LOCAL)));
+            let saved = lock(&self.saved);
+            let models = saved.models.iter().filter(|_| saved.on && !list.is_empty());
+            let models: Vec<Value> = models.map(shape).collect();
+            list.extend(models);
+        }
+        answer
+    }
+
+    /// `list`, Codex's list of models, with those of this computer.
+    pub fn in_list(&self, list: Vec<u8>) -> Vec<u8> {
+        let models = match &*lock(&self.saved) {
+            saved if saved.on && !saved.models.is_empty() => saved.models.clone(),
+            _ => return list,
+        };
+        match listed::with_models(&list, &models) {
+            Some(longer) => {
+                *lock(&self.listed) = models.iter().map(Model::slug).collect();
+                longer
+            }
+            None => list,
+        }
+    }
+
+    /// Answer `request`, which is for the model `slug`. Says for the log what came of it: numbers,
+    /// and no word of the request or the answer.
+    pub fn answer(&self, slug: &str, request: &[u8], client: &mut dyn Client) -> String {
+        let found = {
+            let saved = lock(&self.saved);
+            match saved.model(slug) {
+                _ if !saved.on => Err("The models of this computer are switched off in Argus.".to_string()),
+                Some(model) => Ok((model.clone(), saved.clone())),
+                None => Err(format!("Argus has no model {slug} on this computer any longer.")),
+            }
+        };
+        let found = found
+            .map_err(|why| format!("{why} Choose another model, or set it up in Argus: Settings, AI providers."))
+            .and_then(|found| match serde_json::from_slice::<Value>(request) {
+                Ok(request) => Ok((found, request)),
+                Err(error) => Err(format!("The request cannot be read: {error}.")),
+            });
+        let ((model, saved), request) = match found {
+            Ok(found) => found,
+            Err(why) => {
+                let error = json!({ "error": Why::Other(why).to_json() }).to_string();
+                let begun = client.begin(400, JSON, false);
+                let _ = begun.and_then(|()| client.send(error.as_bytes()));
+                return "no such model is set".into();
+            }
+        };
+        let begun = Instant::now();
+        let token = lock(&self.tokens).get(&model.id).copied().unwrap_or(LOOSE);
+        let first = asked(&request, &model, token);
+        let mut telling = Telling::new(&first, slug);
+        // Codex keeps its list for minutes. Once it has one with this model, it is left alone.
+        let renew = first.unknown && lock(&self.listed).insert(slug.to_string());
+        let mut turn = Turn {
+            client,
+            renew,
+            stream: first.stream,
+            heard: Instant::now(),
+            first_word: None,
+            asked: 0,
+        };
+        let end = turn
+            .begin(&telling)
+            .and_then(|()| self.ask(&request, &model, &saved, (&first, token), &mut telling, &mut turn));
+        let first_word = turn.first_word.unwrap_or_else(Instant::now);
+        let why = match end {
+            Ok(()) => None,
+            Err(End::Gone | End::NoSummary) => return "the client left".into(),
+            Err(End::Why(why)) => {
+                let _ = turn.end(400, &telling.failed(&why));
+                Some(why)
+            }
+        };
+        let used = telling.used.unwrap_or_default();
+        self.learn(&model.id, token, turn.asked, used.input);
+        let told = match &why {
+            None => {
+                let cached = used.cached.map(|cached| format!(" (cached {cached})"));
+                format!("in {}{} out {}", used.input, cached.unwrap_or_default(), used.output)
+            }
+            Some(Why::TooLong(_)) => "too long for its window".into(),
+            Some(Why::Other(_)) => "no answer: the reason is in Settings, AI providers".into(),
+        };
+        *lock(&self.last) = Some(Last {
+            model: model.name.clone(),
+            used,
+            waited: first_word - begun,
+            wrote: first_word.elapsed(),
+            asked: turn.asked,
+            why: why.map(|why| why.text().to_string()),
+        });
+        told
+    }
+
+    /// What the file `path` says of its model, or why it cannot be read.
+    fn head(&self, path: &str) -> Result<Head, String> {
+        let file = Path::new(path);
+        let now = programs::identity(file);
+        let mut heads = lock(&self.heads);
+        match heads.get(path) {
+            Some((then, head)) if *then == now && now.is_some() => head.clone(),
+            _ => {
+                let head = gguf::read(file).map_err(|error| format!("{error:#}."));
+                heads.insert(path.to_string(), (now, head.clone()));
+                head
+            }
+        }
+    }
+
+    /// Where the server keeps the prompts that it has read.
+    fn prompts(&self) -> PathBuf {
+        self.data_dir.join("local-cache")
+    }
+
+    /// Ask the server of `model`, and tell the client what it says.
+    fn ask(
+        &self,
+        request: &Value,
+        model: &Model,
+        saved: &Saved,
+        (first, token): (&Asked, f64),
+        telling: &mut Telling,
+        turn: &mut Turn,
+    ) -> Result<(), End> {
+        let (_guest, address) = match model.file.is_empty() {
+            true => {
+                self.widen(model);
+                (None, model.address.clone())
+            }
+            false => {
+                let start = self.start_of(model, saved).map_err(|why| End::Why(Why::Other(why)))?;
+                let guest = self
+                    .server
+                    .enter(&start, &mut || turn.still(telling).is_ok())
+                    .map_err(|no| match no {
+                        No::Gone => End::Gone,
+                        No::Why(why) => End::Why(Why::Other(why)),
+                    })?;
+                let address = format!("http://127.0.0.1:{}/v1", guest.port);
+                (Some(guest), address)
+            }
+        };
+        let (mut body, mut tighter) = (first.body.clone(), TIGHTER.iter());
+        // Docker forgets the window of a model when it is started anew.
+        let (mut forgot, mut once_more) = (docker(model).is_some(), false);
+        loop {
+            match self.ask_once(&address, model, &body.to_string(), telling, turn) {
+                Err(End::Why(Why::TooLong(_))) if forgot && !telling.has_begun() => {
+                    forgot = false;
+                    lock(&self.widened).clear();
+                    self.widen(model);
+                }
+                // A server counts the tokens itself: with less of the old outputs it may fit.
+                Err(End::Why(Why::TooLong(why))) if !telling.has_begun() => match tighter.next() {
+                    Some(part) => {
+                        body = asked(request, model, token * part).body;
+                        if once_more {
+                            without_tools(&mut body, model);
+                        }
+                    }
+                    None => return Err(End::Why(Why::TooLong(why))),
+                },
+                Err(End::NoSummary) if !once_more => {
+                    once_more = true;
+                    without_tools(&mut body, model);
+                    telling.again();
+                }
+                Err(End::NoSummary) => {
+                    let why = format!(
+                        "This conversation became too long for {}, and the model wrote no summary of it. Begin a new \
+                         one, or go on with another model.",
+                        model.name
+                    );
+                    return Err(End::Why(Why::Other(why)));
+                }
+                end => return end,
+            }
+        }
+    }
+
+    /// Code has other tokens than prose, and each model its own: the next request fills the
+    /// window by what the server counted in this one. Small differences change nothing, so that
+    /// a long conversation is cut at the same places again.
+    fn learn(&self, id: &str, before: f64, bytes: usize, tokens: u64) {
+        let now = bytes as f64 / tokens.max(1) as f64 * 0.97;
+        if tokens > 1_000 && (2.0..=5.0).contains(&now) && (now / before - 1.0).abs() > 0.06 {
+            lock(&self.tokens).insert(id.to_string(), now);
+        }
+    }
+
+    /// Docker starts a model with a window of its own, which is short, unless it was told another
+    /// one (`docker model configure`). It is told once; that it answers later shows if it worked.
+    fn widen(&self, model: &Model) {
+        let Some(docker) = docker(model) else { return };
+        if !lock(&self.widened).insert(format!("{} {}", model.served, model.window)) {
+            return;
+        }
+        let url = format!("{docker}/_configure");
+        let wish = json!({ "model": model.served, "context-size": model.window }).to_string();
+        let asked = self.http.to(&url).post(&url).header("Content-Type", JSON).config();
+        let asked = asked.timeout_global(Some(Duration::from_secs(30))).build();
+        let _ = asked.send(wish.as_bytes());
+    }
+
+    fn start_of(&self, model: &Model, saved: &Saved) -> Result<Start, String> {
+        let head = self.head(&model.file)?;
+        if let Some(why) = model.too_big(&head, gguf::memory()) {
+            return Err(why);
+        }
+        Ok(Start {
+            name: model.name.clone(),
+            id: model.id.clone(),
+            program: self
+                .program(saved)
+                .map_err(|error| format!("{error}. Install it in Argus: Settings, AI providers."))?,
+            file: model.file.clone(),
+            window: model.window,
+            reply: model.reply,
+            disk: (saved.disk_gb > 0).then(|| (self.prompts(), saved.disk_gb)),
+        })
+    }
+
+    fn ask_once(
+        &self,
+        address: &str,
+        model: &Model,
+        body: &str,
+        telling: &mut Telling,
+        turn: &mut Turn,
+    ) -> Result<(), End> {
+        let other = |why: String| End::Why(Why::Other(why));
+        let url = format!("{address}/chat/completions");
+        let asked = self
+            .http
+            .to(&url)
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream")
+            .header("Accept-Encoding", "identity");
+        let went = |error: String| match model.file.is_empty() {
+            true => other(format!(
+                "The server at {address} does not answer ({error}). Start it, then ask again."
+            )),
+            false => other(match self.server.ended_with() {
+                Some(last) => format!("The server of {} ended: {last}", model.name),
+                None => format!("The server of {} broke off ({error}).", model.name),
+            }),
+        };
+        // Until a server has read the prompt it may say nothing at all, not even that it is there.
+        let (tell, answers) = std::sync::mpsc::channel();
+        turn.asked = body.len();
+        let sent = body.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let _ = tell.send(asked.send(&sent[..]).map_err(|error| error.to_string()));
+        });
+        let began = Instant::now();
+        let answer = loop {
+            match answers.recv_timeout(TURN) {
+                Ok(answer) => break answer.map_err(went)?,
+                Err(_) if began.elapsed() > SILENCE_MAX => return Err(went("it said nothing for 15 minutes".into())),
+                Err(_) => turn.still(telling)?,
+            }
+        };
+        let status = answer.status().as_u16();
+        let mut reader = BufReader::new(answer.into_body().into_reader());
+        if status != 200 {
+            let mut text = Vec::new();
+            let _ = reader.take(ERROR_MAX).read_to_end(&mut text);
+            return Err(End::Why(refusal(status, &String::from_utf8_lossy(&text), model)));
+        }
+        let (mut line, mut whole, mut heard) = (Vec::new(), Vec::new(), Instant::now());
+        loop {
+            match in_turns(TURN, || reader.read_until(b'\n', &mut line)) {
+                Ok(0) if line.is_empty() => break,
+                Ok(_) => heard = Instant::now(),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if heard.elapsed() > SILENCE_MAX {
+                        return Err(went("it said nothing for 15 minutes".into()));
+                    }
+                    turn.still(telling)?;
+                    continue;
+                }
+                Err(error) => return Err(went(error.to_string())),
+            }
+            let text = String::from_utf8_lossy(&line).trim().to_string();
+            let ended = !line.ends_with(b"\n");
+            line.clear();
+            match text.strip_prefix("data:").map(str::trim) {
+                Some("[DONE]") => break,
+                Some(data) => turn.pass(data, telling, model)?,
+                // One that does not stream sends an object in one piece.
+                None if text.starts_with('{') || !whole.is_empty() => whole.extend(text.bytes()),
+                None => {}
+            }
+            if ended {
+                break;
+            }
+        }
+        if !whole.is_empty() {
+            turn.pass(&String::from_utf8_lossy(&whole), telling, model)?;
+        }
+        if telling.lacks_summary() {
+            return Err(End::NoSummary);
+        }
+        let end = telling.end();
+        turn.end(200, &end)
+    }
+}
+
+/// The address of Docker's settings, when `model` is one that Docker runs.
+fn docker(model: &Model) -> Option<&str> {
+    let (engines, rest) = model.address.split_once("/engines/")?;
+    (model.file.is_empty() && !rest.is_empty()).then(|| &model.address[..engines.len() + "/engines".len()])
+}
+
+enum End {
+    Gone,
+    NoSummary,
+    Why(Why),
+}
+
+/// An answer on its way to the client.
+struct Turn<'a> {
+    client: &'a mut dyn Client,
+    renew: bool,
+    stream: bool,
+    /// When the client last got an event.
+    heard: Instant,
+    first_word: Option<Instant>,
+    /// Bytes of the request to the server.
+    asked: usize,
+}
+
+impl Turn<'_> {
+    fn begin(&mut self, telling: &Telling) -> Result<(), End> {
+        if !self.stream {
+            return Ok(());
+        }
+        let hello = telling.begin();
+        let begun = self.client.begin(200, "text/event-stream", self.renew);
+        begun.and_then(|()| self.client.send(&hello)).map_err(|_| End::Gone)
+    }
+
+    /// The last of the answer, or all of one that comes in one piece.
+    fn end(&mut self, status: u16, bytes: &[u8]) -> Result<(), End> {
+        let begun = if self.stream {
+            Ok(())
+        } else {
+            self.client.begin(status, JSON, self.renew)
+        };
+        begun.and_then(|()| self.client.send(bytes)).map_err(|_| End::Gone)
+    }
+
+    /// The model is silent. Whoever has gone is missed now, and not at its next word.
+    fn still(&mut self, telling: &Telling) -> Result<(), End> {
+        if !self.stream {
+            return Ok(());
+        }
+        let event = match self.heard.elapsed() >= STILL {
+            true => {
+                self.heard = Instant::now();
+                telling.still()
+            }
+            false => COMMENT.to_vec(),
+        };
+        self.client.send(&event).map_err(|_| End::Gone)
+    }
+
+    fn pass(&mut self, data: &str, telling: &mut Telling, model: &Model) -> Result<(), End> {
+        let Ok(piece) = serde_json::from_str::<Value>(data) else {
+            return Ok(());
+        };
+        if !piece["error"].is_null() {
+            return Err(End::Why(refusal(500, data, model)));
+        }
+        let events = telling.hear(&piece);
+        if telling.has_begun() {
+            self.first_word.get_or_insert_with(Instant::now);
+        }
+        if events.is_empty() {
+            return Ok(());
+        }
+        self.heard = Instant::now();
+        self.client.send(&events).map_err(|_| End::Gone)
+    }
+}
+
+/// What a server answered instead of words, for the user.
+fn refusal(status: u16, text: &str, model: &Model) -> Why {
+    let parsed: Value = serde_json::from_str(text).unwrap_or_default();
+    let error = &parsed["error"];
+    let said = error["message"]
+        .as_str()
+        .or_else(|| error.as_str())
+        .unwrap_or(text)
+        .trim();
+    let said: String = said.chars().take(400).collect();
+    let small = said.to_lowercase();
+    let too_long = error["type"] == "exceed_context_size_error"
+        || small.contains("context")
+            && [
+                "more than",
+                "exceed",
+                "too long",
+                "larger",
+                "maximum",
+                "overflow",
+                "no room",
+            ]
+            .iter()
+            .any(|w| small.contains(w));
+    match too_long {
+        true => Why::TooLong(format!(
+            "The conversation is longer than the window of {}: {said}",
+            model.name
+        )),
+        false if said.is_empty() => Why::Other(format!(
+            "The server of {} refused the request (HTTP {status}).",
+            model.name
+        )),
+        false => Why::Other(format!("The server of {} refused the request: {said}", model.name)),
+    }
+}
+
+/// `bytes` in gigabytes, as a person says it.
+pub(crate) fn gigabytes(bytes: u64) -> String {
+    let tenths = (bytes + 50_000_000) / 100_000_000;
+    match tenths % 10 {
+        0 => (tenths / 10).to_string(),
+        tenth => format!("{}.{tenth}", tenths / 10),
+    }
+}

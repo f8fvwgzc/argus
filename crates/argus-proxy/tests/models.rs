@@ -1,7 +1,7 @@
 //! What passes between Codex, the daemon and a provider, over real sockets:
 //! Codex's list of models, which gets the compaction limit, the reasoning the
-//! provider kept from the model, and a reasoning level that is changed inside a
-//! conversation.
+//! provider kept from the model, a reasoning level that is changed inside a
+//! conversation, and the models of this computer.
 use argus_core::codex_setup::{CodexRoute, CodexSetup};
 use argus_proxy::server::{serve as serve_here, Config, Daemon, ReadSetup, Serving};
 use serde_json::{json, Value};
@@ -271,6 +271,7 @@ fn codex_gets_the_limit_with_its_list_of_models() {
         told,
         json!({
             "limit": 150_000,
+            "now": 150_000,
             "state": "argus",
             "text": "Codex compacts at 150,000 tokens, as set here. 3 other models compact at limits of their own.",
             "config_limit": null,
@@ -344,6 +345,228 @@ fn a_changed_limit_counts_for_the_next_list() {
         )
     );
     assert_eq!(argus.status()["compaction"]["models"][0]["limit"], Value::Null);
+}
+
+/// With less room than that the conversation would be compacted again after a few steps.
+#[test]
+fn a_compaction_that_leaves_much_of_a_conversation_raises_the_limit_for_a_day() {
+    let argus = argus();
+    let one = r#"{"models":[{"slug":"gpt-6-luna","context_window":272000}]}"#;
+    let with = |limit: &str| one.replace("272000", &format!("272000,\"auto_compact_token_limit\":{limit}"));
+    let ask = |input: &[Value], tokens: i64| {
+        let usage =
+            json!({ "input_tokens": tokens, "input_tokens_details": { "cached_tokens": 0 }, "output_tokens": 9 });
+        let done = json!({ "type": "response.completed", "response": { "id": "r", "output": [], "usage": usage } });
+        let answer = format!("event: response.completed\ndata: {done}\n\n");
+        let kind = "Content-Type: text/event-stream\r\n";
+        argus.provider.answers("200 OK", kind, answer.as_bytes());
+        let body = json!({ "model": "gpt-6-luna", "prompt_cache_key": "long", "stream": true, "input": input });
+        let headers = [("chatgpt-account-id", "acct_1"), ("content-type", "application/json")];
+        let (status, _, body) = argus.call("POST", "/v1/responses", &headers, body.to_string().as_bytes());
+        assert_eq!((status, body.is_some()), (200, true));
+    };
+    let compacted = |summary: &str| {
+        let kept = json!({ "type": "compaction", "encrypted_content": summary });
+        vec![user("hello"), kept, user("go on")]
+    };
+    ask(&[user("hello")], 140_000);
+    // 90,000 are three fifths of the limit.
+    ask(&compacted("one"), 90_000);
+    assert_eq!(argus.through(one), with("150000"));
+    ask(&compacted("two"), 98_000);
+    assert_eq!(argus.through(one), with("170000"));
+    let status = argus.status()["compaction"].take();
+    assert_eq!((&status["limit"], &status["now"]), (&json!(150_000), &json!(170_000)));
+    assert_eq!(
+        status["text"],
+        "Codex compacts at 170,000 tokens, as set here. A compaction left so much of a conversation that the next one \
+         would have come at once, so the limit is 170,000 tokens for now instead of 150,000."
+    );
+    // The requests after it say nothing of what it left, and less does not bring the limit down at once.
+    let mut later = compacted("two");
+    later.extend([assistant("Yes."), user("and that")]);
+    ask(&later, 160_000);
+    ask(&compacted("three"), 20_000);
+    assert_eq!(argus.through(one), with("170000"));
+    argus.daemon.advance_clock(24 * 3600);
+    assert_eq!(argus.through(one), with("150000"));
+    // It is looked at without the map after a compaction as well.
+    argus.api("settings", json!({ "working_map": "off" }));
+    ask(&compacted("four"), 110_000);
+    assert_eq!(argus.through(one), with("190000"));
+    // Who leaves it to Codex gets no limit from here.
+    argus.set_limit(0);
+    ask(&compacted("five"), 200_000);
+    assert_eq!(argus.through(one), one);
+}
+
+#[test]
+fn a_second_argus_does_not_touch_the_model_server_of_the_first() {
+    let argus = argus();
+    let server = argus.dir.path().join("data/local-server.json");
+    std::fs::write(&server, "{}").unwrap();
+    let second = Daemon::open(Config::new(argus.dir.path().join("data")));
+    let error = format!("{:#}", second.err().unwrap());
+    assert!(error.starts_with("cannot open the usage log"), "{error}");
+    assert!(server.exists());
+}
+
+/// A model of this computer behind a server that the user started.
+struct Here {
+    argus: Argus,
+    server: Provider,
+}
+
+impl Here {
+    /// What the provider lists, with one model that a user can choose.
+    const LIST: &str = r#"{"models": [ {"slug":"gpt-6-luna","visibility":"list","priority":3,"weight":1.50},
+  {"slug":"codex-auto-review","visibility":"hide"} ], "more": 1}"#;
+
+    fn new() -> Here {
+        let (argus, server) = (argus(), Provider::default());
+        let address = format!("http://127.0.0.1:{}/v1", server.start());
+        argus.api("local-models/add", json!({ "address": address, "served": "small" }));
+        let piece =
+            |delta: Value, end: Value| json!({ "choices": [{ "index": 0, "delta": delta, "finish_reason": end }] });
+        let words = piece(json!({ "role": "assistant", "content": "Ready." }), Value::Null);
+        let usage = json!({ "choices": [], "usage": { "prompt_tokens": 20, "completion_tokens": 3 } });
+        let end = piece(json!({}), json!("stop"));
+        let answer = format!("data: {words}\n\ndata: {end}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
+        server.answers("200 OK", "Content-Type: text/event-stream\r\n", answer.as_bytes());
+        argus.provider.lists(Here::LIST);
+        Here { argus, server }
+    }
+
+    fn post(&self, path: &str, more: &[(&str, &str)], body: &Value) -> (u16, String) {
+        let headers = [
+            &[("chatgpt-account-id", "acct_1"), ("content-type", "application/json")],
+            more,
+        ];
+        let body = body.to_string();
+        let (status, _, answer) = self.argus.call("POST", path, &headers.concat(), body.as_bytes());
+        (status, String::from_utf8(answer.unwrap()).unwrap())
+    }
+
+    /// The bodies that the server here and the provider got.
+    fn asked(&self) -> (Vec<String>, Vec<String>) {
+        let of = |who: &Provider| {
+            let asked = who.asked.lock().unwrap();
+            let bodies = asked.iter().map(|(_, body)| body.clone());
+            bodies.filter(|body| !body.is_empty()).collect()
+        };
+        (of(&self.server), of(&self.argus.provider))
+    }
+}
+
+fn to_local(input: &[Value]) -> Value {
+    json!({ "model": "local/small", "instructions": "Be short.", "stream": true, "input": input })
+}
+
+#[test]
+fn a_model_of_this_computer_is_in_the_list_while_the_user_wants_it() {
+    let here = Here::new();
+    let listed = || String::from_utf8(here.argus.list().2.unwrap()).unwrap();
+    let all = listed();
+    let body: Value = serde_json::from_str(&all).unwrap();
+    let own = body["models"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        (&own["slug"], &own["visibility"]),
+        (&json!("local/small"), &json!("list"))
+    );
+    assert!(own["context_window"].is_u64(), "{own}");
+    // The provider's keep every byte.
+    let (before, _) = Here::LIST.split_once(" ], ").unwrap();
+    assert!(all.starts_with(before) && all.ends_with("], \"more\": 1}"), "{all}");
+    here.argus.api("local-models", json!({ "on": false }));
+    assert_eq!(listed(), Here::LIST);
+    here.argus.api("local-models", json!({ "on": true }));
+    assert_eq!(listed(), all);
+    here.argus.api("local-models/model/small", json!({ "remove": true }));
+    assert_eq!(listed(), Here::LIST);
+    // A Codex that has it still in its list hears so, and the provider does not hear of it.
+    let (status, text) = here.post("/v1/responses", &[], &to_local(&[user("hello")]));
+    assert_eq!(status, 400);
+    assert!(
+        text.contains("Argus has no model local/small on this computer"),
+        "{text}"
+    );
+    let (local, provider) = here.asked();
+    assert!(local.is_empty() && provider.is_empty(), "{local:?} {provider:?}");
+}
+
+#[test]
+fn a_model_of_this_computer_answers_and_nothing_of_it_goes_to_the_provider() {
+    let here = Here::new();
+    let request = to_local(&[user("hello")]);
+    let (status, text) = here.post("/v1/responses", &[], &request);
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("response.completed") && text.contains("Ready."), "{text}");
+    let (local, _) = here.asked();
+    let [asked] = &local[..] else { panic!("{local:?}") };
+    let asked: Value = serde_json::from_str(asked).unwrap();
+    assert_eq!(asked["model"], "small");
+    assert!(asked["messages"].to_string().contains("hello"), "{asked}");
+    // What else Codex can ask a provider has no answer here.
+    for path in [
+        "/v1/responses/compact",
+        "/v1/chat/completions",
+        "/v1/alpha/search",
+        "/v1/memories",
+    ] {
+        let (status, text) = here.post(path, &[], &request);
+        assert_eq!(status, 400, "{path}: {text}");
+        assert!(text.contains("cannot do this"), "{text}");
+    }
+    // A page in a browser gets nothing of it.
+    for origin in ["https://example.com", "null"] {
+        let (status, text) = here.post("/v1/responses", &[("origin", origin)], &request);
+        assert_eq!(status, 403, "{origin}: {text}");
+    }
+    let (local, provider) = here.asked();
+    assert_eq!((local.len(), provider.len()), (1, 0), "{provider:?}");
+}
+
+#[test]
+fn a_summary_of_a_model_here_reaches_the_provider_as_plain_words() {
+    let here = Here::new();
+    let trigger = json!({ "type": "compaction_trigger" });
+    let (_, text) = here.post("/v1/responses", &[], &to_local(&[user("hello"), trigger]));
+    let done = text.lines().filter_map(|line| line.strip_prefix("data: "));
+    let done = done.filter_map(|data| serde_json::from_str::<Value>(data).ok());
+    let mut items = done.filter(|event| event["type"] == "response.output_item.done");
+    let item = items.next().unwrap()["item"].clone();
+    assert_eq!(items.count(), 0);
+    assert_eq!(item["type"], "compaction");
+    assert!(
+        item["encrypted_content"].as_str().unwrap().ends_with("Ready."),
+        "{item}"
+    );
+
+    let done = json!({ "type": "response.completed", "response": { "id": "r", "output": [] } });
+    let answer = format!("event: response.completed\ndata: {done}\n\n");
+    let kind = "Content-Type: text/event-stream\r\n";
+    here.argus.provider.answers("200 OK", kind, answer.as_bytes());
+    let input = [user("hello"), item, user("go on")];
+    let of_the_provider = |key: Option<&str>| {
+        let mut body = json!({ "model": "gpt-6-luna", "stream": true, "input": input });
+        if let Some(key) = key {
+            body["prompt_cache_key"] = json!(key);
+        }
+        assert_eq!(here.post("/v1/responses", &[], &body).0, 200);
+        let sent = here.asked().1.pop().unwrap();
+        assert!(
+            !sent.contains("argus-local-1") && !sent.contains("\"compaction\""),
+            "{sent}"
+        );
+        let sent: Value = serde_json::from_str(&sent).unwrap();
+        let words = |item: &&Value| item["type"] == "message" && item.to_string().contains("Ready.");
+        sent["input"].as_array().unwrap().iter().find(words).cloned().unwrap()
+    };
+    // The same bytes each time, in a conversation that Argus knows and in one without a name.
+    let first = of_the_provider(Some("one"));
+    assert_eq!(first["role"], "user");
+    assert_eq!(first, of_the_provider(Some("one")));
+    assert_eq!(first, of_the_provider(None));
 }
 
 /// Codex asks for its list of models again when an answer names another one than it has.

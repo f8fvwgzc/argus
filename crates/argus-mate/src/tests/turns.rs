@@ -454,6 +454,36 @@ fn a_conversation_is_not_dragged_on() {
 }
 
 #[test]
+fn the_conversation_of_a_branch_begins_anew_when_it_is_long_and_was_left() {
+    let (team, bat) = asks("@bat-agent #login do it");
+    let read = Arc::new(AtomicUsize::new(0));
+    let reads = read.clone();
+    bat.says(move |_, run| {
+        let mut ran = answers("Done.");
+        ran.thread = Some(run.thread.clone().unwrap_or("th_new".into()));
+        ran.tokens.as_mut().unwrap().input = reads.load(Ordering::SeqCst) as u64;
+        ran
+    });
+    let ask = |wait: i64, tokens: usize| {
+        read.store(tokens, Ordering::SeqCst);
+        team.pass(wait);
+        team.write("Saraa", "@bat-agent #login do more");
+        bat.round();
+        let run = bat.last();
+        let told = run.prompt.contains("You have worked in this branch before");
+        (run.thread.is_some(), told)
+    };
+    bat.round();
+    assert!(!bat.last().prompt.contains("You have worked in this branch before"));
+    // A small one goes on, however long ago it was. A long one goes on while it is warm.
+    assert_eq!(ask(100_000, 400_000), (true, false));
+    assert_eq!(ask(3_599, 400_000), (true, false));
+    // An hour later it would be read once more from its beginning.
+    assert_eq!(ask(3_600, 399_999), (false, true));
+    assert_eq!(ask(100_000, 1), (true, false));
+}
+
+#[test]
 fn a_conversation_that_is_gone_begins_anew() {
     let (team, bat) = asks("@bat-agent #login do it");
     bat.round();

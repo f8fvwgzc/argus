@@ -800,6 +800,15 @@ context, and what follows it is new to the provider's cache. Argus then retires 
 messages (see "How long a pack stays"). "What if Codex compacted sooner?" estimates both sides for
 your own past sessions.
 
+**When a compaction leaves much.** Beside the summary Codex keeps up to 64,000 tokens of your own messages, and its
+instructions and tools come on top. When that is close to the limit already, the next compaction comes after a few
+requests, and then the next: each costs a summary, and everything behind it is written to the provider's cache anew. So
+Argus looks at the first request after each compaction. When that one has more than three fifths of the limit, Codex gets
+a higher one: five thirds of what was left, rounded up to 10,000. 100,000 tokens left make a limit of 170,000. It holds
+for a day after the last such compaction, or until Argus starts again, and for all conversations, as Codex has one limit
+for each model. `compact_limit` stays what you set. The log has a line with the numbers, and `compaction` in the status
+has `limit` (yours) and `now` (what Codex gets).
+
 **It is not part of the comparison.** Codex has one list for all conversations, so the limit holds in
 those that are held out as well, and in both arms of `argus ab`. No number of either shows what the
 limit does.
@@ -817,6 +826,60 @@ The status says how it stands (`compaction`):
 (`own`) and the one Codex got (`limit`). `asked_at` is when that was. Both are empty after a restart of
 Argus, and once Codex works with an API key. (When it had a provider of your own before that, they stay
 until Argus restarts.)
+
+## Models on this computer
+
+A request whose `model` begins with `local/` is for an open-weight model on this computer
+([how to set one up](DESKTOP.md#models-on-this-computer)). Argus answers it itself (crate `argus-local`): it asks a model
+server here with OpenAI's older chat completions, and writes the answer as the Responses API does. Codex 0.180.0 cannot use
+such a server directly: it refuses `wire_api = "chat"`. Argus is no model server itself.
+
+**Nothing of it goes to the provider.** That holds for every path, and for a model that was removed meanwhile, whose
+request gets an error with what to do. Only programs of this computer may ask, with the checks of
+[the page's API](#the-pages-api). The address of a model server is taken only when it is one of this computer
+(`127.0.0.1`, `localhost`, `[::1]`).
+
+**How Codex learns of them.** Argus puts an entry for each at the end of Codex's list of models: its name with "(this
+computer)", two levels (Low answers at once, Medium thinks first, where the model can), its window, and the length at which
+Codex compacts. Everything in front of that stays as it came. Codex asks for the list every four and a half minutes, and at once
+when it used a model that it had no entry for (`codex -m local/<name>` right after you added one): the answer makes it ask.
+The lists in Argus's chats and on its Board have a new model at once.
+
+**What the model server gets**
+
+- Codex's long instructions are replaced by short ones. Yours, and those of a plan or an `AGENTS.md`, stay.
+- The tools as functions: the shell, `apply_patch` with its format explained, your MCP servers. Left out are the web
+  search, pictures, and tools for the windows of Codex's terminal. Where the window is small and the tools would take more
+  than a quarter of it, the shell and `apply_patch` go first, then the graph's search.
+- When the request is longer than the window, the oldest outputs of tools are cut in the middle first, then old messages,
+  and your newest words last; a note says where something is missing. An `AGENTS.md` has at most a third of the room from
+  the beginning, and what Codex keeps of your messages beside a summary a quarter. When the server still says that it is
+  too long, Codex is told that the context is full, and compacts.
+- Codex compacts at four fifths of the window. What no compaction takes away (tools, rules, your words) can be near that in
+  a small window, and Codex would compact after each step. So it is told a lower total until a compaction can win a quarter
+  of the window.
+- A summary is asked for with the same beginning as the request before it, so the server has read that already. A model that
+  goes on with the work instead is asked once more without tools. Codex gets the summary as a compaction of its own, which
+  begins with `argus-local-1:` inside. When you go on with another model, Argus sends that as a plain message: OpenAI
+  cannot read it, and never gets it in Argus's form.
+
+**What comes back** goes to Codex piece by piece: text, thinking, and each call of a tool once it is whole. A call of a tool
+that does not exist, or with broken arguments, goes to Codex too, and Codex answers the model with the error. A patch
+gets its first and last line where the model left them away. While the model is silent Argus sends something every 15
+seconds, or Codex would give up; after 15 minutes without a word of the server Argus gives up.
+
+**What Argus leaves alone.** Such a request is not rewritten by the rules of this document, has no pack and no template,
+is not recorded, and no saving is counted for it. Argus's estimates of costs leave these conversations out. The graph tools
+(MCP) and `argus wrap` work as with every model.
+
+**llama.blood** is started for a model file with a free port of 127.0.0.1, one conversation at a time, and its cache of
+prompts in `~/.argus/local-cache` (at most 8 GB, readable only by you). It holds the text of your conversations with these
+models in the form of numbers: delete the folder when you do not want that. Argus ends the server after 10 minutes without
+a question, when another model is asked for, and when Argus itself ends. One that a crash left behind is ended at the next
+start, after a look that it is that program.
+
+**Files** in `~/.argus`: `local-models.json` (what you set), `local-server.json` (the server that runs), `tools/` and `models/`
+(what Argus fetched), `local-cache/`. The log has the name of the model, times and numbers of tokens, and no text.
 
 ## Code mode
 
@@ -1646,6 +1709,7 @@ never stored or logged. `argus ab` writes its own files in its work dir; see `do
 | `POST /argus/api/profiles/import` | `{"path", "repo", "title"}`: reads the file at the absolute `path` on this computer. `repo` must be a git repository or a folder Argus has a graph of. Only from this computer |
 | `DELETE /argus/api/profiles/<id>` | Deletes a profile. Only from this computer |
 | `POST`/`DELETE /argus/api/repos` | Adds or removes a folder |
+| `/argus/api/local-models`, `/argus/api/local-models/…` | The models on this computer: what is set up, what was found, adding, trying and removing one, and fetching the program or a model: `desktop/DESIGN.md`, 10. Only from this computer, the reading calls too |
 | `/argus/api/team`, `/argus/api/team/…` | The team link, its workspaces, their chats, repositories and branches, and your agent in them: `docs/TEAM.md`, 19. Only from this computer, the reading calls too |
 
 A request whose `Host` is not a loopback name or the configured host is refused, and so
@@ -1822,6 +1886,10 @@ takes its default, so a file written by v0.0.1 or v0.0.2 still loads.
   limit that only Argus set, and at its own when `config.toml` has one. OpenAI's real list for a ChatGPT
   sign-in arrives in a form Argus can read (seen in December 2026); `compaction` says so when it does not.
   No real conversation was watched up to its limit. What the limit saves is not measured.
+- Models on this computer are tried with Codex 0.180.0 (terminal, `codex exec`, Argus's chats), the real llama.blood 1.0.0
+  and a tiny made-up model, and with a program that stands in for a model server. Which answers a real model gives, and the
+  servers of Docker, Ollama and LM Studio, are not. That the higher limit after a compaction saves something is a
+  calculation.
 - A reasoning level that is changed inside a conversation, and reasoning that the provider withheld,
   are read as OpenAI's documentation and the source of Codex 0.180.0 describe them, and tried with a
   stand-in only.

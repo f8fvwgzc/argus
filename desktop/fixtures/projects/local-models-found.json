@@ -1,0 +1,76 @@
+{
+ "files": [
+  {
+   "from": "Docker",
+   "name": "ai/qwen3",
+   "file": "/Users/sam/.docker/models/blobs/sha256/1111",
+   "size_gb": "5",
+   "needs_gb": "7.4",
+   "window": 16384,
+   "added": null,
+   "add": {
+    "file": "/Users/sam/.docker/models/blobs/sha256/1111"
+   },
+   "note": null
+  },
+  {
+   "from": "Hugging Face",
+   "name": "Qwen3-0.6B-Q8_0",
+   "file": "/Users/sam/.cache/huggingface/hub/x.gguf",
+   "size_gb": "0.6",
+   "needs_gb": "2.5",
+   "window": 32768,
+   "added": "qwen3-0.6b",
+   "add": {
+    "file": "/Users/sam/.cache/huggingface/hub/x.gguf"
+   },
+   "note": null
+  },
+  {
+   "from": "Ollama",
+   "name": "gpt-oss:20b",
+   "file": "/Users/sam/.ollama/models/blobs/sha256-2222",
+   "size_gb": "13.8",
+   "needs_gb": null,
+   "window": null,
+   "added": null,
+   "add": null,
+   "note": "llama.blood does not run it, because it is of the kind gptoss. Ollama runs it: start Ollama, then look again."
+  }
+ ],
+ "offers": [
+  {
+   "id": "qwen3-4b",
+   "name": "Qwen3 4B",
+   "about": "huggingface.co/Qwen/Qwen3-4B-GGUF, Apache 2.0",
+   "size": "2.5 GB",
+   "needs_gb": "7.3",
+   "window": 32768,
+   "problem": null,
+   "here": true,
+   "added": "qwen3-4b"
+  },
+  {
+   "id": "qwen3-8b",
+   "name": "Qwen3 8B",
+   "about": "huggingface.co/Qwen/Qwen3-8B-GGUF, Apache 2.0",
+   "size": "5 GB",
+   "needs_gb": "8.1",
+   "window": 16384,
+   "problem": null,
+   "here": false,
+   "added": null
+  },
+  {
+   "id": "qwen3-14b",
+   "name": "Qwen3 14B",
+   "about": "huggingface.co/Qwen/Qwen3-14B-GGUF, Apache 2.0",
+   "size": "9 GB",
+   "needs_gb": "11.1",
+   "window": 8192,
+   "problem": null,
+   "here": false,
+   "added": null
+  }
+ ]
+}

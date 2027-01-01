@@ -590,6 +590,18 @@ fn home_with_one_long_session() -> tempfile::TempDir {
 }
 
 #[test]
+fn compact_whatif_leaves_out_a_model_of_this_computer() {
+    let home = home_with_one_long_session();
+    let file = home
+        .path()
+        .join("sessions/2026/01/01/rollout-2026-01-01T00-00-00-sess-1.jsonl");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace("gpt-test", "local/qwen3-4b")).unwrap();
+    let w = whatif(home.path(), 100_000, None, &Options::default());
+    assert!(w.sessions.is_empty(), "{:?}", w.explain);
+}
+
+#[test]
 fn compact_whatif_lists_a_long_session_with_a_baseline_row_and_one_row_per_candidate() {
     let home = home_with_one_long_session();
     let w = whatif(home.path(), 100_000, None, &Options::default());

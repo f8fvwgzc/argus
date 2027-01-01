@@ -12,6 +12,7 @@ use gpui_component::{Sizable as _, h_flex, v_flex};
 
 use super::ProviderData;
 use super::data::News;
+use super::here::Here;
 use crate::api::providers::ProvidersResponse;
 use crate::state::{AppState, SettingsPage};
 use crate::theme::{self, Palette};
@@ -32,6 +33,8 @@ pub struct ProvidersPage {
     /// The list of models to add from is open, with what is searched in it.
     pub(super) adding: bool,
     pub(super) query: Entity<InputState>,
+    /// The models that run on this computer.
+    here: Entity<Here>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -45,6 +48,7 @@ impl ProvidersPage {
         let key = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("Paste an API key"));
         let address = cx.new(|cx| InputState::new(window, cx).placeholder("https://"));
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search, or type the id of another model"));
+        let here = cx.new(|cx| Here::new(state.clone(), window, cx));
         let enter = |save: fn(&mut Self, &mut Window, &mut Context<Self>)| {
             move |this: &mut Self,
                   _: &Entity<InputState>,
@@ -86,6 +90,7 @@ impl ProvidersPage {
             address_shown: SharedString::default(),
             adding: false,
             query,
+            here,
             _subscriptions: subscriptions,
         }
     }
@@ -201,6 +206,7 @@ impl Render for ProvidersPage {
             .gap(theme::XL)
             .children(damage)
             .child(self.connections(&all.providers, &p, cx))
+            .child(self.here.clone())
             .child(self.choices(&all, &p, cx))
             .into_any_element()
     }

@@ -3399,14 +3399,17 @@ fn past_background_threads_are_left_out_of_before_and_after() {
             .as_object_mut()
             .unwrap()
             .extend(meta.as_object().unwrap().clone());
+        let model = if id == "here-1" { "local/qwen3-4b" } else { "gpt-6-luna" };
         format!(
-            "{}\n{}\n",
+            "{}\n{}\n{}\n",
             json!({ "type": "session_meta", "payload": payload }),
+            json!({ "type": "turn_context", "payload": { "model": model } }),
             json!({ "type": "event_msg", "payload": { "type": "token_count", "info": { "total_token_usage": { "input_tokens": 9000, "cached_input_tokens": 0, "output_tokens": 10, "reasoning_output_tokens": 1 } } } })
         )
     };
     for (n, (id, meta)) in [
         ("main-1", json!({ "source": "cli" })),
+        ("here-1", json!({ "source": "cli" })),
         ("spawned-1", json!({ "source": { "subagent": { "thread_spawn": { "parent_thread_id": "main-1", "depth": 1 } } }, "thread_source": "subagent" })),
         ("guard-1", json!({ "source": { "subagent": { "other": "guardian" } } })),
         ("review-1", json!({ "source": { "subagent": "review" } })),

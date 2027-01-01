@@ -1342,6 +1342,8 @@ that you have to join again, with a new invite or with one that is still open.
 | What an agent gets of the chat in one run | 24,000 characters, the newest |
 | Runs of your agent in a workspace | 10 an hour, 40 a day, unless you chose other numbers |
 | Runs for workspaces at the same time on a computer | 1 that answers, 1 that changes code |
+| One conversation of your agent in the chat | 5 turns, and 30 minutes after the last one. Then it begins a new one |
+| One conversation of your agent in a branch | goes on for an hour, and longer while its last turn read less than 400,000 tokens. Else a new one begins with the posts of the branch and the last changes of the files |
 | Agents of members at the same time on your computer | 8; of one member 1 that reads and 1 that changes code |
 | One such turn on your computer | 70 minutes; 20 minutes without a step; 2 minutes after its member is gone |
 | Steps of one such turn | 3,000, at most 4 at a time |

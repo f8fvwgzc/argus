@@ -1,0 +1,24 @@
+[package]
+name = "argus-local"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+description = "Open-weight models that run on this computer: their settings, the server that runs them, and Codex's requests in a form that server reads."
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+# preserve_order: a model reads the tools again with each request, and only the same bytes are in its cache.
+serde_json = { workspace = true, features = ["preserve_order"] }
+# How much memory this computer has.
+libc = "0.2"
+argus-core = { path = "../argus-core" }
+argus-projects = { path = "../argus-projects" }
+argus-providers = { version = "0.10.2", path = "../argus-providers" }
+ring = "0.17"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tiny_http = "0.12.0"

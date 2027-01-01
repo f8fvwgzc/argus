@@ -4,10 +4,12 @@
 //! - `words.rs`: their states, models and rules in plain words.
 //! - `picker.rs`: [`Picker`], the button a model is chosen with, wherever work starts.
 //! - `page.rs`: [`ProvidersPage`], the AI providers page of Settings, with `connections.rs` (the
-//!   four rows), `models.rs` (the models of one) and `rules.rs` ("Which model does the work").
+//!   four rows), `models.rs` (the models of one), `here.rs` (the models on this computer) and
+//!   `rules.rs` ("Which model does the work").
 
 mod connections;
 pub mod data;
+mod here;
 mod models;
 mod page;
 mod picker;

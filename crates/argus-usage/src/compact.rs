@@ -761,7 +761,8 @@ pub fn whatif(codex_home: &Path, days: i64, session: Option<&str>, opts: &Option
         let Ok(series) = crate::codex::rollout_series(f) else {
             continue;
         };
-        if series.background.is_some() || series.requests.is_empty() || !seen.insert(series.session_id.clone()) {
+        let counts = series.background.is_none() && !series.requests.is_empty() && !crate::is_local(&series.model);
+        if !counts || !seen.insert(series.session_id.clone()) {
             continue;
         }
         read += 1;

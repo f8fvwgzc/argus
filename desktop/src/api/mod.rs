@@ -17,6 +17,7 @@ pub mod ask;
 pub mod board;
 pub mod chat;
 pub mod client;
+pub mod local;
 pub mod models;
 pub mod profiles;
 pub mod projects;

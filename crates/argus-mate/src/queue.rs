@@ -22,6 +22,11 @@ pub(crate) const SETTLES_MAX: u32 = 2;
 /// more than the block.
 const TALK_REST: i64 = 30 * 60;
 const TALK_TURNS: u32 = 5;
+/// The same of the conversation of a branch, which has more in it: it goes on for an hour, and
+/// after that only while it is small. A long one would be read once more from its beginning, and
+/// the folders and the posts say how far the work is.
+const WORK_REST: i64 = 60 * 60;
+const WORK_READ: u64 = 400_000;
 const WAITING_MAX: usize = 100;
 const ASKED_MAX: usize = 40;
 /// So much of a post is kept for the list of those that wait.
@@ -668,7 +673,11 @@ pub(crate) fn thread(talk: &Talk, branch: Option<&str>, there: &str, program: &s
     if thread.there != there {
         return None;
     }
-    let goes_on = branch.is_some() || (now - thread.ended < TALK_REST && thread.turns < TALK_TURNS);
+    let rests = now - thread.ended;
+    let goes_on = match branch {
+        Some(_) => rests < WORK_REST || thread.read < WORK_READ,
+        None => rests < TALK_REST && thread.turns < TALK_TURNS,
+    };
     (goes_on && !thread.id.is_empty() && thread.program == program).then(|| thread.clone())
 }
 

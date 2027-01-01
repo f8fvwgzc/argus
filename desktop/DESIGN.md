@@ -622,6 +622,7 @@ the close button of a dialog and of a sheet has a name for a screen reader, and 
 | `api/models.rs` | foundation | serde types for every endpoint (all fields `#[serde(default)]`, tolerant of missing keys) |
 | `api/projects.rs`, `api/board.rs`, `api/reviewer.rs`, `api/providers.rs`, `api/ask.rs` | foundation | serde types for the endpoints in sections 4, 8, 9 and 10 |
 | `api/schema.rs`, `api/profiles.rs` | projects UI | serde types for the endpoints in section 13 |
+| `api/local.rs` | providers | serde types and paths for the models on this computer (section 10) |
 | `api/chat.rs` | chats | serde types, bodies and paths for the endpoints in section 14 |
 | `api/team.rs` | team | serde types, bodies and paths for the endpoints in section 15; reads and writes a time of the contract (`unix_of`, `rfc3339`) |
 | `cli.rs` | foundation | finds the CLI (`~/.local/bin/argus`, then `~/.local/bin/lge`, then a path from settings) and runs subcommands with `--json` on the background executor |
@@ -664,6 +665,7 @@ the close button of a dialog and of a sheet has a name for a screen reader, and 
 | `ui/reviewer/mod.rs`, `data.rs`, `list.rs`, `start.rs`, `chat.rs`, `claims.rs`, `github.rs`, `settings.rs` | reviewer | section 9; `claims.rs` says which names were not found |
 | `ui/providers/mod.rs`, `data.rs`, `words.rs`, `picker.rs` | providers | section 10: the providers and every change to them (one entity, kept by `ReviewData`), their states and rules in words, and the button a model is chosen with |
 | `ui/providers/page.rs`, `connections.rs`, `models.rs`, `rules.rs` | providers | Settings > AI providers |
+| `ui/providers/here.rs` | providers | section 10, the card "Models on this computer": an entity of its own that asks every 10 seconds while the page is open, and faster while something happens |
 | `ui/sessions.rs`, `ui/drawer.rs` | tabs A | Sessions tab, background requests, before/after table, import, session sheet |
 | `ui/rules.rs`, `ui/savings.rs` | tabs B | Rules tab (modes, demotions), Savings tab (the proof, the tests, compact what-if); `rules.rs` has the mode buttons and the pending mode both use |
 | `ui/cache.rs`, `ui/folders.rs` | tabs C | Cache tab, Folders tab (add/re-index/remove, browse picker, graphs, prune) |
@@ -845,7 +847,7 @@ endpoint, twice (the chosen range and `1y`), and `status`.
     "share_of_cost": 0.05, "per_message": 5193.6, "text": "…"},
   "calculated": {"window_days": 30, "net": 364400, "share": 0.0194, "share_of_all": 0.0176},
   "calculated_today": {}},
- "compaction": {"limit": 150000, "state": "argus|config|waiting|off", "text": "…", "config_limit": null,
+ "compaction": {"limit": 150000, "now": 150000, "state": "argus|config|waiting|off", "text": "…", "config_limit": null,
    "config_source": "", "asked_at": 1766570000,
    "models": [{"id": "gpt-6.2-sol", "window": 500000, "own": null, "limit": 150000}]},
  "sessions": [{"withheld_reasoning": {"items": 3, "reasons": {"prefix_mismatch": 3}}}]}
@@ -854,7 +856,8 @@ endpoint, twice (the chosen range and `1y`), and `status`.
 Argus; the shares are 0 to 1, `null` without data. `working_map.trial.effects` has differences for each compaction, with
 the map minus without it: `find_calls`, `find_tokens`, `net_tokens` (the map's own counted) and `reasoning_tokens`.
 `thinking.share_of_cost` is calculated from the prices of tokens. `compact_limit` is 0 (Codex decides) or 100,000 to
-2,000,000. Verdicts and every `text` are the daemon's words, shown as they are.
+2,000,000. `compaction.now` is what Codex gets: higher than `limit`, the user's choice, for a day after a compaction that
+left much of a conversation; `text` says so. Verdicts and every `text` are the daemon's words, shown as they are.
 
 The app reads every field as optional and leaves out the row or card of one that is missing: a daemon before 0.5 has no
 `focus_line`, `thinking`, `compaction`, `compact_limit` and no metric `reasoning_per_message`. A session without
@@ -1944,6 +1947,48 @@ levels come from `codex debug models` (visible ones); Claude Code has no such li
 caller on this machine, like every start of a run.
 
 **The default is the user's.** `argus-router`'s guess of how hard a task is stays advice and changes nothing here.
+
+### Models on this computer
+
+Open-weight models that Codex uses through Argus (`docs/PROXY.md`, "Models on this computer"; code:
+`crates/argus-local`). Not a fifth provider: each is a model of `codex` with the id `local/<id>`. `GET
+providers/codex/models` and the models in `GET chat` have those that are set up, as long as the switch is on. No route
+ever chooses one that the user did not choose.
+
+| Endpoint | Body → answer |
+|---|---|
+| `GET local-models` | the card, below |
+| `GET local-models/found` | `{"files":[Found],"offers":[Offer]}`: looks into the folders of Docker, Hugging Face, Ollama, LM Studio and llama.cpp, and asks the servers on their usual ports. Takes up to a second |
+| `GET local-models/served?address=…` | `{"address","models":["…"]}`: what a model server of this computer has |
+| `POST local-models` | any of `on program idle_minutes disk_gb` → the card |
+| `POST local-models/add` | `{"file"}` or `{"address","served"}` → the card with `"added": id` |
+| `POST local-models/get` | `{"id"}` of an offer → the card; fetches it in the background. `POST local-models/get/stop` ends that |
+| `POST local-models/model/<id>` | any of `name window reply thinks`, or `{"remove":true}`, which deletes the file when Argus fetched it → the card |
+| `POST local-models/model/<id>/try` | asks the model one short question in the background → the card |
+| `POST local-models/stop` | ends the server → the card |
+
+```json
+card:  {"on":true,"program":{"set":"","path":"/abs/llama-blood-server"|null,"problem":"…"|null,"offer":{"id":"llama-blood","name","about","size":"1.6 MB"}|null},
+        "idle_minutes":10,"disk_gb":8,"memory_gb":"16",
+        "models":[{"id":"qwen3-4b","slug":"local/qwen3-4b","name","window":32768,"windows":[{"tokens":32768,"needs_gb":"8"}],"reply":4096,
+                   "thinks":true,"file":"/abs.gguf"|null,"own":true,"size_gb":"2.5","needs_gb":"8","trained":40960,"note":"…"|null,
+                   "address":"http://127.0.0.1:12434/engines/v1"|null,"served":"ai/qwen3"|null,"problem":"…"|null}],
+        "server":{"state":"off|starting|running|failed","text","model","pid","seconds"},
+        "last":{"model","ok":true,"text"}|null,"tried":{"id","state":"asking|ok|failed","text"}|null,
+        "getting":{"id","name","state":"loading|checking|done|failed","percent":40,"text"}|null,"settings_error":"…"|null}
+Found: {"from":"Docker","name","file"|"address","size_gb","needs_gb","window","added":id|null,
+        "add":{"file"}|{"address","served"}|null,"note":"…"|null}
+Offer: {"id":"qwen3-4b","name","about","size":"2.5 GB","needs_gb","window","problem":"…"|null,"here":false,"added":id|null}
+```
+Sizes are texts, ready to show. `add` is the body of the click on **Add**; without it `note` says what is missing. `here`: the
+file was fetched; `added`: the model that uses it, and then the app leaves the offer away. Every call is only for
+programs of this computer, the reading ones too. An engine before 0.10.2 answers 404, and the card stays away.
+
+**The card** (`ui/providers/here.rs`), from above: the switch with what it does in one sentence; while it is on, a row for
+llama.blood (Install with its size, or where it is and what it runs, with Stop), a row for each model (window, Try it, Remove;
+below it the answer of the last try, or the problem), the line to copy for Codex's terminal, "Installed on this
+computer" with Look again and Add, "Download one", and "Another one" with a field for a path or an address. What a click downloads
+stands on its button with its size, and the source in the row. A removal that deletes a file is asked about first.
 
 ## 11. One context and one memory for every model
 
