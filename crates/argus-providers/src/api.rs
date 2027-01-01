@@ -82,6 +82,21 @@ impl Providers {
         self.save(&mut kept, saved)
     }
 
+    /// The rules for the project `from` are for `to` now: its work went on there.
+    pub fn follow_project(&self, from: &str, to: &str) -> Result<()> {
+        let mut kept = lock(&self.kept);
+        let mut saved = kept.saved.clone();
+        let mine = saved
+            .rules
+            .iter_mut()
+            .filter(|rule| rule.project.as_deref() == Some(from));
+        let moved = mine.map(|rule| rule.project = Some(to.to_string())).count();
+        match moved {
+            0 => Ok(()),
+            _ => self.save(&mut kept, saved),
+        }
+    }
+
     /// Write the settings, then take them over.
     fn save(&self, kept: &mut Kept, saved: Saved) -> Result<()> {
         if let Some(damage) = kept.damage.as_ref().filter(|damage| damage.only_copy) {

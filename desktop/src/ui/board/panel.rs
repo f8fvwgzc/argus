@@ -388,13 +388,15 @@ impl IssueView {
     /// Status, service, branch, worktree and contexts.
     fn panel_facts(&self, issue: &Issue, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let left = |button: AnyElement| h_flex().child(button).into_any_element();
-        let (branch, worktree) = place::facts(issue, self.worktree_branch(issue, cx), &self.data, p, cx);
+        let of_worktree = self.worktree_branch(issue, cx);
+        let facts = place::facts(issue, of_worktree, &cx.entity(), &self.data, p, cx);
         let mut rows = vec![("Status", left(self.status_button(issue, p, cx)))];
         if let Some(service) = self.service_button(issue, cx) {
             rows.push(("Service", left(service)));
         }
-        rows.push(("Branch", branch));
-        rows.push(("Worktree", worktree));
+        rows.extend(facts.repository.map(|value| ("Repository", value)));
+        rows.push(("Branch", facts.branch));
+        rows.push(("Worktree", facts.worktree));
         rows.push(("Contexts", self.contexts(issue, p, cx)));
         v_flex()
             .w_full()

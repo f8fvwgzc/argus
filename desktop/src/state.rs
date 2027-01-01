@@ -622,6 +622,16 @@ impl Place {
         self.issue.as_ref().filter(|_| self.is_board())
     }
 
+    /// The issue `issue` is in the project `to` now and no longer in `from`. A place that shows
+    /// it goes with it: whether this one does.
+    fn follow(&mut self, issue: &str, from: &str, to: &SharedString) -> bool {
+        let shows = self.issue.as_deref() == Some(issue) && self.project.as_deref() == Some(from);
+        if shows {
+            (self.project, self.service) = (Some(to.clone()), None);
+        }
+        shows
+    }
+
     /// The reviews are the place.
     pub fn is_reviews(&self) -> bool {
         self.section == Section::Projects && self.part == ProjectPart::Reviews
@@ -1443,6 +1453,18 @@ impl AppState {
     /// Where [`AppState::go_forward`] leads; there is such a place after going back.
     pub fn forward_to(&self) -> Option<&Place> {
         self.forward.last()
+    }
+
+    /// The open issue is in the project `to` now and no longer in `from`: what is shown is that
+    /// project. No step to go back from, as the user went nowhere.
+    pub fn issue_went(&mut self, issue: &str, from: &str, to: &SharedString, cx: &mut Context<Self>) {
+        for place in self.back.iter_mut().chain(&mut self.forward) {
+            place.follow(issue, from, to);
+        }
+        if self.place.follow(issue, from, to) {
+            self.arrived(cx);
+        }
+        let _ = self.projects_kick.unbounded_send(());
     }
 
     /// The place before this one.
@@ -2576,6 +2598,26 @@ mod tests {
         assert_eq!(place.open_issue().map(|id| id.as_ref()), Some("i"));
         place.issue = None;
         assert_eq!(place.open_issue(), None);
+    }
+
+    #[test]
+    fn a_place_goes_with_the_issue_it_shows() {
+        let shows = |issue: &str, project: &str| {
+            at(|p| {
+                p.choose_project(Some(project.to_string().into()));
+                p.service = Some("api".into());
+                p.issue = Some(issue.to_string().into());
+            })
+        };
+        let mut it = shows("i", "old");
+        assert!(it.follow("i", "old", &"new".into()));
+        assert_eq!((it.project.as_deref(), it.service.as_deref()), (Some("new"), None));
+        // Another issue of that project, and one that is somewhere else already.
+        for mut other in [shows("j", "old"), shows("i", "third")] {
+            let before = other.clone();
+            assert!(!other.follow("i", "old", &"new".into()));
+            assert_eq!(other, before);
+        }
     }
 
     #[test]

@@ -44,6 +44,7 @@ mod rollout;
 mod series;
 pub mod services;
 mod sessions;
+pub mod setup;
 mod standing;
 mod stored;
 mod util;
@@ -398,6 +399,52 @@ impl Projects {
         snap.projects.iter().filter(|p| !p.missing).map(project_info).collect()
     }
 
+    /// The ids that folders of a listed project would have as projects of their own, each with
+    /// the id of the project they belong to: what was kept under one of them was kept before
+    /// the folder became a repository, or before it was one no more.
+    ///
+    /// What is kept moves for good by this, so only what is certain now is in it. Left out is a
+    /// folder that is not there (its disk may come back), a repository that git does not open
+    /// at the moment (it is listed as a plain folder meanwhile), one that lies around the whole
+    /// home, and a project that a person made: it has its own id, also while a repository
+    /// around it hides it.
+    pub fn formerly(&self, ctx: &Context) -> HashMap<String, String> {
+        let mut found = HashMap::new();
+        let Ok(stored) = ctx.stored.all() else {
+            return found;
+        };
+        let home = home_of(ctx);
+        let sessions = self.sessions(home);
+        let snap = self.snapshot(home, ctx, &sessions, SNAPSHOT_TTL);
+        let listed = snap.projects.iter().map(|p| p.id.as_str());
+        let made = stored.iter().filter(|s| s.made).map(|s| s.id.as_str());
+        let stays: HashSet<&str> = listed.chain(made).collect();
+        let own = std::env::home_dir();
+        let certain = |p: &Project| {
+            let root = Path::new(&p.root);
+            let opened = p.key_kind != "folder" || !setup::git_near(root);
+            !p.missing && opened && !own.as_deref().is_some_and(|own| setup::is_around(root, own))
+        };
+        let roots = snap.projects.iter().map(|p| (p.root.as_str(), p));
+        let folders = snap.by_folder.iter().map(|(f, i)| (f.as_str(), &snap.projects[*i]));
+        let all = roots.chain(folders);
+        for (folder, project) in all.filter(|(f, p)| Path::new(f).is_dir() && certain(p)) {
+            let real = util::canonical(Path::new(folder));
+            let keys = [
+                PathBuf::from(folder),
+                Path::new(folder).join(".git"),
+                real.join(".git"),
+                real,
+            ];
+            for id in keys.iter().map(|key| projects::id_of(&key.to_string_lossy())) {
+                if !stays.contains(id.as_str()) {
+                    found.insert(id, project.id.clone());
+                }
+            }
+        }
+        found
+    }
+
     /// Every session, read incrementally.
     fn sessions(&self, home: &Path) -> Vec<Session> {
         lock(&self.scan).refresh(home)
@@ -408,7 +455,7 @@ impl Projects {
     fn snapshot(&self, home: &Path, ctx: &Context, sessions: &[Session], ttl: Duration) -> Arc<Snapshot> {
         let mut slot = lock(&self.snapshot);
         if let Some(s) = slot.as_ref() {
-            let fresh = s.built.elapsed() < ttl;
+            let fresh = s.built.elapsed() < ttl && !s.plain.iter().any(|root| setup::git_near(root));
             let known = sessions
                 .iter()
                 .all(|x| x.summary.cwd.is_empty() || s.by_folder.contains_key(&x.summary.cwd));
@@ -425,7 +472,7 @@ impl Projects {
         });
         let resolve = |folder: &str| -> Resolved {
             if let Some((at, r)) = lock(&self.resolved).get(folder) {
-                if at.elapsed() < RESOLVE_TTL {
+                if at.elapsed() < RESOLVE_TTL && !is_over(folder, r) {
                     return r.clone();
                 }
             }
@@ -956,6 +1003,16 @@ fn rollups(snap: &Snapshot, sessions: &[Session], home: &Path, now: i64) -> Vec<
         };
     }
     rows
+}
+
+/// Whether what is remembered of `folder` is over: it was no repository and there is one now,
+/// or it was gone and is back.
+fn is_over(folder: &str, known: &Resolved) -> bool {
+    match known {
+        Resolved::Git(_) => false,
+        Resolved::Folder(_) => setup::git_near(Path::new(folder)),
+        Resolved::Missing => Path::new(folder).is_dir(),
+    }
 }
 
 fn project_info(p: &Project) -> ProjectInfo {

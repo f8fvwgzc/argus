@@ -316,3 +316,70 @@ fn a_record_of_a_kind_an_older_engine_does_not_know_is_not_in_its_way() {
         .data
         .contains("\"made\":true"));
 }
+
+/// An Argus before 0.10.1 lost sight of the issues of a folder that became a repository: the
+/// project was listed under another id from then on. Making the project again brings them home.
+#[test]
+fn the_issues_of_a_folder_come_home_when_it_became_a_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let (data, root) = (base.join("data"), base.join("work/shop"));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("notes.md"), "one\n").unwrap();
+    let mut cfg = Config::new(data.clone());
+    cfg.port = 0;
+    cfg.codex_home = Some(base.join("no-codex"));
+    let daemon = || Daemon::open(cfg.clone()).unwrap();
+    let project = |served: &Served| {
+        let (status, made) = served.post("projects", &[JSON], &json!({ "root": root }));
+        assert_eq!(status, 200, "{made}");
+        made["project"]["id"].as_str().unwrap().to_string()
+    };
+    let (before, issue) = {
+        let served = serve(daemon());
+        let id = project(&served);
+        let new = json!({ "project_id": id, "title": "Connect the repository" });
+        let (status, issue) = served.post("board/issues", &[JSON], &new);
+        assert_eq!(status, 200, "{issue}");
+        let new = json!({ "project_id": id, "title": "Rules" });
+        assert_eq!(served.post("board/contexts", &[JSON], &new).0, 200);
+        (id, issue["id"].as_str().unwrap().to_string())
+    };
+    // Such an Argus had no record of a project that was only known from a session.
+    {
+        let store = Store::open(&data.join("usage.lbug")).unwrap();
+        store.delete_record("project", &before).unwrap();
+    }
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=a",
+            "-c",
+            "user.email=a@b.example",
+            "commit",
+            "-qm",
+            "First",
+        ],
+    ] {
+        let mut git = std::process::Command::new("git");
+        assert!(git.arg("-C").arg(&root).args(args).status().unwrap().success());
+    }
+    let served = serve(daemon());
+    let place = served.get(&format!("board/issues/{issue}/place"));
+    assert_eq!(place["state"], "gone", "{place}");
+    let now = project(&served);
+    assert_ne!(now, before);
+    let board = served.get(&format!("board?project={now}"));
+    assert_eq!(
+        json!([board["issues"][0]["id"], board["issues"][0]["number"]]),
+        json!([issue, 1])
+    );
+    assert_eq!(board["contexts"][0]["title"], "Rules", "{board}");
+    let place = served.get(&format!("board/issues/{issue}/place"));
+    assert_eq!(
+        json!([place["state"], place["on"], place["branch"], place["from"]]),
+        json!(["ready", "main", "argus/1-connect-the-repository", "main"])
+    );
+}

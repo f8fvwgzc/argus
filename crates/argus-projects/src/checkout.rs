@@ -2,6 +2,7 @@
 //! the two adds a branch and a checkout outside the repository's folder, and never
 //! touches an existing one.
 
+use crate::git;
 use crate::git::{parse_worktrees, path_with_lfs};
 use crate::place::{left_behind, Place};
 use crate::ProjectInfo;
@@ -154,6 +155,9 @@ pub fn worktree_of(project: &ProjectInfo, data_dir: &Path, path: &str) -> Result
         .ok_or_else(|| anyhow!("there is no folder {path}, choose another worktree or clear it"))?;
     let known = |w: &&PathBuf| w.canonicalize().is_ok_and(|w| w == real);
     if let Some(found) = project.worktrees.iter().find(known) {
+        if checkout(&real).is_none() && !reconnect(&project.root, &[&real]) {
+            bail!("git does not open {path} any more, take a new worktree for this issue");
+        }
         return Ok(found.clone());
     }
     let ours = worktrees_dir(data_dir)
@@ -167,6 +171,20 @@ pub fn worktree_of(project: &ProjectInfo, data_dir: &Path, path: &str) -> Result
         }
     }
     bail!("{path} is not a worktree of {}", project.name)
+}
+
+/// Connect the folders `worktrees` with the repository at `root` again, whose folder got another
+/// name or place: each has a note of where the repository was. Git leaves one alone that
+/// belongs to another repository. Whether all of them are worktrees that git opens now.
+pub fn reconnect(root: &Path, worktrees: &[&Path]) -> bool {
+    let paths: Vec<String> = worktrees.iter().map(|w| w.to_string_lossy().into_owned()).collect();
+    let args = ["worktree", "repair"]
+        .into_iter()
+        .chain(paths.iter().map(String::as_str));
+    _ = git::run(root, &args.collect::<Vec<_>>());
+    let repo = checkout(root).map(|(common, _)| common);
+    let of_it = |w: &&Path| checkout(w).is_some_and(|(common, _)| Some(common) == repo);
+    worktrees.iter().all(of_it)
 }
 
 /// Where `folder` belongs, when it is a worktree of `project` that Argus made: one below the
@@ -290,6 +308,44 @@ pub fn add_worktree(project: &ProjectInfo, data_dir: &Path, front: &str, title: 
     add_again(|| add_new(project, data_dir, front, title, branch))
 }
 
+/// The names a worktree and its branch can get, the wished one first.
+fn names_for(front: &str, title: &str) -> impl Iterator<Item = String> {
+    let name = match slug(title) {
+        s if s.is_empty() => front.to_string(),
+        s => format!("{front}-{s}"),
+    };
+    std::iter::once(name.clone()).chain((2..=NAMES).map(move |n| format!("{name}-{n}")))
+}
+
+fn is_branch(root: &Path, branch: &str) -> bool {
+    let named = format!("refs/heads/{branch}");
+    look(root, &["show-ref", "--verify", "--quiet", &named]).is_some()
+}
+
+/// The branch that [`add_worktree`] would make now, and the name of the one it would start
+/// from ("" when no branch is checked out). Nothing is made, so both can be others by then.
+pub fn next_worktree(
+    project: &ProjectInfo,
+    data_dir: &Path,
+    front: &str,
+    title: &str,
+    branch: &str,
+) -> Result<(String, String)> {
+    let root = &project.root;
+    start_point(project, branch)?;
+    let parent = worktrees_dir(data_dir).join(folder_name(&project.name));
+    let is_free = |next: &String| !is_branch(root, &format!("argus/{next}")) && !parent.join(next).exists();
+    let next = names_for(front, title).find(is_free);
+    let next = next.ok_or_else(|| anyhow!("no free name for a branch for \"{title}\", delete old ones"))?;
+    let here = || crate::git::text(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    let from = match (&project.default_branch, branch) {
+        (Some((name, _)), "") => name.clone(),
+        (None, "") => here().unwrap_or_default().trim().to_string(),
+        (_, branch) => branch.to_string(),
+    };
+    Ok((format!("argus/{next}"), from))
+}
+
 fn add_new(project: &ProjectInfo, data_dir: &Path, front: &str, title: &str, branch: &str) -> Result<Made> {
     let root = &project.root;
     let from = branch;
@@ -299,17 +355,13 @@ fn add_new(project: &ProjectInfo, data_dir: &Path, front: &str, title: &str, bra
     let parent = std::fs::create_dir_all(&parent)
         .and_then(|()| parent.canonicalize())
         .with_context(|| format!("cannot make the folder {}", parent.display()))?;
-    let name = match slug(title) {
-        s if s.is_empty() => front.to_string(),
-        s => format!("{front}-{s}"),
-    };
-    let mut names = std::iter::once(name.clone()).chain((2..=NAMES).map(|n| format!("{name}-{n}")));
+    let mut names = names_for(front, title);
     let (path, branch) = loop {
-        let next = names.next();
-        let next = next.ok_or_else(|| anyhow!("no free name for a branch argus/{name}, delete old ones"))?;
-        let (path, branch) = (parent.join(&next), format!("argus/{next}"));
-        let taken = format!("refs/heads/{branch}");
-        if look(root, &["show-ref", "--verify", "--quiet", &taken]).is_some() {
+        let (path, branch) = match names.next() {
+            Some(next) => (parent.join(&next), format!("argus/{next}")),
+            None => bail!("no free name for a branch for \"{title}\", delete old ones"),
+        };
+        if is_branch(root, &branch) {
             continue;
         }
         // Whoever makes the folder has the name: two can ask for one at the same time.

@@ -268,6 +268,45 @@ wire! {
     }
 }
 
+wire! {
+    /// `GET board/issues/<id>/place`: where the work on an issue will be done, as its folder is
+    /// now. An engine before 0.10.1 does not know the call.
+    pub struct WorkPlace {
+        /// `"ready"`: a repository with commits; `"empty"`: one without; `"folder"`: outside git;
+        /// `"gone"`: the folder is not there, or its project; `"shut"`: git does not open it.
+        pub state: String,
+        pub root: Option<String>,
+        /// The branch that is checked out.
+        pub on: String,
+        /// What git says, or why no repository can be made here.
+        pub why: String,
+        /// The repositories in a folder outside git.
+        pub inside: Vec<InnerRepository>,
+        /// The name of the one that the work takes by itself.
+        pub takes: String,
+        /// One click makes the folder a repository, or its first commit.
+        pub set_up: bool,
+        /// The branch the work will make, and what it starts from.
+        pub branch: String,
+        pub from: String,
+    }
+
+    /// One of `inside`.
+    pub struct InnerRepository {
+        pub name: String,
+        pub root: String,
+        pub on: String,
+    }
+
+    /// `POST board/issues/<id>/place`: the issue, maybe in another project, and what was done.
+    pub struct Placed {
+        pub issue: Issue,
+        pub text: String,
+        /// How many files a first commit does not have, such as one with keys: `text` names them.
+        pub left_out: usize,
+    }
+}
+
 impl BoardResponse {
     /// The columns of the answer; the default six from an engine that sends none.
     pub fn columns(&self) -> Vec<Column> {
@@ -480,6 +519,21 @@ pub fn columns_path(project: &str) -> String {
 pub fn after_path(id: &str, remote: bool) -> String {
     let path = format!("{}/after", issue_path(id));
     if remote { path + "?remote=1" } else { path }
+}
+
+/// `board/issues/<id>/place`: read, or set with [`init_body`] and [`use_body`].
+pub fn place_path(id: &str) -> String {
+    format!("{}/place", issue_path(id))
+}
+
+/// Makes the folder of the issue's project a git repository with a first commit.
+pub fn init_body() -> Value {
+    json!({ "do": "init" })
+}
+
+/// Takes another folder for the issue.
+pub fn use_body(root: &str) -> Value {
+    json!({ "do": "use", "root": root })
 }
 
 /// `board` (every project; the app filters, so switching boards needs no request).

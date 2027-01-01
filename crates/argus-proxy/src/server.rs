@@ -5892,7 +5892,7 @@ impl Daemon {
                 local,
             }),
             (method, path) if argus_projects::Projects::changes(method.as_str(), path) => {
-                self.with_projects(|projects, ctx| {
+                let changed = self.with_projects(|projects, ctx| {
                     projects.change(
                         ctx,
                         &argus_projects::Call {
@@ -5903,7 +5903,11 @@ impl Daemon {
                             local,
                         },
                     )
-                })
+                });
+                if changed.is_ok() && (method.as_str(), path) == ("POST", "projects") {
+                    self.gather_issues();
+                }
+                changed
             }
             (method, path) if argus_board::Board::handles(path) => {
                 let host: Arc<dyn argus_board::Host> = self.clone();
@@ -6115,6 +6119,18 @@ impl Daemon {
             mate.or_else(|| self.board.works_in(dir).then(|| "a run of the Board".to_string()))
         };
         self.with_projects(|projects, ctx| projects.act(ctx, call, &busy))
+    }
+
+    /// Bring home the issues and contexts that were noted for a folder before it was listed as
+    /// another project, as it is when it becomes a repository. Nobody waits for more than that:
+    /// what fails is said in the log and tried again at the next start.
+    fn gather_issues(&self) {
+        let formerly = self.with_projects(|projects, ctx| projects.formerly(ctx));
+        match self.board.gather(self, &formerly) {
+            Ok(0) => {}
+            Ok(n) => eprintln!("argus: {n} issues are with the project of their folder again"),
+            Err(e) => eprintln!("argus: the issues of former projects were not looked at: {e:#}"),
+        }
     }
 
     /// Run `f` with the projects and what they need of this daemon.
@@ -6555,6 +6571,30 @@ impl argus_board::Host for Daemon {
         self.with_projects(|projects, ctx| projects.infos(ctx))
     }
 
+    fn keep_project(&self, id: &str) {
+        if let Err(e) = self.with_projects(|projects, ctx| projects.keep(ctx, id)) {
+            eprintln!("argus: the project {id} could not be kept as it is: {e:#}");
+        }
+    }
+
+    fn project_name_given(&self, id: &str) -> String {
+        self.with_projects(|projects, ctx| projects.name_given(ctx, id))
+    }
+
+    fn project_over(&self, root: &Path, name: &str) -> Result<argus_projects::ProjectInfo> {
+        self.with_projects(|projects, ctx| projects.over(ctx, root, name))
+    }
+
+    fn retire_project(&self, id: &str) {
+        if let Err(e) = self.with_projects(|projects, ctx| projects.retire(ctx, id)) {
+            eprintln!("argus: the project {id} is still stored: {e:#}");
+        }
+    }
+
+    fn look_again(&self) {
+        self.with_projects(|projects, _| projects.look_again());
+    }
+
     fn data_dir(&self) -> PathBuf {
         self.cfg.data_dir.clone()
     }
@@ -6795,6 +6835,11 @@ pub fn run(daemon: Arc<Daemon>, server: tiny_http::Server) {
                 }
             }
         });
+    }
+    // Issues that an older Argus lost sight of when their folder became a repository.
+    {
+        let daemon = daemon.clone();
+        std::thread::spawn(move || daemon.gather_issues());
     }
     // Only the user's shell may know where Codex is, and it can take seconds to say so: it is
     // asked before somebody looks.

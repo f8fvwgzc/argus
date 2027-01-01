@@ -18,7 +18,7 @@ mod share;
 mod unasked;
 
 pub use asked::{answer, Asked, Said};
-pub use episodes::{episode_lines, forget_episodes, related_episodes, remember_episode, Episode};
+pub use episodes::{episode_lines, forget_episodes, move_episodes, related_episodes, remember_episode, Episode};
 pub use history::{commit_key, ingest_commits, ingest_repo_history, Commit, HISTORY_DEPTH, MASS_FILES};
 pub use pages::{
     export_pages, refresh_pages, search_pages, snippet, to_markdown, PageHit, MEMORY_PAGE_KIND, SEEDED, SNIPPET_CHARS,

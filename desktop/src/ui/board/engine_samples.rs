@@ -18,6 +18,11 @@
 //! continued, failed in its third, continued, and the engine was ended and started again while
 //! the fourth ran.
 //!
+//! Those of 0.10.1 (`place-*`) say where the work on an issue will be done. Four projects were
+//! made: over a folder without a repository, one with two repositories in it, a repository, and
+//! a folder that was deleted then. The first one was made a repository, the issue of the second
+//! one got one of the two, and the third one refused to be made a repository once more.
+//!
 //! Every type of the wire is tolerant (see [`crate::api::models`]), so "it parses" says little: a key the
 //! type does not know is dropped without a word, and a value of another shape becomes the
 //! default. [`lost`] is the check that says more: what was read is written again and compared
@@ -30,13 +35,14 @@ use serde_json::Value;
 use super::card;
 use super::conversation::{QueueLine, is_plan_page, queue_line};
 use super::data::{cards, shown_in};
+use super::ground;
 use super::marks::{self, Kind};
 use super::panel::{chip_label, chip_state};
 use super::plan::{self, Chosen, Mark};
 use super::stages::{Stage, stage};
 use crate::api::board::{
-    self, After, AfterChanges, BoardContext, BoardResponse, ColumnsResponse, Issue, IssueDetail, KINDS, Refine,
-    default_columns,
+    self, After, AfterChanges, BoardContext, BoardResponse, ColumnsResponse, Issue, IssueDetail, KINDS, Placed, Refine,
+    WorkPlace, default_columns,
 };
 use crate::api::models::{ErrorBody, Health, from_value};
 use crate::api::projects::{Project, ProjectAnswer, ProjectDetail, ProjectRemoved, ProjectsResponse};
@@ -126,6 +132,13 @@ fn nothing_of_this_machine_is_in_the_samples() {
         sample!("after-planned"),
         sample!("after-worktree"),
         sample!("after-unknown"),
+        sample!("place-folder"),
+        sample!("place-several"),
+        sample!("place-ready"),
+        sample!("place-gone"),
+        sample!("place-made"),
+        sample!("place-moved"),
+        sample!("place-refused"),
     ];
     for text in all {
         for word in ["/private", "/tmp", "/Users", "/home/", "127.0.0.1", "localhost"] {
@@ -373,6 +386,45 @@ fn after_the_run_nothing_is_known_of_an_issue_without_a_worktree() {
     // An issue that is not there is refused with 400 and these words.
     let unknown: ErrorBody = read("after-unknown", sample!("after-unknown"));
     assert!(unknown.error.starts_with("no such issue: "), "{}", unknown.error);
+}
+
+#[test]
+fn the_page_says_what_the_folder_of_an_issue_is_missing() {
+    let folder: WorkPlace = read("place-folder", sample!("place-folder"));
+    let several: WorkPlace = read("place-several", sample!("place-several"));
+    let gone: WorkPlace = read("place-gone", sample!("place-gone"));
+    let card = |place: &WorkPlace| ground::needs(place).expect("a card");
+    assert_eq!(card(&folder).title, "This project has no git repository yet");
+    assert_eq!(card(&folder).set_up, Some("Make this folder a repository"));
+    assert_eq!(card(&several).title, "Which repository is this issue for?");
+    assert_eq!(card(&several).set_up, None);
+    let inside: Vec<String> = card(&several).inside.into_iter().map(|one| one.name).collect();
+    assert_eq!(inside, ["api", "web"]);
+    assert_eq!(card(&gone).title, "The folder of this project is gone");
+    assert!(card(&gone).text.contains("/work/moved"), "{}", card(&gone).text);
+
+    let ready: WorkPlace = read("place-ready", sample!("place-ready"));
+    assert!(ground::needs(&ready).is_none());
+    let names = [ready.on.as_str(), ready.branch.as_str(), ready.from.as_str()];
+    assert_eq!(names, ["main", "argus/1-show-the-total", "main"]);
+
+    let made: Placed = read("place-made", sample!("place-made"));
+    assert!(
+        made.text.starts_with("Notes is a git repository now, with 2 files"),
+        "{}",
+        made.text
+    );
+    // The file with the password: the message stays until it is read.
+    assert!(
+        made.left_out == 1 && made.text.contains("Left out: .env"),
+        "{}",
+        made.text
+    );
+    let moved: Placed = read("place-moved", sample!("place-moved"));
+    assert_eq!((moved.issue.title.as_str(), moved.left_out), ("Two services", 0));
+    assert_eq!(moved.text, "This issue is in api now.");
+    let refused: ErrorBody = read("place-refused", sample!("place-refused"));
+    assert_eq!(refused.error, "shop is a git repository with commits already");
 }
 
 #[test]

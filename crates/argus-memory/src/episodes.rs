@@ -84,6 +84,21 @@ pub fn forget_episodes(store: &dyn GraphStore, project_id: &str, of: &str) -> Re
     Ok(())
 }
 
+/// Give what was done for the issues or reviews `of` to the project `to`, where they are now.
+pub fn move_episodes(store: &dyn GraphStore, from: &str, to: &str, of: &HashSet<&str>) -> Result<()> {
+    for record in store.list_records(KIND, from, i64::MIN)? {
+        let Ok(mut episode) = serde_json::from_str::<Episode>(&record.data) else {
+            continue;
+        };
+        if of.contains(episode.of.as_str()) {
+            episode.project_id = to.to_string();
+            remember_episode(store, &episode)?;
+            store.delete_record(KIND, &record.id)?;
+        }
+    }
+    Ok(())
+}
+
 /// The episodes of a project that have something in common with new work, best
 /// first, the newest first among equals: 3 for a shared file, 2 for a shared
 /// context, 1 for a shared word that few episodes have. Those of `skip`, the

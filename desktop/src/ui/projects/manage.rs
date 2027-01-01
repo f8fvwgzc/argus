@@ -36,7 +36,7 @@ use crate::ui::{icons, parts};
 
 /// What the sheet for a new project says about folders.
 pub const NEW_NOTE: &str = "A git repository is one project, also with many services. A plain folder becomes a project \
-                            of its own. Argus writes nothing into the folder.";
+                            of its own. Argus writes nothing into the folder unless you ask it to.";
 /// What the question before a removal says.
 pub const REMOVE_NOTE: &str = "The folder, its issues and its chats stay. A project that Codex worked in stays listed.";
 

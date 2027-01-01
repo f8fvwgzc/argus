@@ -525,8 +525,10 @@ optional. Then press **Make project**. Its board opens.
 - A git repository is one project, also with many services.
 - A folder inside a repository gives the project of that repository, and a message says so.
 - A plain folder becomes a project of its own. It has a board, chats and sessions; Worktrees, Branches
-  and Changes say "Not a git repository", and work on an issue needs a git repository.
-- Argus writes nothing into the folder, and making a project indexes nothing.
+  and Changes say "Not a git repository". Issues, contexts and plans work without a repository. Only
+  the work on an issue needs one, and the page of the issue helps you to it:
+  [When there is no repository yet](#when-there-is-no-repository-yet).
+- Argus writes nothing into the folder unless you ask it to, and making a project indexes nothing.
 
 When the engine refuses a folder or a name, its words stand under the field and what you typed stays.
 
@@ -1022,6 +1024,39 @@ which is not a task of the list: the model gets the whole plan, and Argus sends 
 after it. When Codex ticks tasks of the plan in that run, they are ticked in the list, and the
 line over the message box follows.
 
+#### When there is no repository yet
+
+The card **What Codex gets** says where the work will be done, as the folder is now:
+
+- **Repository**: its folder and the branch it is on.
+- **Branch**: the name of the branch that the work will make, and the branch it starts from.
+
+Argus looks at the folder every few seconds while the page is open. So a repository that you set up
+in Terminal (`git init` and a commit, or a clone into the folder) shows up by itself, and a message
+says "Found the repository …". The project stays the same one, with its issues and contexts.
+
+- **The project's folder holds one repository.** The work takes it by itself. The issues and contexts
+  of the project go to the project of that repository with the first **Start**.
+- **It holds several.** A card over the message line lists them. Press **Use** beside the one this issue
+  is for. Only this issue goes to its project, also with **Another repository**. An issue with a service
+  in one of them needs no click.
+- **It holds none.** The card has two ways. **Make this folder a repository** runs `git init` and makes a
+  first commit of the files. It leaves out files that look like keys or passwords, and folders that tools
+  make again, such as `node_modules`. The message names the files and stays until you close it. None of
+  your git hooks runs. **Choose a repository** lists the repositories Argus knows, and **Another
+  folder…** opens every other one. All issues and contexts of the project go to the project of that
+  folder.
+- **A repository without a commit.** **Make the first commit** does it in the same way.
+- **The folder is gone**, because it was moved or has another name. Choose where it is now. All issues
+  go there, and those whose work has started go on in their worktrees.
+
+Your home folder, and its folders such as Documents, Downloads and Desktop, are not searched and not made
+a repository: choose the folder of the code there.
+
+What is only on GitHub has to be cloned first. Argus does not do that. **Make plan** and **Ask** work in
+all these cases. The buttons that start work are off until there is a repository. To take another
+repository for an issue whose work has not started, open the menu beside **Repository**.
+
 **A plan that is written after the work has started.** **Make plan** in the message box writes a
 new plan with new tasks, and the list of the old plan ends with it. The page stays the
 conversation. The line over the message box then says "The plan is not approved" and names the
@@ -1149,7 +1184,8 @@ conversations are kept in the daemon's database in `~/.argus`.
 - It starts no work before you press **Approve and start** (or **Start**). No key does it.
 - It never deletes a folder, a worktree or a branch. Deleting an issue leaves its worktree and its
   branch. **Remove from Argus** leaves the folder, its issues and its chats.
-- It writes nothing into a folder that you make a project of.
+- It writes nothing into a folder that you make a project of. Only your click on **Make this folder a
+  repository** or **Make the first commit** does, on the page of an issue.
 - The statuses you set in Settings → Board are sent when you press **Save**, not before.
 - It looks for a pull request on GitHub, with your `gh` and reading only, when you open the page of
   an issue that has a worktree (at most once in five minutes for each issue, and once more when you

@@ -28,7 +28,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{Disableable as _, Sizable as _, h_flex, v_flex};
 
 use super::issue::{IssueView, cannot_start};
-use crate::api::board::{Issue, Routes};
+use crate::api::board::{Issue, Routes, WorkPlace};
 use crate::theme::{self, Palette};
 use crate::ui::chat::{busy_dots, column};
 use crate::ui::projects::style;
@@ -211,8 +211,9 @@ pub(super) const SAVE_FIRST: &str = "Save or discard the change in the open task
 /// Why the plan cannot be approved now; `None` when "Approve and start" works. `unsaved`: the
 /// open sheet of a task holds a change that is not saved (`TaskSheet::holds_unsaved`): the
 /// approval would send the task as it is saved, and what was typed would not go with it.
-pub(super) fn cannot_approve(issue: &Issue, unsaved: bool) -> Option<String> {
-    if let Some(why) = cannot_start(issue) {
+/// `place`: see [`cannot_start`].
+pub(super) fn cannot_approve(issue: &Issue, place: Option<&WorkPlace>, unsaved: bool) -> Option<String> {
+    if let Some(why) = cannot_start(issue, place) {
         return Some(why);
     }
     if unsaved {
@@ -303,12 +304,18 @@ fn may_change(issue: &Issue, for_work: bool) -> String {
 }
 
 impl IssueView {
+    /// Where the work on an issue will be done, as far as it is known.
+    fn work_place<'a>(&self, issue: &Issue, cx: &'a Context<Self>) -> Option<&'a WorkPlace> {
+        self.data.read(cx).work_place(issue)
+    }
+
     /// Starts a run with what is in the message box.
     pub(super) fn send(&mut self, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(issue) = self.issue(cx).cloned() else { return };
         let message = composer::text(&self.message, cx);
         let route = issue.routes.of(mode);
-        if issue.is_running() || route.error.is_some() || (mode == "discuss" && message.is_empty()) {
+        let blocked = mode == "work" && cannot_start(&issue, self.work_place(&issue, cx)).is_some();
+        if blocked || issue.is_running() || route.error.is_some() || (mode == "discuss" && message.is_empty()) {
             return;
         }
         self.leave(cx);
@@ -326,7 +333,7 @@ impl IssueView {
     /// Goes on with a queue that was stopped or failed: the next chosen task that is not done.
     fn continue_queue(&mut self, cx: &mut Context<Self>) {
         let Some(issue) = self.issue(cx).cloned() else { return };
-        if cannot_start(&issue).is_some() {
+        if cannot_start(&issue, self.work_place(&issue, cx)).is_some() {
             return;
         }
         self.data.update(cx, |data, cx| data.continue_queue(&issue.id, cx));
@@ -341,7 +348,8 @@ impl IssueView {
         let Some(issue) = self.issue(cx).cloned() else { return };
         let unsaved = self.sheet.read(cx).holds_unsaved(&issue.id, cx);
         let line = queue_line(&issue, self.started_here(&issue));
-        if !matches!(line, Some(QueueLine::NotApproved { .. })) || cannot_approve(&issue, unsaved).is_some() {
+        let blocked = cannot_approve(&issue, self.work_place(&issue, cx), unsaved);
+        if !matches!(line, Some(QueueLine::NotApproved { .. })) || blocked.is_some() {
             return;
         }
         self.leave(cx);
@@ -356,7 +364,7 @@ impl IssueView {
     pub(super) fn approve(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(issue) = self.issue(cx).cloned() else { return };
         let unsaved = self.sheet.read(cx).holds_unsaved(&issue.id, cx);
-        if cannot_approve(&issue, unsaved).is_some() {
+        if cannot_approve(&issue, self.work_place(&issue, cx), unsaved).is_some() {
             return;
         }
         let message = composer::text(&self.message, cx);
@@ -375,6 +383,8 @@ impl IssueView {
     pub(super) fn action_bar(&self, issue: &Issue, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let running = issue.is_running();
         let offer = offer(issue);
+        // What this card says needs no line in the bar.
+        let ground = self.ground_card(issue, p, cx);
         let plan_off = running || issue.routes.plan.error.is_some();
         let plan_why = Auto::of(&[("Make plan", &issue.routes.plan)]).why.join("\n");
         let plan = |primary: bool| {
@@ -392,9 +402,10 @@ impl IssueView {
                 .into_any_element()
         };
         // Why the main button is off, said in the bar: a button that is off shows no tip.
+        let place = self.work_place(issue, cx);
         let blocked_work = match offer {
-            Offer::Approve => cannot_approve(issue, self.sheet.read(cx).holds_unsaved(&issue.id, cx)),
-            _ => cannot_start(issue),
+            Offer::Approve => cannot_approve(issue, place, self.sheet.read(cx).holds_unsaved(&issue.id, cx)),
+            _ => cannot_start(issue, place),
         };
         let work_why = match &blocked_work {
             Some(why) => why.clone(),
@@ -421,7 +432,7 @@ impl IssueView {
             Offer::Start => vec![plan(false), work("issue-start", "Start", calls)],
             Offer::Approve => vec![plan(false), work("issue-approve", "Approve and start", calls)],
         };
-        let said = match (offer, blocked_work.as_ref().filter(|_| !running)) {
+        let said = match (offer, blocked_work.as_ref().filter(|_| !running && ground.is_none())) {
             (Offer::MakePlan, _) => None,
             (_, why) => why.cloned(),
         };
@@ -439,6 +450,7 @@ impl IssueView {
             .w_full()
             .py(theme::MD)
             .gap(theme::SM)
+            .children(ground)
             .children(nothing.map(|why| blocked("issue-providers", why, &self.state, p)))
             .children(said.map(|why| div().w_full().text_size(theme::CAPTION).text_color(p.dim).child(why)))
             .child(
@@ -532,7 +544,7 @@ impl IssueView {
         };
         let go_on = |next: Option<usize>, cx: &mut Context<Self>| {
             let blocked = match next {
-                Some(_) => cannot_start(issue),
+                Some(_) => cannot_start(issue, self.work_place(issue, cx)),
                 None => Some("No task is left: every task is done or left out.".to_string()),
             };
             let what = match &blocked {
@@ -597,7 +609,7 @@ impl IssueView {
             // place: a button that is off shows no tip.
             QueueLine::NotApproved { number, title } => {
                 let unsaved = self.sheet.read(cx).holds_unsaved(&issue.id, cx);
-                let blocked = cannot_approve(issue, unsaved);
+                let blocked = cannot_approve(issue, self.work_place(issue, cx), unsaved);
                 let task = format!("Task {number}: {title}");
                 let says = match &blocked {
                     Some(why) => div()
@@ -704,6 +716,10 @@ impl IssueView {
         let foot = v_flex()
             .flex_1()
             .min_w_0()
+            .children(
+                self.ground_card(issue, p, cx)
+                    .map(|card| column(div().pb(theme::SM).child(card))),
+            )
             .children(self.status(issue, p, cx))
             .children(nothing.map(|why| {
                 column(
@@ -774,16 +790,16 @@ mod tests {
         issue.tasks = vec![task(true, false), task(false, false), task(false, true)];
         assert_eq!(offer(&issue), Offer::Approve);
         assert_eq!(enter_before_approval(&issue), None, "no key starts the work");
-        assert_eq!(cannot_approve(&issue, false), None, "one task is chosen");
+        assert_eq!(cannot_approve(&issue, None, false), None, "one task is chosen");
 
         issue.tasks[1].skip = true;
         assert_eq!(
-            cannot_approve(&issue, false).as_deref(),
+            cannot_approve(&issue, None, false).as_deref(),
             Some("No task is chosen. Tick the tasks the model should do.")
         );
         issue.tasks = vec![task(true, false), task(true, true)];
         assert_eq!(
-            cannot_approve(&issue, false).as_deref(),
+            cannot_approve(&issue, None, false).as_deref(),
             Some("Every task is done. Take the mark off a task to run it again.")
         );
 
@@ -791,13 +807,13 @@ mod tests {
         issue.tasks = vec![task(false, false)];
         issue.routes.work.error = Some("Codex is not signed in. Run `codex login` in Terminal.".into());
         assert_eq!(
-            cannot_approve(&issue, false).as_deref(),
+            cannot_approve(&issue, None, false).as_deref(),
             Some("Codex is not signed in. Run codex login in Terminal.")
         );
         issue.routes.work.error = None;
         issue.run.state = "running".into();
         assert_eq!(
-            cannot_approve(&issue, false).as_deref(),
+            cannot_approve(&issue, None, false).as_deref(),
             Some("It is answering. Wait for the answer, or stop it.")
         );
     }
@@ -808,20 +824,20 @@ mod tests {
             tasks: vec![task(false, false), task(false, false)],
             ..Default::default()
         };
-        assert_eq!(cannot_approve(&issue, false), None);
+        assert_eq!(cannot_approve(&issue, None, false), None);
         // The open sheet holds typed words that are not saved: the approval would send the
         // task without them. The button is off, and the bar and its tip say what to do.
         assert_eq!(
-            cannot_approve(&issue, true).as_deref(),
+            cannot_approve(&issue, None, true).as_deref(),
             Some("Save or discard the change in the open task first.")
         );
         // It is said before "no task is chosen": the change may be what the user came for.
         issue.tasks = vec![task(false, true)];
-        assert_eq!(cannot_approve(&issue, true).as_deref(), Some(SAVE_FIRST));
+        assert_eq!(cannot_approve(&issue, None, true).as_deref(), Some(SAVE_FIRST));
         // What stops every start is said first, and saving does not help against it.
         issue.run.state = "running".into();
         assert_eq!(
-            cannot_approve(&issue, true).as_deref(),
+            cannot_approve(&issue, None, true).as_deref(),
             Some("It is answering. Wait for the answer, or stop it.")
         );
     }
@@ -1084,11 +1100,11 @@ mod tests {
             "the first task that is chosen and not done"
         );
         // The button is off for the reasons of the plan page, and works otherwise.
-        assert_eq!(cannot_approve(&issue, false), None);
-        assert_eq!(cannot_approve(&issue, true).as_deref(), Some(SAVE_FIRST));
+        assert_eq!(cannot_approve(&issue, None, false), None);
+        assert_eq!(cannot_approve(&issue, None, true).as_deref(), Some(SAVE_FIRST));
         issue.routes.work.error = Some("Codex is not signed in. Run `codex login` in Terminal.".into());
         assert_eq!(queue_line(&issue, false), waits, "the line stays and says why");
-        assert!(cannot_approve(&issue, false).is_some());
+        assert!(cannot_approve(&issue, None, false).is_some());
         issue.routes.work.error = None;
 
         // A run goes on: the line of that run. No line when it was the approval, a moment ago,

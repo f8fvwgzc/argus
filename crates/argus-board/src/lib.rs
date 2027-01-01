@@ -27,6 +27,7 @@ mod cli;
 mod codex;
 mod events;
 mod follow;
+mod ground;
 mod job;
 mod model;
 mod own;
@@ -62,6 +63,7 @@ use route::Names;
 use rows::{new_id, Rows};
 use run::{Runs, Shown};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use talk::Talks;
@@ -93,6 +95,23 @@ pub trait Host: Send + Sync + 'static {
     }
     /// Which model does the work, and how to reach it.
     fn providers(&self) -> &Providers;
+    /// Keep the project `id` as it is listed now, also when its folder becomes a repository.
+    fn keep_project(&self, _id: &str) {}
+    /// The name the user gave the project `id`, "" without one.
+    fn project_name_given(&self, _id: &str) -> String {
+        String::new()
+    }
+    /// The project over the folder `root`, made when there is none; `name` is for one that
+    /// nobody has named yet.
+    fn project_over(&self, root: &Path, _name: &str) -> Result<ProjectInfo> {
+        let all = self.projects();
+        let found = all.into_iter().find(|p| p.root == root);
+        found.ok_or_else(|| anyhow!("{} is no project", root.display()))
+    }
+    /// Another project has taken the place of `id`: forget what the user stored of it.
+    fn retire_project(&self, _id: &str) {}
+    /// Look at the folders of the projects anew when they are asked for next.
+    fn look_again(&self) {}
     /// Start the index of the project in `root`, unless there is one or the user
     /// does not want it. It goes on beside the caller.
     fn prepare(&self, _root: &Path) {}
@@ -380,6 +399,12 @@ impl Board {
         self.shared.runs.close();
     }
 
+    /// Bring home the issues and contexts of projects that are listed under another id now.
+    /// `formerly` leads from the ids they had to those they have. How many issues went.
+    pub fn gather(&self, host: &dyn Host, formerly: &HashMap<String, String>) -> Result<usize> {
+        self.shared.gather(host, formerly)
+    }
+
     /// Whether a run changes files in the worktree `dir` right now. One that plans
     /// or answers only reads there.
     pub fn works_in(&self, dir: &Path) -> bool {
@@ -400,6 +425,11 @@ impl Board {
                 Rows(host.store()).issue(id)?;
                 self.shared.runs.refine_drop(id);
                 Ok(json!({ "deleted": true }))
+            }
+            ("GET", ["issues", id, "place"]) => self.shared.place_of(&**host, id),
+            ("POST", ["issues", id, "place"]) => {
+                call.only_local()?;
+                self.shared.settle_by_hand(host, id, call.body)
             }
             ("POST", ["issues", id, "stop"]) => {
                 self.shared.runs.stop(id);
@@ -553,6 +583,7 @@ impl Board {
             issue.position = end_of(&others, issue.status);
             rows.add_issue(&mut issue, &others)?;
         }
+        host.keep_project(&issue.project_id);
         // Its first run finds the graph ready then, or almost.
         host.prepare(&project.root);
         // Without the lock: the name of a project can take git a while.
@@ -692,8 +723,11 @@ impl Board {
             created_at: now,
             updated_at: now,
         };
-        let _writes = lock(&self.shared.writes);
-        Rows(host.store()).add_context(&context)?;
+        {
+            let _writes = lock(&self.shared.writes);
+            Rows(host.store()).add_context(&context)?;
+        }
+        host.keep_project(&context.project_id);
         Ok(context_json(&context))
     }
 

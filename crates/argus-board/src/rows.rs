@@ -7,6 +7,7 @@ use argus_core::AppRecord;
 use argus_store::GraphStore;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -121,6 +122,118 @@ impl Rows<'_> {
         }
         // One transaction: no issue stands in a column that is gone.
         self.0.put_records(&records)
+    }
+
+    /// The ids of every project that has an issue or a context.
+    pub(crate) fn owners(&self) -> Result<BTreeSet<String>> {
+        let issues = self.0.list_records(ISSUE, "", i64::MIN)?;
+        let contexts = self.0.list_records(CONTEXT, "", i64::MIN)?;
+        Ok(issues.into_iter().chain(contexts).map(|r| r.owner).collect())
+    }
+
+    /// Give `moving`, issues of the project `from`, to the project `to`, with the contexts
+    /// they use. `whole`: they are all of its issues, so every context and the columns of its
+    /// board go with them. Else a context that another issue uses too stays, and a copy goes,
+    /// once: what stands there in the same words already is taken.
+    /// `service` says what the service of an issue is in the other folder. A number that is
+    /// free there stays; where there are issues already, the next ones are given.
+    pub(crate) fn hand_over(
+        &self,
+        mut moving: Vec<Issue>,
+        from: &str,
+        to: &str,
+        whole: bool,
+        service: &dyn Fn(&str) -> String,
+    ) -> Result<Vec<Issue>> {
+        let there = self.issues(to)?;
+        let given = |project: &str| -> Result<i64> { Ok(self.0.get_record(COUNTER, project)?.map_or(0, |r| r.seq)) };
+        let first = there.is_empty() && given(to)? == 0;
+        let highest = there.iter().map(|i| i.number).max().unwrap_or(0);
+        let mut number = given(to)?.max(highest);
+        let mut records = Vec::new();
+
+        let columns = self.0.get_record(COLUMNS, from)?.filter(|_| whole);
+        let columns = match (columns, self.0.get_record(COLUMNS, to)?) {
+            (Some(mine), None) => {
+                let columns = read::<Columns>(&mine).unwrap_or_default();
+                records.push(record(COLUMNS, to, to, 0, mine.updated_at, &columns)?);
+                columns.columns
+            }
+            _ => self.columns(to)?,
+        };
+
+        let mine = self.contexts(from)?;
+        let stay: BTreeSet<String> = match whole {
+            true => BTreeSet::new(),
+            false => {
+                let goes: BTreeSet<&str> = moving.iter().map(|i| i.id.as_str()).collect();
+                let others = self.issues(from)?.into_iter().filter(|i| !goes.contains(i.id.as_str()));
+                others.flat_map(|i| i.contexts).collect()
+            }
+        };
+        let mut seq = self.0.list_records(CONTEXT, to, i64::MIN)?.last().map_or(0, |r| r.seq);
+        let mut copies: HashMap<String, String> = HashMap::new();
+        let theirs = self.contexts(to)?;
+        for mut context in mine {
+            let used = moving.iter().any(|i| i.contexts.contains(&context.id));
+            if !whole && !used {
+                continue;
+            }
+            let says = |c: &Context| (c.title.clone(), c.body.clone(), c.branch.clone(), c.worktree.clone());
+            let same = theirs.iter().find(|c| !whole && says(c) == says(&context));
+            if let Some(same) = same {
+                copies.insert(context.id, same.id.clone());
+                continue;
+            }
+            if stay.contains(&context.id) {
+                let copy = new_id("context");
+                copies.insert(std::mem::replace(&mut context.id, copy.clone()), copy);
+            }
+            seq += 1;
+            context.project_id = to.to_string();
+            records.push(record(CONTEXT, &context.id, to, seq, context.updated_at, &context)?);
+        }
+
+        moving.sort_by_key(|i| i.number);
+        let mut ends: HashMap<&str, f64> = HashMap::new();
+        for issue in &mut moving {
+            issue.project_id = to.to_string();
+            issue.service = service(&issue.service);
+            if !issue.column.is_empty() && !columns.iter().any(|c| c.id == issue.column) {
+                issue.column.clear();
+            }
+            for id in &mut issue.contexts {
+                if let Some(copy) = copies.get(id) {
+                    id.clone_from(copy);
+                }
+            }
+            if first {
+                number = number.max(issue.number);
+            } else {
+                number += 1;
+                issue.number = number;
+                // Behind those that stand there, in the order they had.
+                let end = ends.entry(issue.status.name()).or_insert_with(|| {
+                    let same = there.iter().filter(|i| i.status == issue.status);
+                    same.map(|i| i.position).fold(0.0, f64::max)
+                });
+                *end += 1.0;
+                issue.position = *end;
+            }
+            records.push(issue_record(issue)?);
+        }
+        if first && whole {
+            number = number.max(given(from)?);
+        }
+        let now = moving.iter().map(|i| i.updated_at).max().unwrap_or(0);
+        records.push(record(COUNTER, to, to, number, now, &serde_json::json!({}))?);
+        // One transaction: nothing is in both projects, or in neither.
+        self.0.put_records(&records)?;
+        if whole {
+            self.0.delete_record(COUNTER, from)?;
+            self.0.delete_record(COLUMNS, from)?;
+        }
+        Ok(moving)
     }
 
     /// The conversation of an issue, in its order. A row another version wrote

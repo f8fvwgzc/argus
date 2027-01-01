@@ -10,6 +10,7 @@ use crate::run::{Refused, Slot};
 use crate::talk::Ran;
 use crate::{ask, follow, lock, move_to, own, project, tasks, team, Brief, BriefAsk, Call, Host, Shared};
 use anyhow::{bail, Result};
+use argus_projects::setup::{self, Ground};
 use argus_projects::{checkout, ProjectInfo};
 use argus_providers::{ApiAsk, ProviderId, Use, WorkAsk};
 use serde_json::{json, Value};
@@ -259,6 +260,9 @@ impl Shared {
         }
         let rows = Rows(host.store());
         rows.issue(id)?;
+        if mode == Mode::Work {
+            self.settle(&**host, id)?;
+        }
         let slot = Slot::take(self, id, mode, host.now())?;
         // Read after the slot is taken: from here on the issue cannot be deleted.
         let issue = {
@@ -594,25 +598,24 @@ impl Shared {
     /// as none was made yet or it was removed once the work was merged.
     fn place(&self, host: &dyn Host, slot: &Slot, project: &ProjectInfo, issue: &Issue, mode: Mode) -> Result<PathBuf> {
         if mode == Mode::Work && !project.git {
-            // A folder of repositories is not made one: the work belongs to one of them.
-            let inside = repositories_in(&project.root);
-            if inside.is_empty() {
-                bail!(
-                    "{} is not a git repository, so there is no worktree to work in: run `git init` there and commit first",
+            // The page of the issue says the same before the click, with the buttons.
+            match setup::ground(&project.root, host.home().as_deref()) {
+                Ground::Plain { inside } if !inside.is_empty() => {
+                    let names: Vec<&str> = inside.iter().map(|one| one.name.as_str()).collect();
+                    bail!(
+                        "{} is not a git repository. It holds the repositories {}: choose the one this issue is for, \
+                         on its page",
+                        project.name,
+                        names.join(", ")
+                    );
+                }
+                Ground::Shut(why) => bail!("nobody can work in {}: {why}", project.name),
+                _ => bail!(
+                    "{} is not a git repository yet, and work needs one for its branch: make the folder one on the page \
+                     of this issue, or choose the folder that has it",
                     project.name
-                );
+                ),
             }
-            bail!(
-                "{} is not a git repository, so there is no worktree to work in. It holds the {} {}: work on an issue \
-                 of the project of one of them",
-                project.name,
-                if inside.len() == 1 {
-                    "repository"
-                } else {
-                    "repositories"
-                },
-                inside.join(", ")
-            );
         }
         let there = folder(project, issue);
         if mode != Mode::Work && there == project.root {
@@ -645,21 +648,4 @@ impl Shared {
         })?;
         Ok(made.path)
     }
-}
-
-/// The names of the folders directly in `root` that are git repositories, sorted, at
-/// most six. Only names are read.
-fn repositories_in(root: &std::path::Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = entries
-        .flatten()
-        .filter(|entry| entry.path().join(".git").exists())
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| !name.starts_with('.'))
-        .collect();
-    names.sort();
-    names.truncate(6);
-    names
 }

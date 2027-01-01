@@ -752,7 +752,7 @@ about, and the dialog stays open with what was typed. Paths and names are never 
   and a field "Name" ("Optional. Without one, the folder's name."). The system's folder dialog opens only on a click
   on "Choose". A typed folder is sent without spaces around it, with `~` as the home folder and without a `/` at
   its end. Under the fields: "A git repository is one project, also with many services. A plain folder becomes a
-  project of its own. Argus writes nothing into the folder." "Make project" sends it, and the project that comes
+  project of its own. Argus writes nothing into the folder unless you ask it to." "Make project" sends it, and the project that comes
   back is opened on its board. For a folder inside a repository the answer is the project of that repository, and a message
   says "This folder is part of the repository shop-mono. Its project is shown."
 - **Rename** (the menu of the chosen project): a field "Name" ("The found name"); "Leave it empty to use the found
@@ -1114,6 +1114,8 @@ name of the issue also when its first turn was a task, because the other tasks f
 | `POST board/contexts`, `POST` / `DELETE board/contexts/<id>` | `{"project_id","title","body","branch"?,"worktree"?}` → Context |
 | `POST board/issues/<id>/run` | `{"mode":"discuss"\|"plan"\|"work","message"?}` → Issue, with `run.state` `running` |
 | `POST board/issues/<id>/stop` | → Issue |
+| `GET board/issues/<id>/place` | `{"state":"ready\|empty\|folder\|gone\|shut","root","on","why","inside":[{"name","root","on"}],"takes","set_up","branch","from"}` |
+| `POST board/issues/<id>/place` | `{"do":"init"}` or `{"do":"use","root":"/abs"}` → `{"issue":Issue,"text","left_out":0}` |
 
 ```json
 {"id":"…","project_id":"a1b2…","number":12,"title":"…","body":"markdown","status":"todo","position":3.5,
@@ -1412,7 +1414,20 @@ One reading column (at most 720 px) with one scroll, and under it the bar, which
   - A plan without tasks shows its text. Without a plan the card says "No plan yet. Let a model write one, with
     your words for it if you like."
 - Card **What Codex gets**: Contexts (add one, take one away, "New context…"), Service (a menu with "None", when
-  the project has services), Branch ("Made when work starts" while there is none), and Folder ("None yet").
+  the project has services), Repository, Branch and Folder ("None yet"). Since 0.10.1 the two rows in the middle
+  say what `GET board/issues/<id>/place` found: the folder and "on main", "None yet", "Not chosen yet", "Its folder
+  is gone"; and "argus/3-sort-the-list from main, made when work starts", "Made once there is a repository", "Made
+  once there is a commit". The menu of the repository has Show in Finder, Copy path and "Use another repository…".
+  With an engine that does not know the call, the row Repository is left out and Branch says "Made when work starts".
+- **Nothing to work in** (`ground.rs`): a card over the bar says what is missing in one line, why in one more, and
+  has the buttons for it: "Make this folder a repository" or "Make the first commit" when `set_up` allows it, a
+  "Use" for each repository in the folder, and the menu "Choose a repository" ("Another repository" under such a
+  list) with the projects that are repositories and "Another folder…". The first line of that menu says what goes:
+  "All issues of this project go to" or "This issue goes to". After a first commit without a file that may be missed,
+  the message is a warning and stays until it is closed. What starts work is off meanwhile, with the
+  reason as its tooltip. "Make plan" and "Ask" stay on. The app asks again with every poll of the board, so a
+  repository that appears takes the card away, and a message says "Found the repository …". An issue that has a
+  worktree shows the card only when the folder of its project is gone.
 - **No conversation, no message box.** What was said in an issue before its approval (by an engine before
   0.7.0) is shown again after the approval.
 - **The bar at the foot** (`conversation::action_bar`), over a hairline, as wide as the reading column. From

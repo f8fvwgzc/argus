@@ -15,7 +15,7 @@
 use crate::projects::{self, Project};
 use crate::services::{self, Service, SERVICES_MAX};
 use crate::util::{canonical, one_line};
-use crate::{lock, project_json, rollups, Context, Projects, SNAPSHOT_TTL};
+use crate::{lock, project_info, project_json, rollups, setup, Context, ProjectInfo, Projects, SNAPSHOT_TTL};
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -190,6 +190,74 @@ impl Projects {
         lock(&self.resolved).clear();
     }
 
+    /// Look at every folder anew when the list is asked for next.
+    pub fn look_again(&self) {
+        self.forget_lists();
+    }
+
+    /// Keep the project `id` as the user's own when its folder is outside git: work was noted
+    /// for it, and without a record it would be another project once the folder is a repository.
+    pub fn keep(&self, ctx: &Context, id: &str) -> Result<()> {
+        let _one = lock(&self.changing);
+        let Some(p) = self.present(ctx, id) else {
+            return Ok(());
+        };
+        if p.key_kind != "folder" || p.missing || p.made {
+            return Ok(());
+        }
+        // Git does not open it at the moment: this is not the id it has.
+        if setup::git_near(Path::new(&p.root)) {
+            return Ok(());
+        }
+        let before = ctx.stored.all()?.into_iter().find(|s| s.id == id);
+        ctx.stored.put(&Stored {
+            id: id.to_string(),
+            root: p.root,
+            made: true,
+            ..before.unwrap_or_default()
+        })?;
+        self.forget_lists();
+        Ok(())
+    }
+
+    /// The project over the folder `root`, made when there is none. `name` is the one it gets
+    /// then: one that is listed already stays what it is, with its id and its name.
+    pub fn over(&self, ctx: &Context, root: &Path, name: &str) -> Result<ProjectInfo> {
+        let id = {
+            let _one = lock(&self.changing);
+            if let Some((_, _, top, _)) = projects::identity(projects::resolve(&root.to_string_lossy())) {
+                if let Some(found) = self.listed_over(ctx, &canonical(Path::new(&top))) {
+                    return Ok(project_info(&found));
+                }
+            }
+            let made = self.make(ctx, &json!({ "root": root.to_string_lossy() }))?;
+            let id = made["project"]["id"].as_str().unwrap_or_default().to_string();
+            let record = ctx.stored.all()?.into_iter().find(|s| s.id == id);
+            if let Some(record) = record.filter(|s| s.name.is_empty() && !name.is_empty()) {
+                let name = name.to_string();
+                ctx.stored.put(&Stored { name, ..record })?;
+            }
+            self.forget_lists();
+            id
+        };
+        let found = self.infos(ctx).into_iter().find(|p| p.id == id);
+        found.ok_or_else(|| anyhow!("{} is not listed as a project", root.display()))
+    }
+
+    /// The name the user gave the project `id`, "" without one.
+    pub fn name_given(&self, ctx: &Context, id: &str) -> String {
+        let all = ctx.stored.all().unwrap_or_default();
+        all.into_iter().find(|s| s.id == id).map(|s| s.name).unwrap_or_default()
+    }
+
+    /// Forget what is stored of the project `id`: another one has taken its place.
+    pub fn retire(&self, ctx: &Context, id: &str) -> Result<()> {
+        let _one = lock(&self.changing);
+        ctx.stored.forget(id)?;
+        self.forget_lists();
+        Ok(())
+    }
+
     /// The project `id` as `GET projects` lists it now.
     fn listed(&self, ctx: &Context, id: &str) -> Option<Value> {
         self.forget_lists();
@@ -207,6 +275,16 @@ impl Projects {
         let sessions = self.sessions(home);
         let snap = self.snapshot(home, ctx, &sessions, SNAPSHOT_TTL);
         snap.project(id).cloned()
+    }
+
+    /// The project that the list has for the folder `here` now.
+    fn listed_over(&self, ctx: &Context, here: &Path) -> Option<Project> {
+        self.forget_lists();
+        let home = crate::home_of(ctx);
+        let sessions = self.sessions(home);
+        let snap = self.snapshot(home, ctx, &sessions, SNAPSHOT_TTL);
+        let is_it = |p: &&Project| !p.missing && canonical(Path::new(&p.root)) == here;
+        snap.projects.iter().find(is_it).cloned()
     }
 
     /// `POST projects {"root", "name"?}`.
@@ -240,6 +318,11 @@ impl Projects {
         // name that came with it was meant for the folder: the project keeps its own.
         let name = name.filter(|_| typed == here);
         let before = all.iter().find(|s| s.made && canonical(Path::new(&s.root)) == here);
+        // Or its folder is part of this repository by now, and the list has it for the whole.
+        let before = before.or_else(|| {
+            let known = self.listed_over(ctx, &here)?;
+            all.iter().find(|s| s.made && s.id == known.id)
+        });
         let id = before.map_or_else(|| projects::id_of(&key), |s| s.id.clone());
         let before = before.or_else(|| all.iter().find(|s| s.id == id));
         let project = Stored {

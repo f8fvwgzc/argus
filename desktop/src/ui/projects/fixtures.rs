@@ -28,6 +28,7 @@
 //! | `profiles?repo=R` | `profiles-<name of R>.json` (none: no profile) |
 //! | `profiles/<id>/calls`, `profiles/<id>/hot` | `profile-calls-<id>.json`, `profile-hot-<id>.json` |
 //! | `reviewer[?project=<id>]` | `reviewer-<id>.json` (a project with a rule of its own), else `reviewer.json` |
+//! | `board/issues/<id>/place` | `issue-place-<id>.json` (none: what its project in `projects.json` says) |
 //! | `board/issues/<id>/items[?after=S]` | `issue-items-<id>.json` (none: no conversation yet) with the issue of `board.json` |
 //! | `providers/<id>/models` | `provider-models-<id>.json` |
 //! | `usage/series?range=R` | `usage-R.json` |
@@ -767,6 +768,7 @@ pub fn change_in(dir: &Path, changes: &mut Changes, method: &str, path: &str, bo
         ("POST", ["board", "issues"]) => create_issue(dir, changes, body),
         ("POST", ["board", "issues", id]) => update_issue(dir, changes, id, body),
         ("POST", ["board", "issues", id, "run"]) => approve(dir, changes, id, body),
+        ("POST", ["board", "issues", id, "place"]) => take_place(dir, changes, id, body),
         ("POST", ["board", "issues", id, "stop"]) => stop(dir, changes, id),
         ("POST", ["board", "issues", id, "refine"]) => refine(dir, changes, id, body),
         ("DELETE", ["board", "issues", id, "refine"]) => {
@@ -787,6 +789,59 @@ pub fn change_in(dir: &Path, changes: &mut Changes, method: &str, path: &str, bo
         ("DELETE", ["projects", id]) => remove_project(dir, changes, id),
         _ => Err(read_only()),
     }
+}
+
+/// Where the work on an issue will be done, as its project in the samples says:
+/// `issue-place-<id>.json` while nothing was changed about it, if there is one.
+fn place(dir: &Path, changes: &Changes, id: &str) -> Result<Value, ApiError> {
+    let issue = issue_now(dir, changes, id)?;
+    let project = text(&issue, "project_id");
+    if !changes.projects.contains_key(project)
+        && let Ok(place) = read(dir, &format!("issue-place-{}.json", slug(id)))
+    {
+        return Ok(place);
+    }
+    let projects = projects(dir, changes)?;
+    let mut listed = projects["projects"].as_array().into_iter().flatten();
+    let Some(project) = listed.find(|p| p["id"] == project) else {
+        return Ok(json!({ "state": "gone", "root": null, "inside": [], "set_up": false }));
+    };
+    let git = project["key_kind"] == "git";
+    let words = text(&issue, "title").to_lowercase();
+    let words: Vec<&str> = words.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+    let words: Vec<&str> = words.into_iter().filter(|word| !word.is_empty()).take(6).collect();
+    let branch = format!("argus/{}-{}", issue["number"], words.join("-"));
+    Ok(json!({
+        "state": if git { "ready" } else { "folder" },
+        "root": project["root"],
+        "on": if git { text(project, "current_branch") } else { "" },
+        "why": "", "inside": [], "takes": "",
+        "set_up": !git,
+        "branch": if git { branch.as_str() } else { "" },
+        "from": if git { "main" } else { "" },
+    }))
+}
+
+/// `POST board/issues/<id>/place`: the folder of the project becomes a repository, or the issue
+/// goes to the project of another folder.
+fn take_place(dir: &Path, changes: &mut Changes, id: &str, body: &Value) -> Result<Value, ApiError> {
+    let mut issue = issue_now(dir, changes, id)?;
+    let text = if text(body, "do") == "init" {
+        let projects = projects(dir, changes)?;
+        let mut listed = projects["projects"].as_array().into_iter().flatten();
+        let project = listed.find(|p| p["id"] == issue["project_id"]);
+        let mut project = project.cloned().ok_or_else(|| not_found("this project"))?;
+        (project["key_kind"], project["current_branch"]) = (json!("git"), json!("main"));
+        let said = format!("{} is a git repository now.", text(&project, "name"));
+        changes.projects.insert(text(&project, "id").to_string(), project);
+        said
+    } else {
+        let made = make_project(dir, changes, &json!({ "root": body["root"] }))?;
+        issue["project_id"] = made["project"]["id"].clone();
+        changes.issues.insert(id.to_string(), issue.clone());
+        format!("This issue is in {} now.", text(&made["project"], "name"))
+    };
+    Ok(json!({ "issue": issue, "text": text }))
 }
 
 fn read(dir: &Path, name: &str) -> Result<Value, ApiError> {
@@ -1063,6 +1118,7 @@ pub fn answer_in(dir: &Path, changes: &mut Changes, path: &str) -> Result<Vec<u8
             };
             encode(&board)
         }
+        ["board", "issues", id, "place"] => encode(&place(dir, changes, id)?),
         ["board", "issues", id, "after"] => {
             let board = board(dir, changes)?;
             let issue = board["issues"]

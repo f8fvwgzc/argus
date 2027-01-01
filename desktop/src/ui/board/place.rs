@@ -10,8 +10,9 @@ use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::{Sizable as _, h_flex};
 use serde_json::{Value, json};
 
-use super::BoardData;
-use crate::api::board::Issue;
+use super::issue::IssueView;
+use super::{BoardData, ground};
+use crate::api::board::{Issue, WorkPlace};
 use crate::theme::{self, Palette};
 use crate::ui::projects::style;
 use crate::ui::widgets::wide_tip;
@@ -101,16 +102,82 @@ fn branch_shown(issue: &Issue, of_worktree: Option<String>) -> BranchShown {
     }
 }
 
-/// The values of the facts "Branch" and "Worktree". What can be let go of is in the menu of the
+/// The values of the facts of an issue that say where its work is.
+pub(super) struct Facts {
+    /// The repository the work will be done in, while there is no worktree and when the engine
+    /// can say it.
+    pub repository: Option<AnyElement>,
+    pub branch: AnyElement,
+    pub worktree: AnyElement,
+}
+
+/// A name in the font of code and a quiet word about it, under it where there is no room.
+fn named(says: ground::Says, p: &Palette, cx: &App) -> gpui::Div {
+    let name = (!says.name.is_empty()).then(|| {
+        div()
+            .max_w_full()
+            .truncate()
+            .font_family(theme::mono(cx))
+            .text_size(theme::LABEL)
+            .child(says.name)
+    });
+    let more = (!says.more.is_empty()).then(|| {
+        let more = div().text_size(theme::CAPTION).text_color(p.dim);
+        more.child(says.more)
+    });
+    h_flex()
+        .flex_1()
+        .min_w_0()
+        .flex_wrap()
+        .gap_x(theme::SM)
+        .children(name)
+        .children(more)
+}
+
+/// The value of the fact "Repository", with what can be done with it.
+fn repository(place: &WorkPlace, view: &Entity<IssueView>, p: &Palette, cx: &App) -> AnyElement {
+    let row = named(ground::repository_row(place), p, cx);
+    let menu = ground::folder(place).map(|folder| {
+        let (folder, view) = (folder.to_string(), view.clone());
+        let hint = [SharedString::from(match ground::for_all(place) {
+            true => "All issues of this project go to the folder you choose.",
+            false => "This issue goes to the project of the folder you choose.",
+        })];
+        let p = *p;
+        more("issue-repository").dropdown_menu(move |menu, _, _| {
+            let view = view.clone();
+            folder_items(menu, &folder).separator().item(
+                parts::menu_item("Use another repository…", &hint, &p)
+                    .on_click(move |_, _, cx| view.update(cx, |this, cx| this.choose_place(cx))),
+            )
+        })
+    });
+    h_flex().gap(theme::XS).child(row).children(menu).into_any_element()
+}
+
+/// What can be done with every folder.
+fn folder_items(menu: PopupMenu, folder: &str) -> PopupMenu {
+    let (opened, copied) = (folder.to_string(), folder.to_string());
+    menu.item(
+        PopupMenuItem::new("Show in Finder").on_click(move |_, _, cx| cx.reveal_path(std::path::Path::new(&opened))),
+    )
+    .item(PopupMenuItem::new("Copy path").on_click(move |_, _, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+    }))
+}
+
+/// The facts of an issue that say where its work is. What can be let go of is in the menu of the
 /// worktree, or in that of the branch once there is no worktree. `of_worktree`: see
 /// [`branch_shown`].
 pub(super) fn facts(
     issue: &Issue,
     of_worktree: Option<String>,
+    view: &Entity<IssueView>,
     data: &Entity<BoardData>,
     p: &Palette,
     cx: &App,
-) -> (AnyElement, AnyElement) {
+) -> Facts {
+    let place = data.read(cx).work_place(issue);
     let path = |text: String| {
         div()
             .flex_1()
@@ -124,7 +191,10 @@ pub(super) fn facts(
     let some = |text: &Option<String>| text.clone().filter(|t| !t.is_empty());
     let worktree = some(&issue.worktree);
     let branch = match branch_shown(issue, of_worktree) {
-        BranchShown::Later => quiet("Made when work starts", p),
+        BranchShown::Later => match place {
+            Some(place) => named(ground::branch_row(place), p, cx).into_any_element(),
+            None => quiet("Made when work starts", p),
+        },
         BranchShown::Unknown => quiet("None", p),
         BranchShown::OfWorktree(name) => h_flex().child(path(name)).into_any_element(),
         BranchShown::Own(name) => {
@@ -140,7 +210,11 @@ pub(super) fn facts(
         }
     };
     let Some(folder) = worktree else {
-        return (branch, quiet("None yet", p));
+        return Facts {
+            repository: place.map(|place| repository(place, view, p, cx)),
+            branch,
+            worktree: quiet("None yet", p),
+        };
     };
     // Worktrees of one project differ at the end of their paths: the start is what is cut.
     let shown = div()
@@ -156,19 +230,14 @@ pub(super) fn facts(
         .child(style::tilde(&folder));
     let fresh = with_offers(&offers, issue, data, p);
     let menu = more("issue-worktree").dropdown_menu(move |menu, _, _| {
-        let (copied, opened) = (folder.clone(), folder.clone());
-        let menu = menu
-            .item(
-                PopupMenuItem::new("Show in Finder")
-                    .on_click(move |_, _, cx| cx.reveal_path(std::path::Path::new(&opened))),
-            )
-            .item(PopupMenuItem::new("Copy path").on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
-            }));
+        let menu = folder_items(menu, &folder);
         fresh(if offers.is_empty() { menu } else { menu.separator() })
     });
-    let worktree = h_flex().gap(theme::XS).child(shown).child(menu).into_any_element();
-    (branch, worktree)
+    Facts {
+        repository: None,
+        branch,
+        worktree: h_flex().gap(theme::XS).child(shown).child(menu).into_any_element(),
+    }
 }
 
 /// The "…" of a fact.

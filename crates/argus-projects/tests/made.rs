@@ -574,6 +574,173 @@ fn a_made_project_keeps_its_id_when_its_folder_changes() {
     assert_eq!(b.list(&p).len(), 1);
 }
 
+fn commit_all(dir: &Path) {
+    git(dir, &["init", "-q", "-b", "main"]);
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-q", "-m", "First commit"]);
+}
+
+#[test]
+fn a_repository_made_by_hand_is_seen_by_the_next_list() {
+    let b = Bench::new();
+    let shop = b.root.join("shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    std::fs::write(shop.join("readme.md"), "").unwrap();
+    let p = Projects::new();
+    let id = b.make(&p, &shop, None)["id"].clone();
+    assert_eq!(b.list(&p)[0]["key_kind"], "folder");
+    // The same Projects, no second later: nothing waits for what is remembered.
+    commit_all(&shop);
+    let now = &b.list(&p)[0];
+    assert_eq!(
+        json!([now["id"], now["key_kind"], now["current_branch"]]),
+        json!([id, "git", "main"])
+    );
+}
+
+#[test]
+fn a_folder_that_was_found_is_kept_as_it_is_once_work_is_noted_for_it() {
+    let b = Bench::with_home();
+    let (shop, other) = (b.root.join("shop"), b.root.join("other"));
+    for (n, folder) in [&shop, &other].into_iter().enumerate() {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("readme.md"), "").unwrap();
+        b.session(n as u32 + 1, folder, &[]);
+    }
+    let p = Projects::new();
+    let id_in = |list: &[Value], folder: &Path| {
+        let found = list.iter().find(|x| x["root"] == folder.to_str().unwrap());
+        found.unwrap()["id"].as_str().unwrap().to_string()
+    };
+    let before = b.list(&p);
+    let (kept, lost) = (id_in(&before, &shop), id_in(&before, &other));
+    b.with(|ctx| p.keep(ctx, &kept)).unwrap();
+    assert_eq!(b.shelf.held().len(), 1);
+    commit_all(&shop);
+    commit_all(&other);
+    let after = b.list(&p);
+    assert_eq!(id_in(&after, &shop), kept);
+    // The one nobody kept has another id now, and is found by the one it had.
+    let now = id_in(&after, &other);
+    assert_ne!(now, lost);
+    let formerly = b.with(|ctx| p.formerly(ctx));
+    assert_eq!(formerly.get(&lost), Some(&now));
+    assert!(!formerly.contains_key(&kept) && !formerly.contains_key(&now));
+    // A repository has its id from git: nothing is stored of it.
+    b.with(|ctx| p.keep(ctx, &now)).unwrap();
+    assert_eq!(b.shelf.held().len(), 1);
+}
+
+/// The id a session's folder has in `list`, by its root.
+fn id_of_root(list: &[Value], root: &Path) -> Option<String> {
+    let found = list.iter().find(|x| x["root"] == root.to_str().unwrap());
+    found.map(|x| x["id"].as_str().unwrap().to_string())
+}
+
+#[test]
+fn a_clone_whose_disk_is_away_is_not_taken_for_the_other_one() {
+    let b = Bench::with_home();
+    let (disk, home) = (b.root.join("disk/shop"), b.root.join("shop"));
+    for (n, folder) in [&disk, &home].into_iter().enumerate() {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("readme.md"), "").unwrap();
+        commit_all(folder);
+        git(folder, &["remote", "add", "origin", "https://example.test/shop.git"]);
+        let n = n as u32 + 1;
+        b.session(n, folder, &[]);
+        // Codex notes the remote of the repository it works in.
+        let day = b.home.as_ref().unwrap().join("sessions/2026/01/01");
+        let file = day.join(format!(
+            "rollout-2026-01-01T00-00-{n:02}-00000000-0000-0000-0000-{n:012}.jsonl"
+        ));
+        let mut meta: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        meta["payload"]["git"] = json!({ "repository_url": "https://example.test/shop.git", "branch": "main" });
+        std::fs::write(&file, format!("{meta}\n")).unwrap();
+    }
+    let there = id_of_root(&b.list(&Projects::new()), &disk).unwrap();
+    std::fs::rename(b.root.join("disk"), b.root.join("away")).unwrap();
+    // The daemon starts while the disk is not there.
+    let p = Projects::new();
+    assert!(id_of_root(&b.list(&p), &disk).is_none());
+    assert!(!b.with(|ctx| p.formerly(ctx)).contains_key(&there));
+}
+
+#[test]
+fn a_repository_around_made_projects_does_not_make_them_one() {
+    let b = Bench::new();
+    let p = Projects::new();
+    let made = ["notes/c", "notes/d"].map(|folder| {
+        let folder = b.root.join(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        b.make(&p, &folder, None)["id"].as_str().unwrap().to_string()
+    });
+    // `git init` in the wrong folder.
+    git(&b.root.join("notes"), &["init", "-q"]);
+    assert_eq!(b.list(&p).len(), 1);
+    let formerly = b.with(|ctx| p.formerly(ctx));
+    assert!(made.iter().all(|id| !formerly.contains_key(id)), "{formerly:?}");
+    // The folder of the repository is the project that is listed for it, not a new one.
+    let listed = b.list(&p)[0]["id"].as_str().unwrap().to_string();
+    let over = b.with(|ctx| p.over(ctx, &b.root.join("notes"), "Notes")).unwrap();
+    assert_eq!(over.id, listed);
+    assert_eq!(b.make(&p, &b.root.join("notes"), None)["id"], json!(listed));
+    std::fs::remove_dir_all(b.root.join("notes/.git")).unwrap();
+    assert_eq!(b.list(&p).len(), 2);
+}
+
+#[test]
+fn a_repository_that_git_does_not_open_keeps_what_is_noted_for_it() {
+    let b = Bench::with_home();
+    let app = b.root.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("readme.md"), "").unwrap();
+    commit_all(&app);
+    b.session(1, &app, &[]);
+    let id = id_of_root(&b.list(&Projects::new()), &app).unwrap();
+    // As on a Mac whose command line tools are gone after an update.
+    std::fs::rename(app.join(".git/HEAD"), app.join(".git/away")).unwrap();
+    let p = Projects::new();
+    let other = id_of_root(&b.list(&p), &app).unwrap();
+    assert_ne!(other, id);
+    assert!(b.with(|ctx| p.formerly(ctx)).is_empty());
+    b.with(|ctx| p.keep(ctx, &other)).unwrap();
+    assert!(b.shelf.held().is_empty());
+    std::fs::rename(app.join(".git/away"), app.join(".git/HEAD")).unwrap();
+    assert_eq!(id_of_root(&b.list(&Projects::new()), &app), Some(id));
+}
+
+#[test]
+fn a_project_over_another_folder_gets_the_name_it_is_known_by() {
+    let b = Bench::new();
+    let (notes, shop) = (b.root.join("notes"), b.root.join("notes/shop"));
+    std::fs::create_dir_all(&shop).unwrap();
+    std::fs::write(shop.join("readme.md"), "").unwrap();
+    commit_all(&shop);
+    let p = Projects::new();
+    let old = b.make(&p, &notes, Some("Our shop"));
+    let old = old["id"].as_str().unwrap();
+    assert_eq!(b.with(|ctx| p.name_given(ctx, old)), "Our shop");
+    let new = b.with(|ctx| p.over(ctx, &shop, "Our shop")).unwrap();
+    assert!(new.git && new.name == "Our shop" && new.id != old, "{new:?}");
+    // A name that somebody gave it stays.
+    let again = b.with(|ctx| p.over(ctx, &shop, "Another")).unwrap();
+    assert_eq!((again.id, again.name.as_str()), (new.id, "Our shop"));
+    b.with(|ctx| p.retire(ctx, old)).unwrap();
+    assert_eq!(b.list(&p).len(), 1);
+
+    // One that is listed is known by the name of its folder: another one's is not for it.
+    let b = Bench::with_home();
+    let clone = b.root.join("some-clone");
+    std::fs::create_dir_all(&clone).unwrap();
+    std::fs::write(clone.join("readme.md"), "").unwrap();
+    commit_all(&clone);
+    b.session(1, &clone, &[]);
+    let p = Projects::new();
+    let id = id_of_root(&b.list(&p), &clone).unwrap();
+    let over = b.with(|ctx| p.over(ctx, &clone, "My plans")).unwrap();
+    assert_eq!((over.id, over.name.as_str()), (id, "some-clone"));
+}
+
 #[test]
 fn a_session_says_the_service_its_folder_is_in() {
     let b = Bench::with_home();

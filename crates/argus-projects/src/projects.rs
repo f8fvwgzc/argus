@@ -108,6 +108,8 @@ pub(crate) struct Snapshot {
     pub projects: Vec<Project>,
     /// Session folder (as recorded) -> index in `projects`.
     pub by_folder: HashMap<String, usize>,
+    /// The folders outside git: the list is over when one of them has a repository.
+    pub plain: Vec<PathBuf>,
     pub config: CodexConfig,
 }
 
@@ -404,8 +406,14 @@ pub(crate) fn build(
     for (p, services) in projects.iter_mut().zip(found) {
         p.services = services;
     }
+    // One with a repository that git does not open stays as it is.
+    let plain = projects.iter().filter(|p| p.key_kind == "folder" && !p.missing);
+    let plain = plain
+        .map(|p| PathBuf::from(&p.root))
+        .filter(|root| !crate::setup::git_near(root));
     Snapshot {
         built: Instant::now(),
+        plain: plain.collect(),
         projects,
         by_folder,
         config,

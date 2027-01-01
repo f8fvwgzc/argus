@@ -1,0 +1,67 @@
+{
+  "issue": {
+    "id": "e775639aac91d4d7",
+    "project_id": "150777de5f6fc04b",
+    "number": 1,
+    "title": "Sort the notes",
+    "body": "",
+    "status": "backlog",
+    "position": 1.0,
+    "contexts": [],
+    "branch": "",
+    "worktree": null,
+    "session_id": null,
+    "plan": "",
+    "created_at": 1798812734,
+    "updated_at": 1798812734,
+    "run": {
+      "state": "idle",
+      "mode": null,
+      "use": null,
+      "started_at": 0,
+      "error": null,
+      "last": ""
+    },
+    "use": null,
+    "routes": {
+      "discuss": {
+        "use": {
+          "provider": "codex",
+          "model": "",
+          "effort": ""
+        },
+        "provider": "Codex",
+        "label": "Codex's own setting",
+        "why": "The default",
+        "error": null
+      },
+      "plan": {
+        "use": {
+          "provider": "codex",
+          "model": "",
+          "effort": ""
+        },
+        "provider": "Codex",
+        "label": "Codex's own setting",
+        "why": "The default",
+        "error": null
+      },
+      "work": {
+        "use": {
+          "provider": "codex",
+          "model": "",
+          "effort": ""
+        },
+        "provider": "Codex",
+        "label": "Codex's own setting",
+        "why": "The default",
+        "error": null
+      }
+    },
+    "column": "",
+    "service": "",
+    "tasks": []
+  },
+  "text": "Notes is a git repository now, with 2 files in a first commit on main. Left out: .env (a file with this name often holds passwords or keys).",
+  "left_out": 1
+}

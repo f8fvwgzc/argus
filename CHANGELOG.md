@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.10.1 (2027-01-01)
+
+A small version with one repair: an issue finds the repository of its project.
+
+**Repaired**
+
+- **Work was refused although a repository was there.** A project can be made over a folder without a git repository, and
+  its issues, contexts and plans work. When you then set the repository up by hand, Argus went on saying "is not a git
+  repository" for up to a minute. It sees the repository at once now.
+- **The page of an issue did not say what is missing.** It said "Made when work starts" in any case, and the reason for the
+  refusal stood in red at the bottom. Now it shows the repository, the branch it is on, and the name of the branch that the
+  work will make. When something is missing, a card says what, with buttons: **Make this folder a repository**, **Make the
+  first commit**, **Choose a repository**, or **Use** beside each repository in the folder. It looks again every few
+  seconds, so what you do in Terminal shows up by itself.
+- **A folder that holds one repository was refused.** The work takes that repository by itself now.
+- **Issues got lost when a folder became a repository.** A project that Argus had found by itself (and that nobody had made
+  with **New project**) was listed as another project after `git init`, with an empty board. It stays the same project now.
+  Issues and contexts that are gone for this reason come back with the first start of this version.
+- **Work after the folder of a repository was moved or got another name.** An issue whose work had begun could go to the new
+  folder, but its worktree still pointed to the old one. It is connected again.
+
+How it works: [docs/DESKTOP.md](docs/DESKTOP.md#when-there-is-no-repository-yet).
+
+**Still the same**
+
+- What is only on GitHub has to be cloned first. Argus does not do that by itself.
+- The engine and the app need this version both. In a workspace every computer can be updated on its own.
+
 ## v0.10.0 (2027-01-01)
 
 Argus has a small coding agent of its own, and agents of members can run tests at the computer that has the code.

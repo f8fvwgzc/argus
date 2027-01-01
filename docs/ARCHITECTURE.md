@@ -1042,7 +1042,13 @@ A folder inside a git repository gives the project of that repository, with the 
 gives it, so its issues, chats and reviews stay; a made project that has the folder already is
 answered again. A plain folder gives a `folder` project by its path. The stored id wins over
 the one the folder gives later (a plain folder that becomes a repository), and a made project
-whose folder is gone stays listed as `missing` under its id. Making a project does not index the
+whose folder is gone stays listed as `missing` under its id. A plain folder that was only found (a
+session of Codex worked in it, it has a graph or a name) is stored as a made project when the
+first issue or context is noted for it, so its id stays as well. What an Argus before 0.10.1 left
+under the id of such a folder goes to the project that is listed for it now, at the start of the
+daemon and after `POST projects`. That holds only for a folder that is there and that git opens at
+that moment, and never for a project that was made: one that is hidden by a repository around its
+folder keeps its issues and comes back when that repository is gone. Making a project does not index the
 folder and writes nothing into it; forgetting one removes the record and nothing else. After
 each call the project list is built again. Only somebody on this machine may ask, and on a Mac
 not a program in a sandbox (as for the Board). Every refusal is a 400 with `{"error":"…"}`: a
@@ -1362,6 +1368,46 @@ changed. A question to an API carries the whole conversation each time: there th
 behind the talk, just before the rules, where the text changes from question to question
 anyway. The run still starts in the project's folder or the issue's worktree, not in the
 service's folder.
+
+### Where an issue works
+
+`GET board/issues/<id>/place` says what the folder of the issue's project is right now, and what
+the work would make there. It changes nothing and keeps nothing:
+
+```
+{"state":"ready"|"empty"|"folder"|"gone"|"shut", "root":"/abs"|null, "on":"main", "why":"",
+ "inside":[{"name":"api","root":"/abs/api","on":"main"}], "takes":"api", "set_up":true,
+ "branch":"argus/3-sort-the-list", "from":"main"}
+```
+
+`ready` is a repository with a commit, `empty` one without, `folder` a folder outside git,
+`gone` a folder that is not there, and `shut` one that cannot be worked in (`why` says the
+reason). `inside` has the repositories that lie directly in a plain folder (at most 12), and
+`takes` the one that the work would take by itself: the only one, or the one in which the issue's
+service lies. `set_up` says whether Argus may make the folder a repository. It may not when
+there are repositories in it, for the home folder and what is around it, for the folders of a
+home such as Documents and Downloads, and for a folder of the system or a whole disk. In the home
+folder, what is around it and those folders of it, `inside` stays empty as well. `branch`
+and `from` are the names a run would use now. They are empty while there is no repository to use.
+
+`POST board/issues/<id>/place`, only from this machine, does what a person clicked, and answers
+`{"issue":Issue,"text":"…","left_out":0}`, where `text` is the sentence to show, and `left_out`
+the number of files that a first commit does not have and a person may miss there:
+
+- `{"do":"init"}` runs `git init` where there is no repository, and makes the first commit of the
+  files. Files that look like keys or passwords and folders that tools make again (`node_modules`,
+  `.venv`, `target` beside a `Cargo.toml` and the like) are left out and named in `text`. No hook
+  runs, and a folder with more than 20,000 files is refused. The project keeps its id.
+- `{"do":"use","root":"/abs"}` takes the repository or folder `root`. The issues of the project,
+  its contexts, statuses, notes and AI rules go to the project over that folder. Only this issue
+  goes when the project's own folder is a repository that works, or when it holds several
+  repositories: a context that other issues use too is copied then, once. Numbers stay as they are
+  when the other project has no issues, and go on after its last one otherwise. It is refused for an
+  issue that has a worktree, unless the folder of its repository is gone: then the worktrees are
+  connected with the repository at the new place. It is refused as well while a model works on one of
+  the issues. A project that is listed for `root` already keeps its id and its name.
+
+Before a run with mode `work` the same is done without a click when `takes` names a repository.
 
 ### Facts after a run
 

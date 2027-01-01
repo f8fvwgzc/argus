@@ -35,10 +35,12 @@ use gpui::{AppContext as _, Context, Entity, EventEmitter, SharedString, Subscri
 use serde_json::{Value, json};
 
 use super::after::{AfterFacts, Ask};
+use super::ground::{self, News, Places};
 use super::pending::{Pending, not_started};
 use super::plan;
 use crate::api::board::{
-    self, After, BoardContext, BoardResponse, Column, ColumnsResponse, Issue, IssueRun, PlanTask, Refine, Routes,
+    self, After, BoardContext, BoardResponse, Column, ColumnsResponse, Issue, IssueRun, Placed, PlanTask, Refine,
+    Routes, WorkPlace,
 };
 use crate::api::providers::Use;
 use crate::api::{ApiError, Client};
@@ -344,6 +346,14 @@ pub struct BoardData {
     kinds: Arc<Vec<Column>>,
     /// What is known of the work of an issue after its run.
     after: AfterFacts,
+    /// Where the work on the open issue will be done, while it has no worktree.
+    places: Places,
+    /// The issue whose folder is being set up or changed.
+    placing: Option<String>,
+    /// The issue whose work did not start, and the message that said why.
+    refused: Option<(String, Instant)>,
+    /// The open issue and the project it was in.
+    open_in: Option<(SharedString, String)>,
     /// What a model proposes for one task of an issue, or still writes, by issue id.
     refines: HashMap<String, Refine>,
     /// The task each of them was asked for, as it stood then.
@@ -372,6 +382,10 @@ impl BoardData {
             columns: HashMap::new(),
             kinds: Arc::new(board::default_columns()),
             after: AfterFacts::default(),
+            places: Places::default(),
+            placing: None,
+            refused: None,
+            open_in: None,
             refines: HashMap::new(),
             asked: HashMap::new(),
             shown: false,
@@ -437,6 +451,19 @@ impl BoardData {
     /// say; that is no error.
     pub fn after(&self, issue: &str) -> Option<&Arc<After>> {
         self.after.of(issue)
+    }
+
+    /// Where the work on an issue will be done, and what is missing for that. `None`: it has a
+    /// worktree already and the folder of its repository is there, nothing is known yet, or the
+    /// engine is one before 0.10.1.
+    pub fn work_place(&self, issue: &Issue) -> Option<&WorkPlace> {
+        let place = self.places.of(&issue.id)?.as_ref();
+        ground::tells(place, issue.has_worktree()).then_some(place)
+    }
+
+    /// The folder of this issue is being set up, or the issue goes to another one.
+    pub fn is_placing(&self, issue: &str) -> bool {
+        self.placing.as_deref() == Some(issue)
     }
 
     /// GitHub is being asked about the pull request of this issue.
@@ -516,6 +543,7 @@ impl BoardData {
             self.after.saw_changes(Instant::now());
         }
         let comes = self.after.page(issue.as_deref()) || comes || fresh;
+        self.stay_with_issue(cx);
         if !self.wanted(cx) {
             self.poll = None;
         } else if self.poll.is_none() || comes {
@@ -543,7 +571,9 @@ impl BoardData {
                     .await;
                 let columns = weak.update(cx, |this, cx| {
                     this.apply(answer, changes, cx);
+                    this.stay_with_issue(cx);
                     this.ask_after(cx);
+                    this.ask_place(cx);
                     this.columns_wanted(cx)
                 });
                 let Ok(columns) = columns else { return };
@@ -726,6 +756,91 @@ impl BoardData {
         .detach();
         if ask == Ask::Remote {
             cx.notify();
+        }
+    }
+
+    /// Asks where the work on the open issue will be done, while it has no worktree. With one it
+    /// is asked only when the folder of the project is not there.
+    fn ask_place(&mut self, cx: &mut Context<Self>) {
+        let state = self.state.read(cx);
+        let open = state.shows_issue().and_then(|id| self.issue(id));
+        let wanted = |i: &&Issue| !i.has_worktree() || state.project(&i.project_id).is_none_or(|p| p.missing);
+        let Some(issue) = open.filter(wanted).map(|i| i.id.clone()) else {
+            return;
+        };
+        let client = state.client();
+        let Some(previous) = self.places.next(&issue, Instant::now()) else {
+            return;
+        };
+        let path = board::place_path(&issue);
+        let task = cx.background_spawn(async move { fetch::<WorkPlace>(&client, &path, previous) });
+        cx.spawn(async move |weak, cx| {
+            let answer = task.await;
+            weak.update(cx, |this, cx| {
+                match this.places.answered(&issue, answer, Instant::now()) {
+                    News::Nothing => {}
+                    News::Changed => cx.notify(),
+                    News::Found(place) => {
+                        this.found(&issue, format!("Found the repository {place}."), Tone::Ok, cx);
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// There is a repository for an issue now: says so, in the place of the message that there
+    /// is none.
+    fn found(&mut self, issue: &str, text: String, tone: Tone, cx: &mut Context<Self>) {
+        let refused = self.refused.take_if(|(id, _)| id == issue);
+        self.state.update(cx, |state, cx| {
+            if let Some((_, at)) = refused {
+                state.take_back(at, cx);
+            }
+            state.say(text, tone, cx);
+            state.refresh(cx);
+        });
+    }
+
+    /// Sets up the folder of an issue, or takes another one for it, as `body` says.
+    pub fn take_place(&mut self, id: &str, body: Value, cx: &mut Context<Self>) {
+        if self.placing.is_some() {
+            return;
+        }
+        self.placing = Some(id.to_string());
+        let (path, id) = (board::place_path(id), id.to_string());
+        let answered = move |this: &mut Self, answer: Result<Placed, ApiError>, cx: &mut Context<Self>| {
+            this.placing = None;
+            match answer {
+                Ok(placed) => {
+                    this.places = Places::default();
+                    this.put_issue(placed.issue);
+                    this.stay_with_issue(cx);
+                    // A file that is not in the commit may be missed: that stays to be read.
+                    let tone = if placed.left_out > 0 { Tone::Warn } else { Tone::Ok };
+                    this.found(&id, placed.text, tone, cx);
+                }
+                Err(error) => this.say(error.to_string(), cx),
+            }
+        };
+        // Many files take a while to go into a first commit.
+        self.call(move |c| post_slow(c, &path, &body), answered, cx);
+    }
+
+    /// The open issue went to another project, the one of its repository: the page goes with it.
+    fn stay_with_issue(&mut self, cx: &mut Context<Self>) {
+        let open = self.state.read(cx).shows_issue().cloned();
+        let now = open.and_then(|id| Some((id.clone(), self.issue(&id)?.project_id.clone())));
+        let before = std::mem::replace(&mut self.open_in, now);
+        if let (Some((was, from)), Some((is, to))) = (before, &self.open_in)
+            && was == *is
+            && from != *to
+        {
+            let to = SharedString::from(to.clone());
+            self.state
+                .update(cx, |state, cx| state.issue_went(&was, &from, &to, cx));
         }
     }
 
@@ -1200,6 +1315,8 @@ impl BoardData {
                     }
                     if let Some(why) = not_started(&error) {
                         this.say(why, cx);
+                        let said = this.state.read(cx).message.as_ref().map(|m| m.at);
+                        this.refused = said.map(|at| (id.clone(), at));
                     }
                 }
             }

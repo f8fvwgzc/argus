@@ -49,8 +49,8 @@ use super::conversation::{
 };
 use super::stages::{self, Mark};
 use super::task_sheet::{self, Tab, TaskSheet};
-use super::{BoardData, context, panel, place, plan, talk::TalkView};
-use crate::api::board::{After, Issue};
+use super::{BoardData, context, ground, panel, place, plan, talk::TalkView};
+use crate::api::board::{After, Issue, WorkPlace};
 use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::ui::chat::{column, words};
@@ -76,10 +76,14 @@ pub(super) enum Field {
     Plan,
 }
 
-/// Why the work on an issue cannot start now; `None` when "Start" works.
-pub(super) fn cannot_start(issue: &Issue) -> Option<String> {
+/// Why the work on an issue cannot start now; `None` when "Start" works. `place`: where it will
+/// be done, as far as it is known.
+pub(super) fn cannot_start(issue: &Issue, place: Option<&WorkPlace>) -> Option<String> {
     if issue.is_running() {
         return Some("It is answering. Wait for the answer, or stop it.".into());
+    }
+    if let Some(needs) = place.and_then(ground::needs) {
+        return Some(needs.title.into());
     }
     issue.routes.work.error.as_ref().map(|error| error.replace('`', ""))
 }
@@ -1025,13 +1029,15 @@ impl IssueView {
     /// The card "What Codex gets": the contexts, the service, and where the work will be.
     fn gets_card(&self, issue: &Issue, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let left = |button: AnyElement| h_flex().child(button).into_any_element();
-        let (branch, worktree) = place::facts(issue, self.worktree_branch(issue, cx), &self.data, p, cx);
+        let of_worktree = self.worktree_branch(issue, cx);
+        let facts = place::facts(issue, of_worktree, &cx.entity(), &self.data, p, cx);
         let mut rows = vec![("Contexts", self.contexts(issue, p, cx))];
         if let Some(service) = self.service_button(issue, cx) {
             rows.push(("Service", left(service)));
         }
-        rows.push(("Branch", branch));
-        rows.push(("Folder", worktree));
+        rows.extend(facts.repository.map(|value| ("Repository", value)));
+        rows.push(("Branch", facts.branch));
+        rows.push(("Folder", facts.worktree));
         let rows = rows.into_iter().map(|(label, value)| {
             Self::fact(label, value, 76., p)
                 .px(theme::LG)
@@ -1245,28 +1251,28 @@ mod tests {
     fn start_says_why_it_cannot_start() {
         let mut issue = Issue::default();
         assert_eq!(
-            cannot_start(&issue),
+            cannot_start(&issue, None),
             None,
             "an older engine names no routes: it may start"
         );
         issue.routes.work.error = Some("Codex is not signed in. Run `codex login` in Terminal.".into());
         assert_eq!(
-            cannot_start(&issue).as_deref(),
+            cannot_start(&issue, None).as_deref(),
             Some("Codex is not signed in. Run codex login in Terminal.")
         );
         // Asking and planning may work where the work cannot start.
         issue.routes.discuss.error = None;
-        assert!(cannot_start(&issue).is_some());
+        assert!(cannot_start(&issue, None).is_some());
         // An answer that is being written comes first: it ends, the other reason stays.
         issue.run.state = "running".into();
         assert_eq!(
-            cannot_start(&issue).as_deref(),
+            cannot_start(&issue, None).as_deref(),
             Some("It is answering. Wait for the answer, or stop it.")
         );
         issue.routes.work.error = None;
-        assert!(cannot_start(&issue).is_some());
+        assert!(cannot_start(&issue, None).is_some());
         issue.run.state = "idle".into();
-        assert_eq!(cannot_start(&issue), None);
+        assert_eq!(cannot_start(&issue, None), None);
     }
 
     fn flight() -> Option<Flight> {

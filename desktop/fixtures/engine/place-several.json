@@ -1,0 +1,22 @@
+{
+  "state": "folder",
+  "root": "/work/two",
+  "on": "",
+  "why": "",
+  "inside": [
+    {
+      "name": "api",
+      "root": "/work/two/api",
+      "on": "main"
+    },
+    {
+      "name": "web",
+      "root": "/work/two/web",
+      "on": "main"
+    }
+  ],
+  "takes": "",
+  "set_up": false,
+  "branch": "",
+  "from": ""
+}

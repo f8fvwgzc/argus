@@ -1,0 +1,67 @@
+{
+  "issue": {
+    "id": "bcba29839b1aeeb0",
+    "project_id": "5140e04bc4f201cd",
+    "number": 1,
+    "title": "Two services",
+    "body": "",
+    "status": "backlog",
+    "position": 1.0,
+    "contexts": [],
+    "branch": "",
+    "worktree": null,
+    "session_id": null,
+    "plan": "",
+    "created_at": 1798812734,
+    "updated_at": 1798812734,
+    "run": {
+      "state": "idle",
+      "mode": null,
+      "use": null,
+      "started_at": 0,
+      "error": null,
+      "last": ""
+    },
+    "use": null,
+    "routes": {
+      "discuss": {
+        "use": {
+          "provider": "codex",
+          "model": "",
+          "effort": ""
+        },
+        "provider": "Codex",
+        "label": "Codex's own setting",
+        "why": "The default",
+        "error": null
+      },
+      "plan": {
+        "use": {
+          "provider": "codex",
+          "model": "",
+          "effort": ""
+        },
+        "provider": "Codex",
+        "label": "Codex's own setting",
+        "why": "The default",
+        "error": null
+      },
+      "work": {
+        "use": {
+          "provider": "codex",
+          "model": "",
+          "effort": ""
+        },
+        "provider": "Codex",
+        "label": "Codex's own setting",
+        "why": "The default",
+        "error": null
+      }
+    },
+    "column": "",
+    "service": "",
+    "tasks": []
+  },
+  "text": "This issue is in api now.",
+  "left_out": 0
+}
