@@ -36,7 +36,7 @@ argus-bench     benchmark runner, argus ab, AGENTS.md texts       -> core, store
 argus-memory    long-term memory: retain, recall, pages, episodes -> core, store, retrieve, index
 argus-projects  projects, services, Codex sessions, git steps  -> core, usage
 argus-providers AI providers: settings, keys, models, routes     -> core, projects
-argus-board     issue board and its runs on every provider       -> core, store, projects, providers, memory
+argus-board     issue board, its runs on every provider, chats with the own agent -> core, store, projects, providers, memory
 argus-agent     Reviewer agent and the loop for an API provider  -> core, store, projects, providers, memory
 argus-local     open-weight models on this computer              -> core, projects, providers
 argus-chat      chats with Codex through its own server          -> core, projects
@@ -1147,6 +1147,7 @@ The issues of a project, their contexts, and the runs of a model on them
 | `lib.rs`, `model.rs`, `rows.rs` | The endpoints, the checks of what they are given, the records |
 | `tasks.rs` | The tasks of a plan: read from its last section, written for the model that works on them |
 | `route.rs`, `start.rs`, `prompt.rs` | Which model does a run, what it is told (brief, issue, what was said since with another provider) and where it works |
+| `chats.rs`, `chats/turn.rs` | Chats with Argus's own agent (`desktop/DESIGN.md` section 14): their records, endpoints and turns |
 | `cli.rs`, `codex.rs`, `claude.rs`, `events.rs` | How each CLI is called, and its output lines read as one kind of event |
 | `run.rs`, `follow.rs`, `ask.rs` | The runs that are going on and their stop (a CLI's process with its family: `family.rs` of `argus-core`), following a CLI's run, asking an API through `Host::ask` |
 | `steps.rs`, `talk.rs`, `job.rs` | The run as rows of the issue's conversation, and what is kept at its end: the answer, the plan, the thread, the episode; for a run of the queue, the mark of its task and the start of the next one |

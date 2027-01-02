@@ -258,7 +258,7 @@ impl Local {
 
     /// The models that Argus lets the user choose for Codex in an issue or a rule.
     pub fn of_provider(&self, answer: Value) -> Value {
-        self.to_choose(answer, listed::of_provider)
+        self.to_choose(answer, listed::of_provider, false)
     }
 
     /// Those that are set up, for Argus's own agent.
@@ -268,18 +268,19 @@ impl Local {
         models.map(listed::near).collect()
     }
 
-    /// Those of a chat.
+    /// Those of a chat. They are there without Codex too: Argus's own agent works with them.
     pub fn of_chats(&self, answer: Value) -> Value {
-        self.to_choose(answer, listed::of_chats)
+        self.to_choose(answer, listed::of_chats, true)
     }
 
     /// `answer`, in which `models` are those that Codex says it has, with the ones of this computer
     /// as they are set now. Codex knows of a change only when it has read its list again.
-    fn to_choose(&self, mut answer: Value, shape: fn(&Model) -> Value) -> Value {
+    /// `alone`: also where Codex has none.
+    fn to_choose(&self, mut answer: Value, shape: fn(&Model) -> Value, alone: bool) -> Value {
         if let Some(list) = answer.get_mut("models").and_then(Value::as_array_mut) {
             list.retain(|model| !model["id"].as_str().is_some_and(|id| id.starts_with(LOCAL)));
             let saved = lock(&self.saved);
-            let models = saved.models.iter().filter(|_| saved.on && !list.is_empty());
+            let models = saved.models.iter().filter(|_| saved.on && (alone || !list.is_empty()));
             let models: Vec<Value> = models.map(shape).collect();
             list.extend(models);
         }

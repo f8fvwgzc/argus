@@ -112,7 +112,11 @@ pub struct TestHost {
     /// Argus's own agent, what it was asked, and the conversations it can go on in.
     pub own: Mutex<Arc<Own>>,
     pub own_asked: Mutex<Vec<(PathBuf, WorkAsk)>>,
+    /// Whether it got the tools that change files, by turn.
+    pub own_writes: Mutex<Vec<bool>>,
     pub open_threads: Mutex<Vec<String>>,
+    /// Tokens of the last request in each of them.
+    pub own_size: Mutex<Option<u64>>,
     /// The GitHub CLI of a test; none unless it makes one.
     pub gh: Mutex<Option<PathBuf>>,
     /// What the Reviewer and the profiles have, and the work a review was looked for:
@@ -219,12 +223,17 @@ impl Host for TestHost {
     fn work(&self, turn: &OwnTurn, hear: &mut dyn FnMut(Heard)) -> Worked {
         let asked = (turn.dir.to_path_buf(), turn.ask.clone());
         self.own_asked.lock().unwrap().push(asked);
+        self.own_writes.lock().unwrap().push(turn.write);
         let own = self.own.lock().unwrap().clone();
         own(turn.dir, &turn.ask, hear)
     }
 
     fn goes_on(&self, thread: &str, _pick: &Use) -> bool {
         self.open_threads.lock().unwrap().iter().any(|open| open == thread)
+    }
+
+    fn size_of(&self, _thread: &str) -> Option<u64> {
+        *self.own_size.lock().unwrap()
     }
 
     // Never the one of this machine.
@@ -374,7 +383,9 @@ impl Bench {
                 Worked::failed(ask.thread.clone(), "no agent in this test".into())
             })),
             own_asked: Mutex::default(),
+            own_writes: Mutex::default(),
             open_threads: Mutex::default(),
+            own_size: Mutex::default(),
             gh: Mutex::default(),
             review: Mutex::default(),
             reviews_asked: Mutex::default(),

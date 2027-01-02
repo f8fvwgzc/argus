@@ -2219,6 +2219,20 @@ whatever its threads do, and ends one that says nothing at all in three times 8 
 who only looks starts one that failed, or one without a sign-in, again after 30 s at the earliest. A daemon that ends
 interrupts the turns and ends Codex with its commands, within 4.5 s.
 
+**Chats with Argus's own agent.** A chat whose model is one of this computer (`local/…`) is none of Codex's. `argus-board`
+keeps it (`src/chats.rs`, a record of the kind `own_chat`, its rows as those of an issue), and its ids begin with `own-`. The
+daemon decides by that id, and for a new chat by the model, or by Codex's own setting when none is named
+(`argus-proxy/src/server/chats.rs`). The endpoints and the answers are those below, with these differences:
+
+- A Thread has `"agent":"argus"`, and so has a model of this computer in `models`, which also has its `window`.
+- `access` is `read` or `work`; every other value reads only. A chat with `work` has a worktree of its own, unless the
+  folder is a worktree already.
+- `send` is refused while a turn runs, and so are pictures, a model of Codex, and `answer`, `fork` and `release`.
+- `GET chat/threads` has both kinds, the newest first. Its cursor says up to where those of Argus were shown, and where Codex
+  goes on. Without Codex it answers with Argus's own and says why the others are missing, in `error`.
+- From 60% of the window on the next turn begins a new conversation with the last of what was said, a quarter of the room at
+  most (`chats/turn.rs`).
+
 | Endpoint (callers on this machine only) | Body → answer |
 |---|---|
 | `GET chat` | what Codex is, below, and the chats this daemon has open. From memory, for a page that asks every second |

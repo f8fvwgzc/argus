@@ -1,4 +1,5 @@
-//! One chat: its header, the conversation, the plan, what Codex asks, and the box under it.
+//! One chat, with Codex or with Argus's own agent: its header, the conversation, the plan, what Codex
+//! asks, and the box under it.
 //!
 //! The conversation is asked for what is new (`follow.rs`): often while Codex works, now and then
 //! while it rests, since a terminal can go on with the same chat. What is written stays in the box
@@ -27,7 +28,7 @@ use super::pictures::{self, Pictures};
 use super::question::QuestionCard;
 use super::{ChatData, words};
 use crate::api::ApiError;
-use crate::api::chat::{ChatDetail, PlanStep, Thread};
+use crate::api::chat::{ChatDetail, ChatModel, PlanStep, Thread};
 use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::ui::chat::{Block, ChatView, busy_dots, column};
@@ -72,7 +73,7 @@ pub struct ChatPage {
 
 impl ChatPage {
     pub fn new(state: Entity<AppState>, data: Entity<ChatData>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = composer::input("Message to Codex", window, cx);
+        let input = composer::input("Message", window, cx);
         let title = cx.new(|cx| InputState::new(window, cx).placeholder("Name of the chat"));
         let pictures = cx.new(|_| Pictures::new(state.clone()));
         let subscriptions = vec![
@@ -303,7 +304,8 @@ impl ChatPage {
             return;
         };
         let (text, images) = (composer::text(&self.input, cx), self.pictures.read(cx).paths());
-        if text.is_empty() && images.is_empty() {
+        let is_empty = text.is_empty() && images.is_empty();
+        if is_empty || (chat.is_own() && !images.is_empty()) {
             return;
         }
         let message = self.picks.message(text, images, &chat);
@@ -362,7 +364,7 @@ impl ChatPage {
     fn header(&self, chat: &Thread, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let mut lead = vec![
             client_icon(&chat.source).size(px(15.)).flex_none().into_any_element(),
-            div().flex_none().child("Codex").into_any_element(),
+            div().flex_none().child(words::agent(chat.is_own())).into_any_element(),
         ];
         let project = chat.project_id.clone().zip(chat.project.clone());
         if let Some((id, name)) = project {
@@ -446,11 +448,13 @@ impl ChatPage {
                 } else {
                     act("Archive", |data, id, cx| data.archive(id, true, cx))
                 };
-                menu.item(copy("Copy chat id", chat.id.clone()))
-                    .separator()
-                    .item(act("Go on in a copy", ChatData::fork))
-                    .item(to_terminal)
-                    .item(act("Compact now", ChatData::compact).disabled(!free))
+                let menu = menu.item(copy("Copy chat id", chat.id.clone())).separator();
+                // A copy and a terminal are Codex's.
+                let menu = match chat.is_own() {
+                    true => menu,
+                    false => menu.item(act("Go on in a copy", ChatData::fork)).item(to_terminal),
+                };
+                menu.item(act("Compact now", ChatData::compact).disabled(!free))
                     .separator()
                     .item(archive.disabled(!rests))
             })
@@ -465,7 +469,10 @@ impl ChatPage {
         let model = words::model_name(models, &chat.model, &chat.effort);
         let tokens = chat.tokens.as_ref();
         let facts = tokens.map(|t| reader::token_facts(&words::token_use(t)).join(" · "));
-        let fill = tokens.and_then(|t| words::fill(t, words::compacts_at(state.status_json.as_deref(), chat)));
+        let fill = tokens.and_then(|t| match chat.is_own() {
+            true => words::own_fill(t),
+            false => words::fill(t, words::compacts_at(state.status_json.as_deref(), chat)),
+        });
         let mut lines = Vec::new();
         if !model.is_empty() || facts.is_some() {
             lines.push(
@@ -512,7 +519,7 @@ impl ChatPage {
         });
         lines.extend(row.map(|did| reader::fact("chat-argus", icons::dense::scissors(), did)));
         // A question needs the room more.
-        let status = status.iter().filter(|_| !chat.is_waiting());
+        let status = status.iter().filter(|_| !chat.is_waiting() && !chat.is_own());
         lines.extend(status.flat_map(|status| obstacles(status, p)));
         lines
     }
@@ -538,7 +545,8 @@ impl ChatPage {
     fn status(&self, chat: &Thread, p: &Palette, cx: &Context<Self>) -> Option<AnyElement> {
         let data = self.data.read(cx);
         let row = || h_flex().w_full().pb(theme::SM).gap(theme::SM).text_size(theme::LABEL);
-        let codex = data.status.as_ref().map(|s| s.codex.error.replace('`', ""));
+        let codex = data.status.as_ref().filter(|_| !chat.is_own());
+        let codex = codex.map(|s| s.codex.error.replace('`', ""));
         let trouble = self
             .error
             .as_ref()
@@ -624,22 +632,34 @@ impl ChatPage {
 
     fn message_box(&self, chat: &Thread, p: &Palette, cx: &Context<Self>) -> AnyElement {
         let data = self.data.read(cx);
-        let models = data.status.as_ref().map(|s| s.models.as_slice()).unwrap_or_default();
+        let own = chat.is_own();
+        // A chat stays with the agent it began with, and with its model when that is none of these.
+        let models = data.status.iter().flat_map(|s| &s.models);
+        let models: Vec<ChatModel> = models
+            .filter(|m| m.is_own() == own || m.id == chat.model)
+            .cloned()
+            .collect();
         let full = data.status.as_ref().is_some_and(|s| s.defaults.full_access);
         let (active, sending) = (chat.is_active(), data.is_sending(&chat.id));
         let access = self.picks.access.as_deref().unwrap_or(&chat.access);
         let note = if chat.is_waiting() {
             "Read after your answer."
+        } else if active && own {
+            "Argus agent is at work. Stop it, or wait until it is done."
         } else if active {
             "Codex is at work: a message goes into this turn."
+        } else if own && !self.pictures.read(cx).is_empty() {
+            pictures::NOT_OWN
+        } else if self.picks.is_other_model(chat) && own {
+            "The other model begins with a short form of this chat."
         } else if self.picks.is_other_model(chat) {
             "Codex then reads this chat again once, without the cache."
         } else {
-            words::access_text(words::access(access), full)
+            words::access_text(words::access_of(own, access), full)
         };
         let pick = self.picks.model.clone().unwrap_or_else(|| Pick::of(chat));
         let (to_access, to_model) = (cx.entity(), cx.entity());
-        let access = access_button(access, full, active, p, move |access, cx| {
+        let access = access_button(own, access, full, active, p, move |access, cx| {
             to_access.update(cx, |this, cx| {
                 this.picks.access = Some(access.to_string());
                 cx.notify();
@@ -647,10 +667,11 @@ impl ChatPage {
         });
         let model = ModelButtons {
             id: "chat-model",
-            models,
+            models: &models,
             chosen: Some(&pick),
             as_set: None,
             disabled: active,
+            no_codex: None,
         };
         let model = model.build(p, move |pick, cx| {
             to_model.update(cx, |this, cx| {
@@ -663,7 +684,15 @@ impl ChatPage {
             true => Vec::new(),
             false => std::iter::once(access).chain(model).collect(),
         };
-        let empty = composer::text(&self.input, cx).is_empty() && self.pictures.read(cx).is_empty();
+        let (has_words, has_pictures) = (
+            !composer::text(&self.input, cx).is_empty(),
+            !self.pictures.read(cx).is_empty(),
+        );
+        let empty = if own {
+            !has_words || has_pictures
+        } else {
+            !has_words && !has_pictures
+        };
         let send = Button::new("chat-send")
             .label("Send")
             .primary()
@@ -677,9 +706,8 @@ impl ChatPage {
             composer::stop_button("chat-stop", move |cx| data.update(cx, |data, cx| data.stop(&id, cx)))
                 .into_any_element()
         });
-        let actions = std::iter::once(pictures::button("chat-pictures", &self.pictures))
-            .chain(stop)
-            .chain([send.into_any_element()]);
+        let pictures = (!own).then(|| pictures::button("chat-pictures", &self.pictures));
+        let actions = pictures.into_iter().chain(stop).chain([send.into_any_element()]);
         composer::composer_with(
             &self.input,
             pictures::extras(&self.pictures, &self.input, p, cx),

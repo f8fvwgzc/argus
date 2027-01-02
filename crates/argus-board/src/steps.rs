@@ -39,6 +39,8 @@ pub(crate) struct Steps {
     over: bool,
     /// How many tools the model used.
     pub used: usize,
+    /// Of a chat: the row of the run, which is its last one.
+    ends: Option<Item>,
 }
 
 impl Steps {
@@ -60,6 +62,7 @@ impl Steps {
             text: None,
             over: false,
             used: 0,
+            ends: None,
         };
         steps.change(host, steps.asked, |_| {});
         if let Some(team) = team {
@@ -70,6 +73,28 @@ impl Steps {
         if let Some(note) = &task.note {
             steps.note(host, note);
         }
+        steps
+    }
+
+    /// The developer's words in the chat `id`, and the turn that answers them. What it was and what
+    /// it took stands behind its steps, as in the chats with Codex.
+    pub(crate) fn of_chat(host: &dyn Host, id: &str, talk: &Arc<Talk>, text: &str, mode: Mode, ran: Ran) -> Steps {
+        let asked = talk.add(Item::new(Kind::User, text));
+        let steps = Steps {
+            issue: Some(id.to_string()),
+            talk: talk.clone(),
+            asked,
+            run: Open {
+                seq: 0,
+                since: Instant::now(),
+            },
+            tools: HashMap::new(),
+            text: None,
+            over: false,
+            used: 0,
+            ends: Some(Item::run(mode, ran)),
+        };
+        steps.change(host, asked, |_| {});
         steps
     }
 
@@ -89,6 +114,7 @@ impl Steps {
             text: None,
             over: false,
             used: 0,
+            ends: None,
         }
     }
 
@@ -97,7 +123,7 @@ impl Steps {
     }
 
     /// Add a note to the developer, unless it was made before and still holds.
-    fn note(&mut self, host: &dyn Host, note: &str) {
+    pub(crate) fn note(&mut self, host: &dyn Host, note: &str) {
         if self.over || self.talk.noted(note) {
             return;
         }
@@ -223,6 +249,9 @@ impl Steps {
             self.change(host, seq, |_| {});
         }
         let ms = self.run.since.elapsed().as_millis() as u64;
+        if let Some(row) = self.ends.take() {
+            self.run.seq = self.talk.add(row);
+        }
         self.change(host, self.run.seq, |item| {
             item.ms = ms as i64;
             item.tokens = tokens;

@@ -986,7 +986,7 @@ fn chat_threads(dir: &Path, query: &str) -> Result<Value, ApiError> {
     let from = param("cursor").parse().unwrap_or(0);
     let next = (chats.len() > from + CHATS).then(|| (from + CHATS).to_string());
     let chats: Vec<Value> = chats.into_iter().skip(from).take(CHATS).collect();
-    Ok(serde_json::json!({ "threads": chats, "next": next }))
+    Ok(serde_json::json!({ "threads": chats, "next": next, "error": answer["error"] }))
 }
 
 fn read_or(dir: &Path, name: &str, fallback: &str) -> Result<Value, ApiError> {
@@ -2473,6 +2473,9 @@ mod tests {
             );
         }
         assert!(status("chat-starting").codex.is_starting());
+        // Without Codex there are the chats with a model of this computer.
+        let own = status("chat-own");
+        assert!(!own.codex.ready && own.has_chats() && own.threads.iter().all(chat::Thread::is_own));
         assert!(!status("chat-around").is_through() && status("chat-around").wrap.state == "untrusted");
         assert!(status("chat-none").codex.ready && status("chat-none").threads.is_empty());
         let threads = chat::threads_path(&chat::ThreadsQuery::default());

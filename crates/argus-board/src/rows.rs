@@ -1,5 +1,6 @@
 //! Issues, their conversations and contexts as records of the daemon's database.
 
+use crate::chats::Chat;
 use crate::model::{default_columns, Column, Context, Issue};
 use crate::talk::Item;
 use anyhow::{anyhow, Context as _, Result};
@@ -20,6 +21,9 @@ const COUNTER: &str = "issue_counter";
 const ITEM: &str = "issue_item";
 /// The brief an issue's questions to an API start with, under the issue's id.
 const BRIEF: &str = "issue_brief";
+
+/// A chat with Argus's own agent; its rows are of the kind [`ITEM`], under the id of the chat.
+const CHAT: &str = "own_chat";
 
 /// The columns of a project's board, in their order, under the project's id. A project
 /// without the record has the six of [`default_columns`].
@@ -254,6 +258,24 @@ impl Rows<'_> {
 
     pub(crate) fn put_brief(&self, issue: &str, brief: &str, now: i64) -> Result<()> {
         self.0.put_records(&[record(BRIEF, issue, issue, 0, now, &brief)?])
+    }
+
+    /// The chats with Argus's own agent, in the order they were begun.
+    pub(crate) fn chats(&self) -> Result<Vec<Chat>> {
+        let records = self.0.list_records(CHAT, "", i64::MIN)?;
+        // One that another version wrote and this one cannot read must not hide the others.
+        Ok(records.iter().filter_map(|r| read(r).ok()).collect())
+    }
+
+    pub(crate) fn chat(&self, id: &str) -> Result<Chat> {
+        let found = self.0.get_record(CHAT, id)?;
+        read(&found.ok_or_else(|| anyhow!("no such chat: {id}"))?)
+    }
+
+    pub(crate) fn put_chat(&self, chat: &Chat) -> Result<()> {
+        let c = chat;
+        self.0
+            .put_records(&[record(CHAT, &c.id, &c.project_id, c.created_at, c.updated_at, c)?])
     }
 
     /// The contexts of `project`, or ("") of all projects, oldest first.

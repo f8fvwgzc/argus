@@ -13,6 +13,7 @@
 //! | `follow`, `cli`, `codex`, `claude`, `permissions`, `events` | a run of a CLI: its process and what it prints |
 //! | `ask` | a run over an API that only reads |
 //! | `own` | a run of Argus's own agent, which works over an API and changes files |
+//! | `chats` | chats with that agent and an open-weight model, which need no Codex |
 //! | `visit` | a turn of an agent for a team's workspace, beside which nobody sits: what it can reach, and what came of it |
 //! | `walls` | a command of Argus's own agent: what it reaches, and how it ends |
 //! | `after` | what the work of an issue has come to: changes, conflicts, pull request, review, recording |
@@ -22,6 +23,7 @@
 
 mod after;
 mod ask;
+mod chats;
 mod claude;
 mod cli;
 mod codex;
@@ -54,6 +56,8 @@ use argus_projects::checkout;
 pub use argus_projects::{Call, ProjectInfo};
 use argus_providers::{Answer, ApiAsk, Heard, ProviderId, Providers, Tokens, Use, Worked};
 use argus_store::GraphStore;
+pub use chats::ChatsAsk;
+use chats::Known;
 pub use cli::There;
 pub use events::step_there;
 use model::{default_columns, shown_in, Column, Context, Fields, Issue, Queue, QueueState, Status};
@@ -167,6 +171,10 @@ pub trait Host: Send + Sync + 'static {
     /// Whether that agent can go on in the conversation `thread` with the model of `pick`. Else
     /// it is told everything from the beginning, in a new one.
     fn goes_on(&self, thread: &str, pick: &Use) -> bool;
+    /// Tokens of the last request in that conversation, when that is known.
+    fn size_of(&self, _thread: &str) -> Option<u64> {
+        None
+    }
     /// The GitHub CLI; `None` when it is not installed.
     fn gh(&self) -> Option<PathBuf> {
         argus_core::programs::find_program("gh")
@@ -238,6 +246,7 @@ struct Shared {
     runs: Runs,
     talks: Talks,
     afters: Afters,
+    known: Known,
     /// Names this board among all that ever wrote to the database: a queue says which
     /// one runs it.
     engine: String,
@@ -250,6 +259,7 @@ impl Default for Shared {
             runs: Runs::default(),
             talks: Talks::default(),
             afters: Afters::default(),
+            known: Known::default(),
             engine: new_id("engine"),
         }
     }
@@ -419,14 +429,15 @@ impl Board {
     /// Bring home the issues and contexts of projects that are listed under another id now.
     /// `formerly` leads from the ids they had to those they have. How many issues went.
     pub fn gather(&self, host: &dyn Host, formerly: &HashMap<String, String>) -> Result<usize> {
+        self.shared.gather_chats(host, formerly)?;
         self.shared.gather(host, formerly)
     }
 
-    /// Whether a model works on an issue of one of `projects` right now.
+    /// Whether a model works on an issue or in a chat of one of `projects` right now.
     pub fn works_for(&self, host: &dyn Host, projects: &[String]) -> Result<bool> {
         let issues = Rows(host.store()).issues("")?;
         let mut of_them = issues.iter().filter(|i| projects.contains(&i.project_id));
-        Ok(of_them.any(|i| self.shared.runs.running(&i.id)))
+        Ok(of_them.any(|i| self.shared.runs.running(&i.id)) || self.shared.chats_work_for(host, projects)?)
     }
 
     /// Whether a run changes files in the worktree `dir` right now. One that plans

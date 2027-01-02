@@ -215,6 +215,24 @@ impl Runs {
         lock(&self.table).works_in(&dir)
     }
 
+    /// The run of `id` works in `dir` from now on. Refused when it changes files and another agent
+    /// does so there already.
+    pub(crate) fn works_at(&self, id: &str, dir: &Path) -> Result<()> {
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let mut table = lock(&self.table);
+        if table.closed {
+            bail!(Refused::Closing);
+        }
+        let taken = table.works_in(&dir);
+        if let Some(entry) = table.entries.get_mut(id) {
+            if taken && entry.shown.mode == Some(Mode::Work) {
+                bail!(Refused::InUse);
+            }
+            entry.dir = Some(dir);
+        }
+        Ok(())
+    }
+
     /// Forget an issue that was deleted.
     pub(crate) fn forget(&self, issue: &str) {
         lock(&self.table).entries.remove(issue);
@@ -577,6 +595,21 @@ impl Slot {
         if let Some(entry) = lock(&self.shared.runs.table).entries.get_mut(&self.issue) {
             entry.shown.pick = Some(pick.clone());
         }
+    }
+
+    /// Start the run before it is known where it works, which [`Runs::works_at`] says then. It
+    /// ends with `stopper`, and shows as running until [`Runs::end`].
+    pub(crate) fn begin(mut self, stopper: Stopper) {
+        let mut table = lock(&self.shared.runs.table);
+        let closing = table.closed;
+        if let Some(entry) = table.entries.get_mut(&self.issue) {
+            if entry.stop || closing {
+                stopper.stop(closing);
+            }
+            entry.stopper = Some(stopper);
+        }
+        drop(table);
+        self.started = true;
     }
 
     /// Start the run, which works in `dir`, with `start`, which gives what it

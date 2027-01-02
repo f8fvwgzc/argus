@@ -175,6 +175,11 @@ pub fn goes_on(host: &dyn Host, thread: &str, pick: &argus_providers::Use) -> bo
     kept::goes_on(host, thread, pick)
 }
 
+/// Input tokens of the last request in the conversation `thread`.
+pub fn size_of(host: &dyn Host, thread: &str) -> Option<u64> {
+    kept::size_of(host, thread)
+}
+
 /// Forget the conversation `thread`, and with it those that nobody went on with for long.
 pub fn forget(host: &dyn Host, thread: &str) {
     kept::forget(host, Some(thread));

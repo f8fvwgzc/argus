@@ -6,7 +6,7 @@
 
 [package]
 name = "argus-desktop"
-version = "0.10.9"
+version = "0.10.10"
 edition = "2024"
 rust-version = "1.100.0"
 publish = false

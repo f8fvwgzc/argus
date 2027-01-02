@@ -77,6 +77,24 @@
    ],
    "effort": "low",
    "default": false
+  },
+  {
+   "id": "local/qwen3-4b",
+   "name": "Qwen3 4B",
+   "description": "",
+   "efforts": [
+    {
+     "id": "low",
+     "text": "Answers without thinking first"
+    },
+    {
+     "id": "medium",
+     "text": "Thinks first"
+    }
+   ],
+   "effort": "medium",
+   "default": false,
+   "agent": "argus"
   }
  ],
  "defaults": {
@@ -97,6 +115,7 @@
   "failed",
   "elsewhere",
   "empty",
-  "long"
+  "long",
+  "own"
  ]
 }

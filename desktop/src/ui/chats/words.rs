@@ -45,6 +45,40 @@ pub const ACCESS: [Access; 4] = [
     },
 ];
 
+/// What Argus's own agent may do. It cannot ask in the middle of its work, and changes files only
+/// where nobody else works.
+pub const OWN_ACCESS: [Access; 2] = [
+    Access {
+        id: "read",
+        name: "Read only",
+        text: "Argus agent reads the code and changes nothing.",
+    },
+    Access {
+        id: "work",
+        name: "Work in a worktree",
+        text: "Argus agent changes files in a git worktree, never in the project's own folder.",
+    },
+];
+
+/// Who answers in a chat. `own`: with a model of this computer.
+pub fn agent(own: bool) -> &'static str {
+    if own { "Argus agent" } else { "Codex" }
+}
+
+/// The accesses of a chat.
+pub fn accesses(own: bool) -> &'static [Access] {
+    if own { &OWN_ACCESS } else { &ACCESS }
+}
+
+/// The access `id` in a chat with this agent: Argus's own reads only where Codex would ask.
+pub fn access_of(own: bool, id: &str) -> &'static Access {
+    match access(id).id {
+        "read" | "ask" if own => &OWN_ACCESS[0],
+        _ if own => &OWN_ACCESS[1],
+        _ => access(id),
+    }
+}
+
 /// The access with this id; an unknown one is [`ACCESS`]'s default for new chats.
 pub fn access(id: &str) -> &'static Access {
     ACCESS.iter().find(|a| a.id == id).unwrap_or(&ACCESS[2])
@@ -241,6 +275,24 @@ pub fn compacts_at(status: Option<&Value>, chat: &Thread) -> Option<i64> {
     Some(most.filter(|most| *most > 0).map_or(limit, |most| limit.min(most)))
 }
 
+/// The tokens from which on Argus's own agent goes on with a short form of a chat.
+fn shortens_at(tokens: &ChatTokens) -> Option<i64> {
+    (tokens.window > 0).then_some(tokens.window * 60 / 100)
+}
+
+/// How full a chat with Argus's own agent is.
+pub fn own_fill(tokens: &ChatTokens) -> Option<Fill> {
+    let (used, limit) = (compact(tokens.context), shortens_at(tokens)?);
+    (tokens.context > 0).then(|| Fill {
+        share: tokens.context as f64 / limit as f64,
+        of: format!("{used} of {}", compact(limit)),
+        text: format!(
+            "{used} tokens. From {} on, the next message goes with a short form of the conversation.",
+            compact(limit)
+        ),
+    })
+}
+
 /// How full a chat is, and what happens when it is.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fill {
@@ -412,6 +464,22 @@ mod tests {
 
     fn ids(chats: &[Thread]) -> Vec<&str> {
         chats.iter().map(|t| t.id.as_str()).collect()
+    }
+
+    #[test]
+    fn argus_agent_has_two_accesses() {
+        let ids = |own: bool| ["read", "ask", "work", "config", ""].map(|id| access_of(own, id).id);
+        assert_eq!(ids(true), ["read", "read", "work", "work", "work"]);
+        assert_eq!(ids(false), ["read", "ask", "work", "config", "work"]);
+        let own = ChatTokens {
+            context: 3_000,
+            window: 8_000,
+            ..Default::default()
+        };
+        let fill = own_fill(&own).unwrap();
+        assert_eq!(fill.share, 0.625);
+        assert!(fill.of.starts_with("3") && fill.text.contains("short form"), "{fill:?}");
+        assert_eq!(own_fill(&ChatTokens { window: 0, ..own }), None);
     }
 
     #[test]

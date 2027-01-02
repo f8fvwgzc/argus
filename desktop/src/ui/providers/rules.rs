@@ -43,7 +43,7 @@ fn no_rules(providers: &[Provider], default: Option<&Use>) -> &'static str {
     let default = default.and_then(|d| providers.iter().find(|p| p.id == d.group()));
     let lacks = |work: &str| default.is_some_and(|p| !p.can(work));
     if lacks("review") {
-        "No rules yet: the default does everything except code reviews, which need an API."
+        "No rules yet: the default does everything except code reviews, which need an API key or a model on this computer."
     } else if lacks("work") {
         "No rules yet: the default does everything except changing files, which needs Codex or Claude."
     } else if default.is_some_and(|p| !p.is_cli() && !p.is_here()) {
@@ -363,7 +363,9 @@ mod tests {
             provider("openai", "ready", &["discuss", "plan", "review"]),
         ];
         let said = |default: Option<&str>| no_rules(&all, default.map(pick).as_ref());
-        assert!(said(Some("codex")).ends_with("except code reviews, which need an API."));
+        assert!(
+            said(Some("codex")).ends_with("except code reviews, which need an API key or a model on this computer.")
+        );
         assert!(said(Some("openai")).ends_with("except changing files, which needs Codex or Claude."));
         assert_eq!(said(None), "No rules yet: the default does everything.");
         // An engine since 0.10 says that an API can change files too.

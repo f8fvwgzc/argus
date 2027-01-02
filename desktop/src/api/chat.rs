@@ -1,4 +1,4 @@
-//! Wire types and paths of the chats with Codex (DESIGN.md section 14), tolerant like
+//! Wire types and paths of the chats with Codex and with Argus's own agent (DESIGN.md section 14), tolerant like
 //! [`super::models`]. The items of a chat are those of every other conversation,
 //! [`super::reviewer::ReviewItem`].
 
@@ -53,7 +53,7 @@ wire! {
         pub text: String,
     }
 
-    /// A model Codex offers, with its levels of reasoning, lowest first.
+    /// A model for chats, with its levels of reasoning, lowest first: Codex's, and those of this computer.
     pub struct ChatModel {
         pub id: String,
         pub name: String,
@@ -63,6 +63,8 @@ wire! {
         pub effort: String,
         #[serde(rename = "default")]
         pub is_default: bool,
+        /// Who works with it: `"argus"`, or `""` for Codex.
+        pub agent: String,
     }
 
     /// One level of reasoning.
@@ -85,6 +87,8 @@ wire! {
         pub threads: Vec<Thread>,
         /// Goes into [`ThreadsQuery::cursor`] for older ones.
         pub next: Option<String>,
+        /// Why those of Codex are missing.
+        pub error: Option<String>,
     }
 
     /// One chat. Times are in seconds.
@@ -111,6 +115,8 @@ wire! {
         pub tokens: Option<ChatTokens>,
         /// Where it was started: `"argus" | "desktop" | "cli" | "ide" | "exec" | "other"`.
         pub source: String,
+        /// `"argus"` for a chat with Argus's own agent, `""` for one with Codex.
+        pub agent: String,
         pub archived: bool,
         /// The project's own compaction limit; only in [`ChatDetail`].
         pub compact_limit: Option<i64>,
@@ -200,7 +206,27 @@ wire! {
     }
 }
 
+/// The own agent of Argus, as [`ChatModel::agent`] and [`Thread::agent`] name it.
+const OWN: &str = "argus";
+
+impl ChatModel {
+    /// Argus's own agent works with it, without Codex.
+    pub fn is_own(&self) -> bool {
+        self.agent == OWN
+    }
+}
+
 impl ChatStatus {
+    /// A chat can be had: with Codex, or with a model of this computer.
+    pub fn has_chats(&self) -> bool {
+        self.codex.ready || self.models.iter().any(ChatModel::is_own)
+    }
+
+    /// The model `id` is one of this computer, with which Argus's own agent works.
+    pub fn is_own(&self, id: &str) -> bool {
+        self.model(id).is_some_and(ChatModel::is_own)
+    }
+
     /// An answer that says nothing about it counts as yes: a warning needs a reason.
     pub fn is_through(&self) -> bool {
         self.through != Some(false)
@@ -226,6 +252,11 @@ impl CodexState {
 }
 
 impl Thread {
+    /// A chat with Argus's own agent. It takes a message only while it rests, and no pictures.
+    pub fn is_own(&self) -> bool {
+        self.agent == OWN
+    }
+
     pub fn is_running(&self) -> bool {
         self.state == thread_state::RUNNING
     }
@@ -244,7 +275,7 @@ impl Thread {
     }
 
     pub fn takes_messages(&self) -> bool {
-        !self.is_elsewhere() && !self.archived
+        !self.is_elsewhere() && !self.archived && !(self.is_own() && self.is_active())
     }
 }
 
@@ -384,6 +415,20 @@ mod tests {
         assert!(model.is_default);
         assert_eq!(model.efforts[0].text, "Thinks longer");
         assert_eq!(status.model("gpt-6.2-luna"), None);
+    }
+
+    #[test]
+    fn a_model_of_this_computer_needs_no_codex() {
+        let mut status: ChatStatus = from_value(&json!({
+            "codex": {"ready": false, "error": "Codex is not installed."},
+            "models": [{"id": "local/small", "name": "Small", "agent": "argus"}]}));
+        assert!(status.has_chats() && status.is_own("local/small") && !status.is_own("gpt-6.2-sol"));
+        // One that an older Argus lists is for Codex.
+        status.models[0].agent.clear();
+        assert!(!status.has_chats() && !status.is_own("local/small"));
+        let chat = |state: &str| from_value::<Thread>(&json!({"agent": "argus", "state": state}));
+        assert!(chat("idle").takes_messages() && !chat("running").takes_messages());
+        assert!(from_value::<Thread>(&json!({"state": "running"})).takes_messages());
     }
 
     #[test]

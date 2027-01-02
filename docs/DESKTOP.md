@@ -48,8 +48,9 @@ Contents:
    Press **Add a model**, choose one, and press **Make default** on the one that should do the
    work. More in [AI providers](#ai-providers).
 5. **Start the first chat.** Press **Done** on the set-up page, then ⌘N. Choose the project or a
-   folder, write what Codex should do and press ⌘Return. It needs the Codex command-line tool,
-   signed in. More in [Chat](#4-chat).
+   folder, write what should be done and press ⌘Return. It needs the Codex command-line tool,
+   signed in, or a [model on this computer](#a-chat-with-a-model-on-this-computer). More in
+   [Chat](#4-chat).
 6. **Or write an issue**, for work that you want to plan first, also with another model.
    Open Projects (⌘2), press **Open a project** in the sidebar and choose the folder you work in.
    Press **New issue**, type a title, press Return, and click the
@@ -336,6 +337,9 @@ Develop with Codex without leaving Argus. The Codex command-line tool does the w
 sign-in and your settings: its MCP servers, its skills and your `AGENTS.md` count here as in a
 terminal, and it has the variables that a new terminal has. Codex's own app is not needed for it.
 
+With a model on your own computer Argus's own agent does the work, and Codex need not be there:
+[below](#a-chat-with-a-model-on-this-computer). The rest of this section is about Codex.
+
 It needs the engine of Argus 0.5.0 or later (with an older one the page says how to update it) and
 Codex 0.160.0 or later (`npm install -g @openai/codex`), signed in with `codex login`. When you sign in
 there with another account, the next message uses it, as soon as nothing runs in your chats. A chat goes
@@ -462,6 +466,32 @@ An update or a restart of Argus stops a chat that is at work. Write to it, and i
 - Chats use Codex's app server, which OpenAI still calls experimental. They were tested with Codex
   0.160.0 and 0.180.0 and a stand-in for the model. A newer Codex can change something there before Argus knows
   it. Codex in a terminal works through Argus either way.
+
+### A chat with a model on this computer
+
+[Add the model](#models-on-this-computer) first. Then begin a chat as above and choose it in the model menu, where it stands
+under **Argus agent**. Where Codex cannot be used it is chosen already. [Argus's own agent](#arguss-own-agent) works
+with it. No Codex is started, no key is needed, and nothing of it goes to OpenAI.
+
+- **Read only**: it looks things up in the project and answers.
+- **Work in a worktree**: it changes files and, on a Mac, runs tests in its closed box. It always works in a git worktree of
+  this chat, on a branch `argus/chat-<first words>`. It commits nothing: open **Changes** from the line under the title, look at
+  it, and commit, push and open a pull request there. It does not ask in between.
+- You can change that, and the model, between two messages. Another model of this computer goes on with a short form of the
+  chat.
+- While it works, a message has to wait. **Stop** ends the work; what is already changed stays.
+- **How full it is** stands under the title. At the second number, which is three fifths of the model's window, the next
+  message begins a new conversation with the last of what was said. What you read in the chat stays. **Compact now** does
+  the same earlier.
+- The folder has to be a git repository with a commit. In a folder that holds several, choose one of them.
+- There are no pictures, no copy of a chat and no going on in a terminal: those are Codex's. A chat stays with the agent
+  it began with, so a model of Codex needs a new chat.
+
+Argus keeps these chats in its own data on this computer. A restart of Argus cuts off a turn; the chat says so, and your
+next message goes on.
+
+Models that fit on a laptop are much weaker at coding than the large ones. This was tried with a program that stands in for
+such a model, not with a real one.
 
 **What Codex's own app has and Argus does not**, by OpenAI's documentation of December 2026:
 
@@ -1407,7 +1437,7 @@ With an API, one turn uses at most as many tokens as Settings → **Code review*
   but it does not reach a program that listened before, such as a database or Argus.
 - After at most 10 minutes it is stopped, and with it everything that it started.
 
-**What it does not have.** The page Chat works with Codex only, also with a model on your own computer. The agent has no search in the web, no pictures, and none
+**What it does not have.** In chats it works with the models on your own computer, not yet with an API key. The agent has no search in the web, no pictures, and none
 of your own MCP servers. On a computer that is not a Mac it runs no commands.
 
 **Not tried.** It was tried with programs that stand in for the servers of OpenAI and Anthropic, and never with the real
@@ -1435,14 +1465,14 @@ read, how much of that came from its cache, and how fast it wrote. When there wa
 that Docker, Ollama or LM Studio runs does not need llama.blood. Then the row of llama.blood says that it works and has
 nothing to do.
 
-**Use it in Argus.** In an issue, open the model menu. The model stands under **Argus agent**. You can also make it the
+**Use it in Argus.** In a new chat or in an issue, open the model menu. The model stands under **Argus agent**. You can also make it the
 default or choose it in a rule, further up on this page, and for your agent in a workspace. An issue whose model is
-"Codex's own setting" goes the same way when Codex is set to a model of this computer.
+"Codex's own setting" goes the same way when Codex is set to a model of this computer, and so does a new chat for which
+you choose none.
 
 **Use it in Codex.** In the terminal: `codex -m local/<name>`, the line that the card shows and can copy, or `/model` and the
 entry that ends with "(this computer)". The menu shows a new model within five minutes, `-m` works at once. With an API key
-Codex asks for no list of models, so there only `-m` works. On the page Chat it stands beside the other models of Codex,
-and Codex works with it there.
+Codex asks for no list of models, so there only `-m` works.
 
 **You have no model yet?** **Download one** offers Qwen3 in three sizes, from Qwen's own pages on Hugging Face (licence
 Apache 2.0). On a Mac with 16 GB of memory the card says:

@@ -1,0 +1,34 @@
+{
+ "now": 1797480000,
+ "threads": [
+  {
+   "id": "own",
+   "title": "Round the price of an order line once",
+   "project_id": "b2c3d4e5f6071829",
+   "project": "payments-api",
+   "cwd": "/Users/dev/.argus/worktrees/payments-api/chat-round-the-price",
+   "branch": "argus/chat-round-the-price",
+   "worktree": true,
+   "state": "idle",
+   "model": "local/qwen3-4b",
+   "effort": "medium",
+   "access": "work",
+   "started_at": 1797476900,
+   "updated_at": 1797477900,
+   "error": null,
+   "last": "Changed src/orders/line.ts: the price is rounded in one place now.",
+   "tokens": {
+    "input": 41200,
+    "cached": 33900,
+    "output": 1900,
+    "reasoning": 700,
+    "context": 5100,
+    "window": 16384
+   },
+   "source": "argus",
+   "agent": "argus",
+   "archived": false
+  }
+ ],
+ "error": "Codex is not installed."
+}

@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long a run waits for the first index of its project.
-const INDEX_WAIT: Duration = Duration::from_secs(15);
+pub(crate) const INDEX_WAIT: Duration = Duration::from_secs(15);
 
 /// Since this version of Codex a thread that goes on keeps the model and the level it had
 /// last. Before, it went by Codex's settings of now.

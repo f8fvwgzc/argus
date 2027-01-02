@@ -299,7 +299,7 @@ fn lines(texts: &[String]) -> Vec<SharedString> {
     texts.iter().cloned().map(SharedString::from).collect()
 }
 
-fn heading(name: &str, note: Option<&str>, p: &Palette) -> AnyElement {
+pub(crate) fn heading(name: &str, note: Option<&str>, p: &Palette) -> AnyElement {
     h_flex()
         .w(parts::MENU_ROW)
         .gap(theme::SM)

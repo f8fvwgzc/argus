@@ -1,0 +1,45 @@
+{
+ "now": 1797480000,
+ "codex": {
+  "path": null,
+  "version": "",
+  "ready": false,
+  "signed_in": false,
+  "account": "",
+  "error": "Codex is not installed. Install the Codex CLI with `npm install -g @openai/codex`, then come back here."
+ },
+ "through": true,
+ "route_note": "",
+ "wrap": {
+  "state": "on",
+  "text": ""
+ },
+ "models": [
+  {
+   "id": "local/qwen3-4b",
+   "name": "Qwen3 4B",
+   "description": "",
+   "efforts": [
+    {
+     "id": "low",
+     "text": "Answers without thinking first"
+    },
+    {
+     "id": "medium",
+     "text": "Thinks first"
+    }
+   ],
+   "effort": "medium",
+   "default": false,
+   "agent": "argus"
+  }
+ ],
+ "defaults": {
+  "model": "",
+  "effort": "high",
+  "access": "work"
+ },
+ "open": [
+  "own"
+ ]
+}

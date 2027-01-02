@@ -12,7 +12,7 @@ pub mod data;
 mod here;
 mod models;
 mod page;
-mod picker;
+pub(crate) mod picker;
 mod rules;
 pub mod words;
 

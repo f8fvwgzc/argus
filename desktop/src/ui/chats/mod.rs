@@ -1,4 +1,4 @@
-//! Chat with Codex (DESIGN.md section 14): the chats of the chosen project, or of every project,
+//! Chat with Codex, or with Argus's own agent and a model of this computer (DESIGN.md section 14): the chats of the chosen project, or of every project,
 //! and the page of one. They are a kind of conversation: Projects > Chats > Chats
 //! (`ConvKind::Chats`), with the list under the control that picks the kind (`shell.rs`).
 //!
@@ -66,7 +66,7 @@ impl ChatsView {
     }
 }
 
-/// Why no chat can be started, with what to do about it. `up`: Argus answers other questions;
+/// Why no chat can be started, with either agent, and what to do about it. `up`: Argus answers other questions;
 /// `error`: why it did not answer this one.
 fn missing(
     status: Option<&ChatStatus>,
@@ -74,6 +74,7 @@ fn missing(
     up: bool,
 ) -> Option<(&'static str, SharedString)> {
     match (status, error) {
+        (Some(status), _) if status.has_chats() => None,
         (Some(status), _) => match status.codex.error.replace('`', "") {
             error if error.is_empty() => None,
             error => Some(("Codex is not ready", error.into())),
@@ -138,5 +139,11 @@ mod tests {
         let (title, text) = missing(Some(&status), None, true).unwrap();
         assert_eq!(title, "Codex is not ready");
         assert_eq!(text, "Codex is not signed in. Run codex login in a terminal.");
+        status.models = crate::api::models::from_value(&serde_json::json!([{"id": "local/small", "agent": "argus"}]));
+        assert_eq!(
+            missing(Some(&status), None, true),
+            None,
+            "a model of this computer needs no Codex"
+        );
     }
 }

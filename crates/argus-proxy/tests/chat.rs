@@ -312,6 +312,148 @@ fn the_chats_over_http() {
     );
 }
 
+/// A server with one model on this computer, and the bodies it got. Where it may write files it
+/// writes one, and else it says what it sees.
+fn small_model() -> (String, Arc<Mutex<Vec<Value>>>) {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", server.server_addr().to_ip().unwrap());
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let log = received.clone();
+    std::thread::spawn(move || {
+        for mut request in server.incoming_requests() {
+            if request.method() != &tiny_http::Method::Post {
+                let list = json!({ "object": "list", "data": [{ "id": "small", "object": "model" }] });
+                let _ = request.respond(tiny_http::Response::from_string(list.to_string()));
+                continue;
+            }
+            let body: Value = serde_json::from_reader(request.as_reader()).unwrap_or(Value::Null);
+            let messages = body["messages"].as_array().cloned().unwrap_or_default();
+            let last = messages.last().cloned().unwrap_or_default();
+            let can_write = body["tools"].to_string().contains("\"write_file\"");
+            let delta = match last["role"] == "user" && can_write {
+                true => {
+                    let args = json!({ "path": "new.rs", "text": "fn b() {}\n" }).to_string();
+                    let call = json!({ "index": 0, "id": "call_1", "type": "function",
+                                       "function": { "name": "write_file", "arguments": args } });
+                    json!({ "role": "assistant", "tool_calls": [call] })
+                }
+                false => json!({ "role": "assistant", "content": "It warms the cache." }),
+            };
+            let end = if delta["content"].is_string() {
+                "stop"
+            } else {
+                "tool_calls"
+            };
+            let piece = |delta: Value, end: Value| {
+                let choice = json!({ "index": 0, "delta": delta, "finish_reason": end });
+                format!("data: {}\n\n", json!({ "choices": [choice] }))
+            };
+            let usage = json!({ "choices": [], "usage": { "prompt_tokens": 700, "completion_tokens": 9 } });
+            let (words, end) = (piece(delta, Value::Null), piece(json!({}), json!(end)));
+            log.lock().unwrap().push(body);
+            let kind = tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap();
+            let answer = format!("{words}{end}data: {usage}\n\ndata: [DONE]\n\n");
+            let _ = request.respond(tiny_http::Response::from_string(answer).with_header(kind));
+        }
+    });
+    (base, received)
+}
+
+#[test]
+fn a_model_of_this_computer_answers_in_chats_without_codex() {
+    let place = Place::new();
+    run("sh", &["-c", "cat > codex && chmod +x codex"], &place.bin, CODEX);
+    for (name, text) in [("version", "0.160.0"), ("config", "{}")] {
+        std::fs::write(place.bin.join(name), text).unwrap();
+    }
+    let path = std::env::var_os("PATH").unwrap();
+    let dirs = std::iter::once(place.bin.clone()).chain(std::env::split_paths(&path));
+    std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
+    let (address, asked) = small_model();
+    let api = Served::new(&place, "http://127.0.0.1:9/v1");
+    api.post("local-models/add", json!({ "address": address, "served": "small" }));
+    let page = api.until("chat", |page| page["codex"]["ready"] == true);
+    let own = page["models"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!((&own["id"], &own["agent"]), (&json!("local/small"), &json!("argus")));
+
+    // One with each of them; the model says whose it is.
+    let codex = api.post("chat", json!({ "folder": place.repo, "text": "Hello" }));
+    assert!(codex["agent"].is_null(), "{codex}");
+    api.state(text(&codex["id"]), "idle");
+    let new = json!({ "folder": place.repo, "text": "What does a.rs do?", "model": "local/small", "access": "read" });
+    let chat = api.post("chat", new);
+    let id = text(&chat["id"]);
+    assert_eq!((&chat["agent"], &chat["state"]), (&json!("argus"), &json!("running")));
+    let done = api.state(id, "idle");
+    let said: Vec<&str> = items(&done).iter().map(|item| text(&item["text"])).collect();
+    assert_eq!(said, ["What does a.rs do?", "It warms the cache.", "discuss"]);
+    assert_eq!(done["thread"]["tokens"]["context"], 700);
+    assert!(done["thread"]["tokens"]["window"].as_u64() > Some(700), "{done}");
+    {
+        let asked = asked.lock().unwrap();
+        let sent = asked[0].to_string();
+        assert!(
+            sent.contains("What does a.rs do?") && sent.contains("change nothing"),
+            "{sent}"
+        );
+        assert!(!sent.contains("\"write_file\""), "it can only read: {sent}");
+    }
+    let ids = |page: &Value| -> Vec<String> {
+        let threads = page["threads"].as_array().unwrap().iter();
+        threads.map(|thread| text(&thread["id"]).to_string()).collect()
+    };
+    assert!(ids(&api.get("chat")).contains(&id.to_string()));
+    assert!(ids(&api.get("chat")).contains(&text(&codex["id"]).to_string()));
+    let list = api.get("chat/threads");
+    assert_eq!((ids(&list), &list["next"]), (vec![id.to_string()], &Value::Null));
+    assert!(ids(&api.get("chat/threads?search=warms")).contains(&id.to_string()));
+    assert!(ids(&api.get("chat/threads?search=nothing")).is_empty());
+
+    // It changes files in a worktree of its own.
+    api.post(&format!("chat/{id}/send"), json!({ "text": "Add b", "access": "work" }));
+    let done = api.state(id, "idle");
+    let dir = PathBuf::from(text(&done["thread"]["cwd"]));
+    assert!(dir.starts_with(place.root.join("data/worktrees")), "{done}");
+    assert_eq!(std::fs::read_to_string(dir.join("new.rs")).unwrap(), "fn b() {}\n");
+    assert!(!place.repo.join("new.rs").exists());
+    let (status, no) = api.try_post(
+        &format!("chat/{id}/send"),
+        json!({ "text": "Hi", "model": "gpt-6.2-sol" }),
+    );
+    assert!(status == 400 && text(&no["error"]).contains("Begin a new chat"), "{no}");
+    drop(api);
+
+    // Codex cannot be used any more. The chats with this model are there as before, also a new one
+    // that names no model, since Codex's settings name this one.
+    std::fs::write(place.bin.join("version"), "0.100.0").unwrap();
+    std::fs::write(place.home.join("config.toml"), "model = \"local/small\"\n").unwrap();
+    let api = Served::new(&place, "http://127.0.0.1:9/v1");
+    let page = api.until("chat", |page| text(&page["codex"]["error"]).contains("too old"));
+    assert_eq!(
+        (ids(&page), &page["models"][0]["id"]),
+        (vec![id.to_string()], &json!("local/small"))
+    );
+    let list = api.get("chat/threads");
+    assert!(ids(&list) == [id] && text(&list["error"]).contains("too old"), "{list}");
+    assert!(ids(&api.get("chat/threads?archived=1")).is_empty());
+    let new = api.post(
+        "chat",
+        json!({ "folder": place.repo, "text": "And now?", "place": "folder" }),
+    );
+    assert_eq!((&new["agent"], &new["model"]), (&json!("argus"), &json!("local/small")));
+    api.state(text(&new["id"]), "idle");
+    // The one from before goes on in its conversation: nothing of it is told anew.
+    api.post(
+        &format!("chat/{id}/send"),
+        json!({ "text": "Is it good?", "access": "read" }),
+    );
+    assert_eq!(items(&api.state(id, "idle")).len(), 10);
+    let asked = asked.lock().unwrap();
+    let last = asked.last().unwrap()["messages"].as_array().unwrap();
+    let users = last.iter().filter(|message| message["role"] == "user").count();
+    assert_eq!(users, 3, "{last:#?}");
+}
+
 /// A command that Codex runs in its sandbox reaches this daemon as soon as the user
 /// gave it the network. It must not answer the question that Codex asked about it.
 #[cfg(target_os = "macos")]

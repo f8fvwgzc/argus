@@ -1,17 +1,18 @@
-//! What a message is sent with: the model and its level of reasoning, as Codex offers them, and what
-//! Codex may do. The menus say what each one means, in Codex's own words for the models.
+//! What a message is sent with: the model and its level of reasoning, as Codex offers them or this
+//! computer has them, and what the agent may do. The menus say what each one means, in Codex's own words for the models.
 
 use std::rc::Rc;
 
 use gpui::{Anchor, AnyElement, App, IntoElement as _, SharedString, Styled as _, px};
 use gpui_component::button::Button;
-use gpui_component::menu::DropdownMenu as _;
+use gpui_component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::{Disableable as _, Sizable as _};
 
-use super::words::{self, ACCESS};
+use super::words;
 use crate::api::chat::{ChatModel, Defaults, Message, Thread};
 use crate::theme::{self, Palette};
 use crate::ui::parts;
+use crate::ui::providers::picker::heading;
 
 /// Widest label of a button.
 const BUTTON: f32 = 260.;
@@ -109,6 +110,8 @@ pub struct ModelButtons<'a> {
     /// The model where nothing is chosen, and how that is called; a chat that has begun has its own.
     pub as_set: Option<(Pick, String)>,
     pub disabled: bool,
+    /// Why there is no model of Codex.
+    pub no_codex: Option<String>,
 }
 
 impl ModelButtons<'_> {
@@ -133,6 +136,7 @@ impl ModelButtons<'_> {
             .unwrap_or_default();
         let (models, is_set, p) = (self.models.to_vec(), self.chosen.is_none(), *p);
         let as_set = self.as_set.as_ref().map(|(_, name)| name.clone());
+        let no_codex = self.no_codex.clone();
         Button::new(self.id)
             .label(if label.is_empty() { "Model".into() } else { label })
             .dropdown_caret(true)
@@ -142,18 +146,7 @@ impl ModelButtons<'_> {
             .disabled(self.disabled)
             .tooltip("The model that answers")
             .dropdown_menu_with_anchor(UPWARDS, move |menu, _, _| {
-                let mut menu = menu.scrollable(true).max_h(px(420.));
-                if let Some(name) = as_set.clone() {
-                    let on_pick = on_pick.clone();
-                    menu = menu
-                        .item(
-                            parts::menu_item(name, &[], &p)
-                                .checked(is_set)
-                                .on_click(move |_, _, cx| on_pick(None, cx)),
-                        )
-                        .separator();
-                }
-                models.iter().fold(menu, |menu, model| {
+                let add = |menu: PopupMenu, model: &ChatModel| {
                     let (on_pick, pick) = (on_pick.clone(), current.with_model(model));
                     let chosen = !is_set && current.model == model.id;
                     menu.item(
@@ -166,7 +159,37 @@ impl ModelButtons<'_> {
                                 }
                             }),
                     )
-                })
+                };
+                let head = |menu: PopupMenu, name: &'static str, note: Option<&'static str>| {
+                    menu.item(PopupMenuItem::element(move |_, _| heading(name, note, &p)).disabled(true))
+                };
+                let menu = menu.scrollable(true).max_h(px(420.));
+                let (own, codex): (Vec<&ChatModel>, Vec<&ChatModel>) = models.iter().partition(|m| m.is_own());
+                let menu = match own.is_empty() {
+                    true => menu,
+                    false => own
+                        .into_iter()
+                        .fold(head(menu, "Argus agent", Some("On this computer")), add),
+                };
+                let has_codex = !codex.is_empty() || as_set.is_some() || no_codex.is_some();
+                let mut menu = match has_codex && codex.len() < models.len() {
+                    true => head(menu.separator(), "Codex", None),
+                    false => menu,
+                };
+                if let Some(name) = as_set.clone() {
+                    let on_pick = on_pick.clone();
+                    menu = menu
+                        .item(
+                            parts::menu_item(name, &[], &p)
+                                .checked(is_set)
+                                .on_click(move |_, _, cx| on_pick(None, cx)),
+                        )
+                        .separator();
+                }
+                if let Some(why) = &no_codex {
+                    menu = menu.item(parts::menu_item("Not ready", &[why.clone().into()], &p).disabled(true));
+                }
+                codex.into_iter().fold(menu, add)
             })
             .into_any_element()
     }
@@ -220,15 +243,16 @@ fn line(text: &str) -> Vec<SharedString> {
     }
 }
 
-/// The button of what Codex may do; `full` as in [`words::access_text`].
+/// The button of what the agent may do; `full` as in [`words::access_text`].
 pub fn access_button(
+    own: bool,
     current: &str,
     full: bool,
     disabled: bool,
     p: &Palette,
     on_pick: impl Fn(&'static str, &mut App) + 'static,
 ) -> AnyElement {
-    let (chosen, on_pick, p) = (words::access(current), Rc::new(on_pick), *p);
+    let (chosen, on_pick, p) = (words::access_of(own, current), Rc::new(on_pick), *p);
     Button::new("chat-access")
         .label(chosen.name)
         .dropdown_caret(true)
@@ -236,9 +260,9 @@ pub fn access_button(
         .flex_none()
         .rounded(theme::RADIUS_BUTTON)
         .disabled(disabled)
-        .tooltip("What Codex may do")
+        .tooltip(format!("What {} may do", words::agent(own)))
         .dropdown_menu_with_anchor(UPWARDS, move |menu, _, _| {
-            ACCESS.iter().fold(menu, |menu, access| {
+            words::accesses(own).iter().fold(menu, |menu, access| {
                 let on_pick = on_pick.clone();
                 menu.item(
                     parts::menu_item(access.name, &[words::access_text(access, full).into()], &p)

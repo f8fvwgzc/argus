@@ -61,7 +61,7 @@ pub(crate) fn of_provider(model: &Model) -> Value {
     })
 }
 
-/// `model` among the models that a chat can have.
+/// `model` among the models that a chat can have. They stand in a group of their own.
 pub(crate) fn of_chats(model: &Model) -> Value {
     let levels = levels(model).iter();
     let levels: Vec<Value> = levels
@@ -69,11 +69,13 @@ pub(crate) fn of_chats(model: &Model) -> Value {
         .collect();
     json!({
         "id": model.slug(),
-        "name": name(model),
-        "description": ABOUT,
+        "name": model.name,
+        "description": "",
         "efforts": levels,
         "effort": "medium",
         "default": false,
+        "agent": "argus",
+        "window": model.prompt(),
     })
 }
 

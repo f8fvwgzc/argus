@@ -67,6 +67,8 @@ pub struct ChatData {
     /// What `listed` is the answer to.
     answered: Option<ThreadsQuery>,
     pub list_error: Option<SharedString>,
+    /// The chats of Codex are missing from the list.
+    pub without_codex: bool,
     /// There are older chats behind the last one.
     next: Option<String>,
     list_at: Option<Instant>,
@@ -105,6 +107,7 @@ impl ChatData {
             listed: Vec::new(),
             answered: None,
             list_error: None,
+            without_codex: false,
             next: None,
             list_at: None,
             list: None,
@@ -156,6 +159,11 @@ impl ChatData {
     /// Codex runs, and can be asked for chats.
     pub fn is_ready(&self) -> bool {
         self.status.as_ref().is_some_and(|s| s.codex.ready)
+    }
+
+    /// There are chats to ask for: Codex's, or those with a model of this computer.
+    fn has_chats(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| s.has_chats())
     }
 
     /// Raised when the daemon took a change.
@@ -243,7 +251,8 @@ impl ChatData {
     fn apply(&mut self, answer: Result<Fetch<ChatStatus>, ApiError>, cx: &mut Context<Self>) {
         match answer {
             Ok(Fetch::Changed(status, hash)) => {
-                if !self.is_ready() && status.codex.ready {
+                let comes = |had: bool, has: bool| has && !had;
+                if comes(self.is_ready(), status.codex.ready) || comes(self.has_chats(), status.has_chats()) {
                     self.list_at = None;
                 }
                 self.begun.follow(&status.threads);
@@ -278,7 +287,7 @@ impl ChatData {
             SEARCH_EVERY
         };
         let due = self.list_at.is_none_or(|at| at.elapsed() >= every);
-        if due && self.is_ready() && self.is_list_shown(cx) {
+        if due && self.has_chats() && self.is_list_shown(cx) {
             self.ask_list(None, cx);
         }
     }
@@ -312,7 +321,7 @@ impl ChatData {
     }
 
     fn take_page(&mut self, page: ThreadsResponse, is_older: bool) {
-        self.list_error = None;
+        (self.list_error, self.without_codex) = (None, page.error.is_some());
         let same = self.is_list_loaded();
         self.answered = Some(self.query.clone());
         if is_older {

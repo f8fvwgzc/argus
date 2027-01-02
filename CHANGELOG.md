@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.10.10 (2027-01-02)
+
+**New: a chat with a model on your own computer runs with Argus's own agent, without Codex and without a key**
+
+- In the model menu of a new chat, the models on your computer stand first, under **Argus agent**. Before, a chat with such
+  a model went to the Codex program and could end with "Codex ran out of room in the model's context window".
+- Codex need not be installed for these chats. Without it the page Chat used to be closed.
+- With **Read only** the agent reads the project and answers. With **Work in a worktree** it changes files, always in a
+  git worktree of this chat, never in the project's own folder. You look at the changes in **Changes** and commit there.
+- When a chat has filled three fifths of the model's window, the next message goes with a short form of the conversation,
+  and the chat says so. **Compact now** in the "…" menu does that earlier.
+- These chats stand in one list with those of Codex, with the same search, names and archive. After a restart of Argus
+  they are there, and a turn that was cut off says so.
+- **The chats with Codex stay as they are**, with the models of Codex. A chat keeps the agent it began with. In the
+  terminal `codex -m local/<name>` works as before.
+
+**Changed**
+
+- A new chat for which you choose no model, when Codex is set to a model on this computer, goes to Argus's own agent too.
+
+**Tested**: 2,687 tests of the engine and 1,067 of the app. Argus ran with a stand-in for a small model with a window of
+12,288 tokens, no Codex and no key: questions, work in a worktree, a chat with more text than fits, stop, and a restart
+in the middle of a turn. Then the real Codex 0.180.0 ran beside it, with both kinds of chats in one list. Not tried: a
+real open-weight model with Argus's own agent.
+
 ## v0.10.9 (2027-01-02)
 
 **New: an open-weight model works with Argus's own agent, without Codex and without a key**

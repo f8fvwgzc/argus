@@ -94,6 +94,8 @@ so far, with the range the answer may lie in, or that they do not prove anything
 
 ## What is new
 
+0.10.10 brings Argus's own agent to the page Chat: a chat with a model on your own computer runs
+[with this agent](docs/DESKTOP.md#a-chat-with-a-model-on-this-computer), and Codex need not be installed for it.
 0.10.9 gives an open-weight model on your own computer to [Argus's own agent](docs/DESKTOP.md#arguss-own-agent): on an
 issue it answers, plans and changes files without Codex and without a key. Who wants Codex with such a model keeps it.
 0.10.8 has a [registry of your skills](#skills): Argus names the few that fit a message, for GPT, for the models on your
@@ -736,9 +738,9 @@ What else `argus ab` does:
 ### Models on your own computer
 
 Argus can work with an open-weight model that runs on this computer, such as one that you got with Docker or from Hugging
-Face. In Argus.app: Settings → AI providers → **Models on this computer** → **Add**. Then choose it in an issue: Argus's own
-agent works with it, without Codex and without a key. Codex can use it too, with `codex -m local/<name>` in the terminal or
-in a chat. Argus starts a small model server
+Face. In Argus.app: Settings → AI providers → **Models on this computer** → **Add**. Then choose it in a chat or an issue: Argus's
+own agent works with it, without Codex and without a key. Codex can use it too, with `codex -m local/<name>` in the
+terminal. Argus starts a small model server
 ([llama.blood](https://github.com/Heman10x-NGU/llama.blood), fetched after your click) when the model is asked for, or asks
 the server of Docker, Ollama or LM Studio. Nothing of such a request goes to OpenAI.
 
@@ -817,7 +819,8 @@ and your projects under **Projects**:
 
 Three more work with your projects:
 
-- **Chat** (the tab Chats of a project; ⌘N starts one): develop with Codex. A chat works in the project's folder or in a git worktree of its
+- **Chat** (the tab Chats of a project; ⌘N starts one): develop with Codex, or with a model on your own computer and
+  Argus's own agent. A chat works in the project's folder or in a git worktree of its
   own. You see its commands, each edit with its diff and the plan; Codex asks before it does what you
   did not allow, and nothing counts as a yes by accident: it takes a click, or the number of an
   answer while its card has the focus. The Codex CLI does the work, with its own
@@ -835,7 +838,8 @@ Three more work with your projects:
   marked.
 
 Settings > AI providers connects Codex, Claude, the OpenAI API and the Anthropic API. With a key for one
-of the two APIs, or with a model on your own computer, Argus's own small agent does the work on an issue, without Codex or Claude Code
+of the two APIs, or with a model on your own computer, Argus's own small agent does the work on an issue, without Codex or Claude Code.
+With a model on your own computer it also answers in chats
 ([docs/DESKTOP.md](docs/DESKTOP.md#arguss-own-agent)). The page also decides which model does what: the one you choose for an issue or a review, else your rules by project,
 context, status and kind of work, else the default
 ([docs/DESKTOP.md](docs/DESKTOP.md#ai-providers)).

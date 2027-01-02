@@ -23,6 +23,8 @@ use crate::ui::{icons, parts};
 
 /// The pictures Codex can look at, by the end of their file name.
 const KINDS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
+/// Why a chat with Argus's own agent takes none.
+pub const NOT_OWN: &str = "Argus agent cannot look at pictures. Remove them, or choose a model of Codex.";
 const WRONG_KIND: &str = "Codex cannot look at this kind of picture. Save it as PNG or JPEG and add the file.";
 /// Side of a picture in the message box.
 const THUMB: Pixels = px(56.);

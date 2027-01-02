@@ -88,6 +88,13 @@ pub(super) fn goes_on(host: &dyn Host, thread: &str, pick: &Use) -> bool {
     stored.is_some_and(|stored| stored.is_open(host, pick))
 }
 
+/// See [`super::size_of`].
+pub(super) fn size_of(host: &dyn Host, thread: &str) -> Option<u64> {
+    let found = host.store().get_record(ABOUT, thread).ok().flatten();
+    let stored: Option<Stored> = found.and_then(|about| serde_json::from_str(&about.data).ok());
+    stored.map(|stored| stored.size)
+}
+
 /// Remove the conversation `thread`, and those nobody goes on with any more.
 pub(super) fn forget(host: &dyn Host, thread: Option<&str>) {
     let old = host.now() - OLD;

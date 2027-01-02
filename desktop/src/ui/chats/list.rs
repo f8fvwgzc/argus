@@ -146,6 +146,7 @@ impl ChatListView {
         let words: SharedString = match words::at_work(data.open().iter().filter(of_these)) {
             _ if archived => "Archive".into(),
             Some(words) => words.into(),
+            None if data.without_codex => "Chats with Argus agent".into(),
             None => "Latest chats".into(),
         };
         let view = cx.entity();
@@ -183,7 +184,7 @@ impl ChatListView {
     fn blank(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
         let data = self.data.read(cx);
         let up = self.state.read(cx).is_up() || fixtures::enabled();
-        let codex = data.status.as_ref().map(|s| &s.codex);
+        let codex = data.status.as_ref().filter(|s| !s.has_chats()).map(|s| &s.codex);
         let mut action = None;
         let (title, text): (&str, SharedString) = if let Some(error) = &data.error {
             // The page beside the list says what to do about it, also when Codex cannot answer.

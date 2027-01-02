@@ -59,7 +59,7 @@ pub use repeats::{ChangedFile, Existing, Nearby};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-pub use work::{forget, goes_on, work, Bench, WorkAsk, WorkEnd, Worked};
+pub use work::{forget, goes_on, size_of, work, Bench, WorkAsk, WorkEnd, Worked};
 
 /// What the agent needs of the daemon.
 pub trait Host: Send + Sync + 'static {

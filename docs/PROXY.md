@@ -834,7 +834,7 @@ A request whose `model` begins with `local/` is for an open-weight model on this
 server here with OpenAI's older chat completions, and writes the answer as the Responses API does. Codex 0.180.0 cannot use
 such a server directly: it refuses `wire_api = "chat"`. Argus is no model server itself.
 
-Two ask for them: **Argus's own agent**, which does the work on issues and in workspaces with such a model, and Codex, for who
+Two ask for them: **Argus's own agent**, which does the work on issues, in chats and in workspaces with such a model, and Codex, for who
 wants it. The agent asks at the same address with the header `X-Argus-Agent: 1`: then no skill is named and no graph call is
 awaited, as its turn has both.
 

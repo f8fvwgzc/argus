@@ -55,6 +55,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response};
 
+mod chats;
 mod graph_calls;
 mod guests;
 mod listen;
@@ -6005,21 +6006,13 @@ impl Daemon {
                 body: &body,
                 local,
             }),
-            (method, path) if argus_chat::Chats::handles(path) => {
-                let host: Arc<dyn argus_chat::Host> = self.clone();
-                let call = argus_projects::Call {
-                    method: method.as_str(),
-                    path,
-                    query,
-                    body: &body,
-                    local,
-                };
-                let said = self.chats.handle(&host, &call);
-                match (call.method, path) {
-                    ("GET", "chat") => said.map(|said| self.local_models.of_chats(said)),
-                    _ => said,
-                }
-            }
+            (method, path) if argus_chat::Chats::handles(path) => self.chat_api(&argus_projects::Call {
+                method: method.as_str(),
+                path,
+                query,
+                body: &body,
+                local,
+            }),
             (method, path) if argus_agent::Reviewer::handles(path) => {
                 let host: Arc<dyn argus_agent::Host> = self.clone();
                 self.reviewer.handle(
@@ -6682,7 +6675,7 @@ impl argus_board::Host for Daemon {
             name: turn.project.name.clone(),
             project: turn.project.clone(),
             folder: turn.dir.to_path_buf(),
-            write: true,
+            write: turn.write,
         };
         match own::Tools::here(self, vec![spot]) {
             Ok(tools) => argus_agent::work(self, turn.ask.clone(), &tools, hear),
@@ -6692,6 +6685,10 @@ impl argus_board::Host for Daemon {
 
     fn goes_on(&self, thread: &str, pick: &argus_providers::Use) -> bool {
         argus_agent::goes_on(self, thread, pick)
+    }
+
+    fn size_of(&self, thread: &str) -> Option<u64> {
+        argus_agent::size_of(self, thread)
     }
 
     fn projects(&self) -> Vec<argus_projects::ProjectInfo> {

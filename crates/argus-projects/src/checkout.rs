@@ -72,6 +72,11 @@ pub fn repository(dir: &Path) -> Option<PathBuf> {
     checkout(dir).map(|(common, _)| common)
 }
 
+/// The top folder of the checkout that `dir` is in.
+pub fn top(dir: &Path) -> Option<PathBuf> {
+    checkout(dir).map(|(_, top)| top)
+}
+
 /// `path` without links, also when the end of it is not there.
 fn real(path: &Path) -> PathBuf {
     let mut missing = Vec::new();

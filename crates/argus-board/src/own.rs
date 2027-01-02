@@ -21,11 +21,13 @@ use std::time::{Duration, Instant};
 /// own, so this one is for a run that hangs.
 pub(crate) const LIMIT: Duration = Duration::from_secs(3 * 3_600);
 
-/// A turn of Argus's own agent on an issue.
+/// A turn of Argus's own agent on an issue or in a chat.
 pub struct OwnTurn<'a> {
     pub project: &'a ProjectInfo,
-    /// The worktree of the issue, where it works.
+    /// Where it works: the worktree of the issue or the chat, or a folder that it only reads.
     pub dir: &'a Path,
+    /// It gets the tools that change files.
+    pub write: bool,
     pub ask: WorkAsk,
 }
 
@@ -68,6 +70,7 @@ fn work(job: &Job, host: &dyn Host, project: &ProjectInfo, ask: WorkAsk, told: T
     let turn = OwnTurn {
         project,
         dir: &job.task.dir,
+        write: true,
         ask,
     };
     let worked = whole(given, |hear| host.work(&turn, hear), &mut |heard| job.hear(heard));
@@ -109,7 +112,7 @@ fn work(job: &Job, host: &dyn Host, project: &ProjectInfo, ask: WorkAsk, told: T
 }
 
 /// What `turn` came to. A panic in it must not leave a run that never ends.
-fn whole(
+pub(crate) fn whole(
     thread: Option<String>,
     turn: impl FnOnce(&mut dyn FnMut(Heard)) -> Worked,
     hear: &mut dyn FnMut(Heard),

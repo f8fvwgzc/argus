@@ -6,7 +6,7 @@
 //! still open when the daemon went away is lost, and its run shows as failed.
 
 use crate::model::Mode;
-use crate::rows::Rows;
+use crate::rows::{new_id, Rows};
 use crate::{lock, prompt, Host, TeamBlock};
 use anyhow::Result;
 use argus_providers::{ProviderId, Tokens, Use};
@@ -144,6 +144,19 @@ pub(crate) fn shown(item: &Item) -> Value {
     shown
 }
 
+/// `text` with at most about `max` characters: its beginning says what it is about, its end what
+/// came of it.
+fn shorter(text: &str, max: usize) -> String {
+    let length = text.chars().count();
+    if length <= max {
+        return text.to_string();
+    }
+    let half = max / 2;
+    let start: String = text.chars().take(half).collect();
+    let end: String = text.chars().skip(length - half).collect();
+    format!("{start}\n[…]\n{end}")
+}
+
 /// A message, as another model is told of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Said {
@@ -169,10 +182,22 @@ struct State {
     last: i64,
 }
 
-/// The conversation of one issue.
+/// The conversation of one issue, or of one chat.
 #[derive(Default)]
 pub(crate) struct Talk {
     state: Mutex<State>,
+    /// Names this copy of it: another one counts its changes anew.
+    epoch: String,
+}
+
+/// What changed in a conversation since a caller saw it last.
+pub(crate) struct News {
+    pub items: Vec<Item>,
+    /// The count to ask from next time, and the copy it is of.
+    pub clock: u64,
+    pub epoch: String,
+    /// These are all rows.
+    pub all: bool,
 }
 
 impl Talk {
@@ -210,6 +235,7 @@ impl Talk {
         };
         Ok(Talk {
             state: Mutex::new(state),
+            epoch: new_id("talk"),
         })
     }
 
@@ -256,6 +282,44 @@ impl Talk {
         let state = lock(&self.state);
         let news = state.rows.iter().filter(|r| r.updated > seen);
         (news.map(|r| r.item.clone()).collect(), state.clock)
+    }
+
+    /// The same for a caller that saw the count `after` of the copy `epoch`: all rows when that was
+    /// another copy, or none.
+    pub(crate) fn since(&self, epoch: &str, after: Option<u64>) -> News {
+        let seen = after.filter(|_| epoch == self.epoch);
+        let state = lock(&self.state);
+        let news = state.rows.iter().filter(|r| seen.is_none_or(|seen| r.updated > seen));
+        News {
+            items: news.map(|r| r.item.clone()).collect(),
+            clock: state.clock,
+            epoch: self.epoch.clone(),
+            all: seen.is_none(),
+        }
+    }
+
+    /// The last of what the developer and the agent said before the row `seq`, by who said it: as
+    /// many messages as have room in `max` characters. A long one is there with its beginning and
+    /// its end.
+    pub(crate) fn last_said(&self, seq: i64, max: usize) -> Vec<(&'static str, String)> {
+        let state = lock(&self.state);
+        let (mut said, mut left) = (Vec::new(), max);
+        for item in state.rows.iter().rev().map(|r| &r.item).filter(|i| i.seq < seq) {
+            let who = match item.kind {
+                Kind::User => "Developer",
+                Kind::Assistant => "You",
+                _ => continue,
+            };
+            let text = shorter(item.text.trim(), max / 3);
+            let length = text.chars().count();
+            if length > left {
+                break;
+            }
+            left -= length;
+            said.push((who, text));
+        }
+        said.reverse();
+        said
     }
 
     /// Whether the note `text` was made and holds: one of Argus's own until another one

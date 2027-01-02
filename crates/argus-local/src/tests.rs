@@ -522,10 +522,14 @@ fn only_what_is_set_is_offered_and_answered() {
     let (ids, menu, chats) = chosen(&home);
     assert_eq!(ids, json!(["gpt-6-luna", "local/one", "local/two"]));
     assert_eq!(menu["models"][1]["name"], "one (this computer)");
-    assert_eq!(chats["models"][1]["name"], menu["models"][1]["name"]);
+    assert_eq!(chats["models"][1]["name"], "one");
     assert_eq!(chats["models"][1]["efforts"][0]["id"], menu["models"][1]["efforts"][0]);
     // Codex has no list while it is not signed in, and then it can do nothing with them either.
-    assert_eq!(home.local.of_chats(json!({ "models": [] })), json!({ "models": [] }));
+    // In a chat Argus's own agent works with them.
+    assert_eq!(home.local.of_provider(json!({ "models": [] })), json!({ "models": [] }));
+    let alone = home.local.of_chats(json!({ "models": [] }));
+    assert_eq!(alone["models"].as_array().unwrap().len(), 2);
+    assert_eq!(alone["models"][0]["agent"], "argus");
     home.post("local-models/model/two", json!({ "remove": true })).unwrap();
     assert_eq!(names(&home.local.in_list(list.to_vec())), ["gpt-6", "local/one"]);
     let asker = home.ask("local/two");

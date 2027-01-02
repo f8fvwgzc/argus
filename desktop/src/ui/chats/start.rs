@@ -1,4 +1,4 @@
-//! Starting a chat: the project or a folder, whether Codex works in it or in a worktree of its own,
+//! Starting a chat: the project or a folder, whether the agent works in it or in a worktree of its own,
 //! what it may do, the model, and the first message. Return adds a line, ⌘Return starts.
 
 use std::path::{Path, PathBuf};
@@ -21,9 +21,8 @@ use super::draft::Draft;
 use super::model::{ModelButtons, Pick};
 use super::page::obstacles;
 use super::pictures::{self, Pictures};
-use super::words::ACCESS;
 use super::{ChatData, words};
-use crate::api::chat::{Message, NewChat};
+use crate::api::chat::{ChatStatus, Message, NewChat};
 use crate::api::projects::Project;
 use crate::state::AppState;
 use crate::theme::{self, Palette};
@@ -55,7 +54,7 @@ pub struct Choice {
     folder: Option<Folder>,
     /// The project of the list when it was last looked at.
     listed: Option<SharedString>,
-    /// Codex gets a worktree of its own.
+    /// The agent gets a worktree of its own.
     worktree: bool,
     /// What the worktree starts from; `None`: the default branch.
     branch: Option<String>,
@@ -81,14 +80,52 @@ impl Choice {
         }
     }
 
+    /// The model of the next chat: the chosen one. Where Codex cannot be had that is the first one
+    /// of this computer.
+    fn model(&self, status: &ChatStatus) -> Option<Pick> {
+        let first = || {
+            let model = status.models.iter().find(|m| m.is_own() && !status.codex.ready)?;
+            (!status.codex.error.is_empty()).then(|| Pick {
+                model: model.id.clone(),
+                effort: model.effort.clone(),
+            })
+        };
+        self.model.clone().or_else(first)
+    }
+
+    /// What the agent may do; `set`: as Codex's settings have it, which counts when nothing is chosen.
+    fn access(&self, own: bool, set: &str) -> &'static words::Access {
+        words::access_of(own, self.access.unwrap_or(set))
+    }
+
+    /// Argus's own agent changes files nowhere but in a worktree, so there is no choice.
+    fn needs_worktree(&self, own: bool, set: &str) -> bool {
+        own && self.access(own, set).id == "work"
+    }
+
+    /// The chat works in a new worktree of the project.
+    fn is_apart(&self, own: bool, set: &str) -> bool {
+        let is_project = matches!(self.folder, Some(Folder::Project(_)));
+        is_project && (self.worktree || self.needs_worktree(own, set))
+    }
+
     /// The new chat; `None` while there is no folder. `default_branch` is that of the project, and
-    /// `access` what counts when nothing is chosen.
-    fn chat(&self, text: String, images: Vec<String>, access: &str, default_branch: &str) -> Option<NewChat> {
+    /// `set` the access when nothing is chosen.
+    fn chat(
+        &self,
+        text: String,
+        images: Vec<String>,
+        status: &ChatStatus,
+        set: &str,
+        default_branch: &str,
+    ) -> Option<NewChat> {
         let (project_id, folder) = match self.folder.as_ref()? {
             Folder::Project(id) => (Some(id.to_string()), None),
             Folder::Other(folder) => (None, Some(folder.to_string_lossy().into_owned())),
         };
-        let worktree = self.worktree && project_id.is_some();
+        let model = self.model(status);
+        let own = is_own(status, model.as_ref());
+        let worktree = self.is_apart(own, set);
         let branch = self.branch.as_deref().unwrap_or(default_branch);
         Some(NewChat {
             project_id,
@@ -99,16 +136,18 @@ impl Choice {
             message: Message {
                 text,
                 images,
-                access: Some(self.access.unwrap_or(access).to_string()),
-                model: self.model.as_ref().map(|pick| pick.model.clone()),
-                effort: self
-                    .model
-                    .as_ref()
-                    .map(|pick| pick.effort.clone())
-                    .filter(|e| !e.is_empty()),
+                access: Some(self.access(own, set).id.to_string()),
+                model: model.as_ref().map(|pick| pick.model.clone()),
+                effort: model.map(|pick| pick.effort).filter(|e| !e.is_empty()),
             },
         })
     }
+}
+
+/// The next chat is one with Argus's own agent: its model is of this computer, chosen here or set in
+/// Codex.
+fn is_own(status: &ChatStatus, model: Option<&Pick>) -> bool {
+    status.is_own(model.map_or(&status.defaults.model, |pick| &pick.model))
 }
 
 /// The page that starts a chat.
@@ -128,7 +167,7 @@ pub struct StartView {
 
 impl StartView {
     pub fn new(state: Entity<AppState>, data: Entity<ChatData>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = composer::input("What should Codex do?", window, cx);
+        let input = composer::input("What should be done?", window, cx);
         input.update(cx, |input, cx| input.set_submit_on_enter(false, cx));
         let pictures = cx.new(|_| Pictures::new(state.clone()));
         let draft = data.read(cx).drafts.new.clone();
@@ -259,16 +298,24 @@ impl StartView {
         }
     }
 
-    /// What Codex may do when nothing is chosen here.
-    fn default_access(&self, cx: &Context<Self>) -> &'static str {
-        let status = self.data.read(cx).status.as_ref();
-        words::access(status.map_or("", |s| s.defaults.access.as_str())).id
+    /// What is known of both agents, and whether the next chat is one with Argus's own.
+    fn status(&self, cx: &Context<Self>) -> (std::sync::Arc<ChatStatus>, bool) {
+        let status = self.data.read(cx).status.clone().unwrap_or_default();
+        let own = is_own(&status, self.choice.model(&status).as_ref());
+        (status, own)
     }
 
     fn is_ready(&self, cx: &Context<Self>) -> bool {
-        let data = self.data.read(cx);
-        let says_something = !composer::text(&self.input, cx).is_empty() || !self.pictures.read(cx).is_empty();
-        data.is_ready() && !data.starting && self.choice.folder.is_some() && says_something
+        let (data, (_, own)) = (self.data.read(cx), self.status(cx));
+        let (has_words, has_pictures) = (
+            !composer::text(&self.input, cx).is_empty(),
+            !self.pictures.read(cx).is_empty(),
+        );
+        let can = match own {
+            true => has_words && !has_pictures,
+            false => data.is_ready() && (has_words || has_pictures),
+        };
+        can && !data.starting && self.choice.folder.is_some()
     }
 
     /// The chat as it is chosen and written now.
@@ -278,7 +325,9 @@ impl StartView {
             .and_then(|p| p.default_branch.clone())
             .unwrap_or_default();
         let (text, images) = (composer::text(&self.input, cx), self.pictures.read(cx).paths());
-        self.choice.chat(text, images, self.default_access(cx), &branch)
+        let (status, _) = self.status(cx);
+        let set = &status.defaults.access;
+        self.choice.chat(text, images, &status, set, &branch)
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
@@ -366,6 +415,9 @@ impl StartView {
 
     /// Whether it works in the folder or in a worktree of its own.
     fn places(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
+        let (status, own) = self.status(cx);
+        let set = &status.defaults.access;
+        let (apart, no_choice) = (self.choice.is_apart(own, set), self.choice.needs_worktree(own, set));
         let project = self.project(cx);
         let folder = match &self.choice.folder {
             Some(Folder::Other(folder)) => style::tilde(&folder.to_string_lossy()),
@@ -377,29 +429,28 @@ impl StartView {
         };
         // Only a repository can have worktrees.
         let repository = project.filter(|p| p.key_kind == "git");
-        let in_worktree = repository.filter(|_| self.choice.worktree);
-        let worktree = repository.map(|_| {
+        let in_worktree = repository.filter(|_| apart);
+        let worktree = (no_choice || repository.is_some()).then(|| {
             let text = "Beside the project's folder: other work in it goes on undisturbed.";
+            let is_chosen = apart || no_choice;
             let row = row(
                 "chat-place-worktree",
-                self.choice.worktree,
+                is_chosen,
                 ("In a new worktree", text),
                 self.low,
                 p,
             );
-            row.when(self.choice.worktree, |s| s.pb(BRANCH_ROOM))
+            row.when(in_worktree.is_some(), |s| s.pb(BRANCH_ROOM))
         });
-        let places = choices("chat-places", Some(usize::from(self.choice.worktree)))
-            .child(row(
-                "chat-place-folder",
-                !self.choice.worktree,
-                ("In the folder", here),
-                self.low,
-                p,
-            ))
+        let in_folder = (!no_choice).then(|| row("chat-place-folder", !apart, ("In the folder", here), self.low, p));
+        let places = choices("chat-places", Some(usize::from(apart && !no_choice)))
+            .children(in_folder)
             .children(worktree)
-            .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                this.choice.worktree = *ix == 1;
+            .on_click(cx.listener(move |this, ix: &usize, _, cx| {
+                // A choice from before counts again when there is one.
+                if !no_choice {
+                    this.choice.worktree = *ix == 1;
+                }
                 cx.notify();
             }));
         // It stands in the last row and is no part of it: a control in another one is lost to the keyboard.
@@ -454,11 +505,12 @@ impl StartView {
     }
 
     fn accesses(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
-        let chosen = self.choice.access.unwrap_or_else(|| self.default_access(cx));
-        let status = self.data.read(cx).status.as_ref();
-        let full = status.is_some_and(|status| status.defaults.full_access);
-        choices("chat-accesses", ACCESS.iter().position(|access| access.id == chosen))
-            .children(ACCESS.iter().map(|access| {
+        let (status, own) = self.status(cx);
+        let full = status.defaults.full_access;
+        let accesses = words::accesses(own);
+        let chosen = self.choice.access(own, &status.defaults.access).id;
+        choices("chat-accesses", accesses.iter().position(|access| access.id == chosen))
+            .children(accesses.iter().map(|access| {
                 let id = format!("chat-access-{}", access.id);
                 row(
                     id,
@@ -469,7 +521,7 @@ impl StartView {
                 )
             }))
             .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                this.choice.access = ACCESS.get(*ix).map(|access| access.id);
+                this.choice.access = accesses.get(*ix).map(|access| access.id);
                 cx.notify();
             }))
             .into_any_element()
@@ -477,17 +529,20 @@ impl StartView {
 
     fn message_box(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
         let data = self.data.read(cx);
-        let status = data.status.clone().unwrap_or_default();
+        let (status, own) = self.status(cx);
+        let model = self.choice.model(&status);
         let set = Pick::as_set(&status.models, &status.defaults);
         let name = words::as_set(&status.models, &set);
-        let not_listed = words::not_listed(&status, &set).filter(|_| self.choice.model.is_none());
+        let not_listed = words::not_listed(&status, &set).filter(|_| model.is_none());
+        let no_codex = Some(status.codex.error.replace('`', "")).filter(|why| !why.is_empty());
         let view = cx.entity();
         let left = ModelButtons {
             id: "chat-start-model",
             models: &status.models,
-            chosen: self.choice.model.as_ref(),
-            as_set: Some((set, name)),
+            chosen: model.as_ref(),
+            as_set: no_codex.is_none().then_some((set, name)),
             disabled: false,
+            no_codex,
         }
         .build(p, move |pick, cx| {
             view.update(cx, |this, cx| {
@@ -497,8 +552,8 @@ impl StartView {
         });
         let label = match data.is_ready() {
             _ if data.starting => "Starting…",
-            false => "Codex is starting…",
-            true => "Start",
+            false if !own => "Codex is starting…",
+            _ => "Start",
         };
         let start = Button::new("chat-start")
             .label(label)
@@ -507,9 +562,11 @@ impl StartView {
             .rounded(theme::RADIUS_BUTTON)
             .disabled(!self.is_ready(cx))
             .on_click(cx.listener(|this, _, _, cx| this.start(cx)));
-        let access = words::access(self.choice.access.unwrap_or_else(|| self.default_access(cx)));
+        let access = self.choice.access(own, &status.defaults.access);
+        let has_pictures = !self.pictures.read(cx).is_empty();
         let hint = match status.codex.note.as_str() {
-            note if !data.is_ready() && !note.is_empty() => note.to_string(),
+            _ if own && has_pictures => pictures::NOT_OWN.to_string(),
+            note if !own && !data.is_ready() && !note.is_empty() => note.to_string(),
             _ => {
                 let hint = words::start_hint(access, status.defaults.full_access);
                 match not_listed {
@@ -523,10 +580,11 @@ impl StartView {
             pictures::extras(&self.pictures, &self.input, p, cx),
             Some(hint.into()),
             left,
-            vec![
-                pictures::button("chat-start-pictures", &self.pictures),
-                start.into_any_element(),
-            ],
+            (!own)
+                .then(|| pictures::button("chat-start-pictures", &self.pictures))
+                .into_iter()
+                .chain([start.into_any_element()])
+                .collect(),
             p,
         )
     }
@@ -589,7 +647,7 @@ impl Render for StartView {
         let p = theme::palette(cx);
         self.low = window.viewport_size().height < LOW;
         let around = if self.low { theme::SM } else { theme::LG };
-        let status = self.data.read(cx).status.clone();
+        let (status, own) = self.status(cx);
         let header = parts::ReaderHeader {
             id: "chat-start-header",
             lead: vec![
@@ -605,11 +663,11 @@ impl Render for StartView {
                         .flex_none()
                         .text_size(theme::TITLE)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("Ask Codex in"),
+                        .child(format!("Ask {} in", words::agent(own))),
                 )
                 .child(self.folder_button(cx))
                 .into_any_element(),
-            meta: status.iter().flat_map(|status| obstacles(status, &p)).collect(),
+            meta: if own { Vec::new() } else { obstacles(&status, &p) },
         }
         .build(&p);
         v_flex()
@@ -651,7 +709,11 @@ mod tests {
     #[test]
     fn a_new_chat_names_only_what_was_chosen() {
         let mut choice = Choice::default();
-        let chat = |choice: &Choice| choice.chat("Why?".into(), Vec::new(), "work", "main").map(|c| json!(c));
+        let status = ChatStatus::default();
+        let chat = |choice: &Choice| {
+            let chat = choice.chat("Why?".into(), Vec::new(), &status, "work", "main");
+            chat.map(|c| json!(c))
+        };
         assert_eq!(chat(&choice), None, "there is no folder");
         choice.choose(Folder::Project("p1".into()));
         assert_eq!(
@@ -671,6 +733,33 @@ mod tests {
             json!({"project_id": "p1", "place": "new_worktree", "branch": "feat/x", "text": "Why?", "images": [],
                    "access": "ask", "model": "sol", "effort": "high"})
         );
+    }
+
+    #[test]
+    fn argus_agent_changes_files_only_in_a_worktree() {
+        let mut status: ChatStatus = crate::api::models::from_value(&json!({
+            "codex": {"ready": true},
+            "models": [{"id": "sol", "default": true},
+                       {"id": "local/small", "agent": "argus", "effort": "medium"}]}));
+        let mut choice = Choice::default();
+        choice.choose(Folder::Project("p1".into()));
+        let chat = |choice: &Choice, status: &ChatStatus| {
+            let chat = choice.chat("Why?".into(), Vec::new(), status, "ask", "main").unwrap();
+            let (message, place) = (chat.message, chat.place);
+            (message.model.unwrap_or_default(), message.access.unwrap(), place)
+        };
+        let said = |model: &str, access: &str, place: &str| (model.to_string(), access.to_string(), place.to_string());
+        assert_eq!(chat(&choice, &status), said("", "ask", "folder"), "Codex, as it is set");
+        // Without Codex it is the model of this computer. It cannot ask, so it reads.
+        status.codex = crate::api::models::from_value(&json!({"error": "Codex is not installed."}));
+        assert_eq!(chat(&choice, &status), said("local/small", "read", "folder"));
+        choice.access = Some("work");
+        assert_eq!(chat(&choice, &status), said("local/small", "work", "new_worktree"));
+        // Codex starts: nothing is chosen for the user.
+        status.codex = Default::default();
+        assert_eq!(chat(&choice, &status), said("", "work", "folder"));
+        status.defaults.model = "local/small".into();
+        assert_eq!(chat(&choice, &status), said("", "work", "new_worktree"), "set in Codex");
     }
 
     #[test]
@@ -733,7 +822,8 @@ mod tests {
         );
         // A folder without a project has no worktree of its own.
         choice.worktree = true;
-        let chat = choice.chat(String::new(), Vec::new(), "work", "main").unwrap();
+        let chat = choice.chat(String::new(), Vec::new(), &ChatStatus::default(), "work", "main");
+        let chat = chat.unwrap();
         assert_eq!(
             (chat.folder.as_deref(), chat.place.as_str()),
             (Some("/notes"), "folder")
