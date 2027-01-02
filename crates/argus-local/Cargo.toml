@@ -16,7 +16,7 @@ serde_json = { workspace = true, features = ["preserve_order"] }
 libc = "0.2"
 argus-core = { path = "../argus-core" }
 argus-projects = { path = "../argus-projects" }
-argus-providers = { version = "0.10.5", path = "../argus-providers" }
+argus-providers = { version = "0.10.6", path = "../argus-providers" }
 ring = "0.17"
 
 [dev-dependencies]

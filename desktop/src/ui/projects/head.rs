@@ -8,8 +8,8 @@
 //!  ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 //! ```
 //!
-//! The tabs stand in three groups: what belongs to the project, what its repositories have, and
-//! the people. All projects together have only the first one. The page of an issue has no head
+//! The tabs stand in one row with one gap: what belongs to the project, what its repositories
+//! have, then the people. All projects together have only the first three. The page of an issue has no head
 //! ([`Place::has_project_head`]): it says itself where it belongs and has all of the height.
 
 use std::path::PathBuf;
@@ -33,17 +33,14 @@ use crate::ui::team::TeamData;
 use crate::ui::team::dialogs::{self, Ask};
 use crate::ui::{icons, parts, widgets};
 
-/// Height of the whole head: the row with the name and the row of tabs, with the line under it.
+/// Height of the whole head: the row with the name and the row of tabs. The line under it is in
+/// them, as in every bar, so what follows begins on the same step of 48 px.
 pub fn height() -> f32 {
-    2. * f32::from(theme::TITLEBAR) + 1.
+    2. * f32::from(theme::TITLEBAR)
 }
 
-/// From one tab to the next in a group, and from one group to the next: in a window with room,
-/// and in a narrow one ([`gaps`]).
-const ROOMY: (Pixels, Pixels) = (px(20.), px(40.));
-const TIGHT: (Pixels, Pixels) = (px(12.), px(24.));
-/// The width the tabs need with the wider gaps.
-const ROOM: f32 = 880.;
+/// From one tab to the next, everywhere and in every window: all nine fit in the smallest one.
+const TAB_GAP: Pixels = theme::XXL;
 
 /// One tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,25 +80,22 @@ impl View {
     }
 }
 
-/// The tabs of a project, in groups. `repository`: the one whose pages are shown. A folder without
+/// The tabs of a project, in their order. `repository`: the one whose pages are shown. A folder without
 /// any repository has no branches and no changes; the one of them that is shown all the same
 /// keeps its tab, and its page says why it is empty.
-fn views(project: Option<&Project>, repository: Option<&Project>, now: View) -> Vec<Vec<View>> {
+fn views(project: Option<&Project>, repository: Option<&Project>, now: View) -> Vec<View> {
     use ProjectPart::{Board, Conversations, Reviews, Team};
-    let own = vec![View::Part(Board), View::Part(Conversations), View::Part(Reviews)];
+    let mut views = vec![View::Part(Board), View::Part(Conversations), View::Part(Reviews)];
     if project.is_none() {
-        return vec![own];
+        return views;
     }
     let git = repository.is_some_and(Project::is_repository);
     let of_git = RepoTab::ALL
         .into_iter()
         .filter(|tab| git || tab.is_wide() || now == View::Repo(*tab));
-    vec![own, of_git.map(View::Repo).collect(), vec![View::Part(Team)]]
-}
-
-/// The gaps of the tabs for a head this wide.
-fn gaps(width: f32) -> (Pixels, Pixels) {
-    if width >= ROOM { ROOMY } else { TIGHT }
+    views.extend(of_git.map(View::Repo));
+    views.push(View::Part(Team));
+    views
 }
 
 /// What stands behind the name of a tab.
@@ -259,25 +253,20 @@ impl ProjectHead {
             .into_any_element()
     }
 
-    fn tabs(&self, window: &Window, p: &Palette, cx: &App) -> AnyElement {
+    fn tabs(&self, p: &Palette, cx: &App) -> AnyElement {
         let state = self.state.read(cx);
         let now = View::of(&state.place);
-        let groups = views(state.current_project(), state.current_repository(), now);
-        let width = window.viewport_size().width - parts::sidebar_width(cx);
-        let (tab, group) = gaps(f32::from(width));
-        let groups = groups.into_iter().map(|views| {
-            let tabs = views.into_iter().map(|view| self.tab(view, view == now, p, cx));
-            h_flex().flex_none().h_full().gap(tab).children(tabs)
-        });
+        let views = views(state.current_project(), state.current_repository(), now);
+        let tabs = views.into_iter().map(|view| self.tab(view, view == now, p, cx));
         h_flex()
             .id("project-tabs")
             .w_full()
-            .flex_none()
-            .h(theme::TITLEBAR)
+            .flex_1()
+            .min_h_0()
             .px(parts::PAGE_INSET)
-            .gap(group)
+            .gap(TAB_GAP)
             .overflow_x_scroll()
-            .children(groups)
+            .children(tabs)
             .into_any_element()
     }
 
@@ -348,7 +337,7 @@ fn ask_to_invite(row: Option<&WorkspaceRow>, project: &Project) -> Option<Ask> {
 }
 
 impl Render for ProjectHead {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::palette(cx);
         let state = self.state.read(cx);
         let project = state.current_project().cloned();
@@ -378,6 +367,7 @@ impl Render for ProjectHead {
         v_flex()
             .w_full()
             .flex_none()
+            .h(px(height()))
             .bg(p.window)
             .border_b_1()
             .border_color(p.hairline)
@@ -390,7 +380,7 @@ impl Render for ProjectHead {
                     .children(invite)
                     .children(menu),
             )
-            .child(self.tabs(window, &p, cx))
+            .child(self.tabs(&p, cx))
     }
 }
 
@@ -485,19 +475,22 @@ mod tests {
         let known = Known(&all);
         let (site, work) = (known.get("site").unwrap(), known.get("work").unwrap());
         let now = View::Part(ProjectPart::Board);
-        let labels = |project: Option<&Project>, now| -> Vec<Vec<&'static str>> {
+        let labels = |project: Option<&Project>, now| -> Vec<&'static str> {
             let repository = project.map(|project| known.repository(project, None));
             let views = views(project, repository, now);
-            views
-                .iter()
-                .map(|group| group.iter().map(|view| view.label()).collect())
-                .collect()
+            views.iter().map(|view| view.label()).collect()
         };
-        assert_eq!(labels(None, now), [["Issues", "Chats", "Reviews"]]);
-        let every: [&[&str]; 3] = [
-            &["Issues", "Chats", "Reviews"],
-            &["Changes", "Branches", "Worktrees", "Database", "Flame graph"],
-            &["Team"],
+        assert_eq!(labels(None, now), ["Issues", "Chats", "Reviews"]);
+        let every = [
+            "Issues",
+            "Chats",
+            "Reviews",
+            "Changes",
+            "Branches",
+            "Worktrees",
+            "Database",
+            "Flame graph",
+            "Team",
         ];
         assert_eq!(labels(Some(site), now), every);
         assert_eq!(labels(Some(work), now), every, "a folder has those of its repositories");
@@ -506,23 +499,18 @@ mod tests {
             holds: vec!["work".into()],
             ..work.clone()
         };
-        assert_eq!(labels(Some(&plain), now)[1], ["Database", "Flame graph"]);
+        assert_eq!(labels(Some(&plain), now)[3..], ["Database", "Flame graph", "Team"]);
         let branches = View::Repo(RepoTab::Branches);
         assert_eq!(
-            labels(Some(&plain), branches)[1],
-            ["Branches", "Database", "Flame graph"]
+            labels(Some(&plain), branches)[3..],
+            ["Branches", "Database", "Flame graph", "Team"]
         );
     }
 
     #[test]
-    fn groups_stand_further_apart_than_the_tabs_in_them() {
-        for width in [700., 720., 1000., 1600.] {
-            let (tab, group) = gaps(width);
-            assert!(group >= tab * 2., "{width}");
-            assert_eq!(f32::from(tab) % 4., 0.);
-            assert_eq!(f32::from(group) % 8., 0.);
-        }
-        assert!(gaps(720.).0 < gaps(1000.).0);
+    fn the_head_is_two_bars_high() {
+        assert_eq!(height() % f32::from(theme::TITLEBAR), 0.);
+        assert_eq!(f32::from(TAB_GAP) % 8., 0.);
     }
 
     #[test]
@@ -556,11 +544,9 @@ mod tests {
     #[test]
     fn a_tab_opens_what_it_names() {
         let mut place = Place::default();
-        for group in views(projects().first(), projects().first(), View::Part(ProjectPart::Board)) {
-            for view in group {
-                view.show(&mut place);
-                assert_eq!(View::of(&place), view);
-            }
+        for view in views(projects().first(), projects().first(), View::Part(ProjectPart::Board)) {
+            view.show(&mut place);
+            assert_eq!(View::of(&place), view);
         }
     }
 }

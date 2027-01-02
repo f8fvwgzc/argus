@@ -94,6 +94,8 @@ so far, with the range the answer may lie in, or that they do not prove anything
 
 ## What is new
 
+0.10.6 repairs the alignment of the new window: one gap between all tabs, one line at the top, and the button of the
+sidebar at one place on every page.
 0.10.5 has a new layout with one place for projects. A project is a folder you open; Argus finds the repositories in it
 and the services in each, and shows its issues, chats, changes, branches, worktrees, database, flame graph and team in
 tabs. Only the projects you opened are listed. An issue stays on the board of its project when the work on it runs in a

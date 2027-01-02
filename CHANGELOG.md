@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.10.6 (2027-01-02)
+
+Small repairs of the new layout of 0.10.5.
+
+**Fixed**
+
+- **The button that hides the sidebar stands at one place on every page.** On the Dashboard it stood further to the right
+  in a wide window, because the whole page stood in the middle there. The Dashboard begins at the margin now, like every
+  other page, and uses up to 1,600 points.
+- **One line at the top.** The sidebar had lines between its groups, and the first one stood 7 points under the line of the
+  page beside it. The groups are divided by room now, without lines.
+- **The tabs of a project have one gap** of 24 points. There were two different ones.
+- With tabs, the two bars over a page are exactly 2 × 48 points high. They were one point higher. In a window the first row
+  of the sidebar stands on the line of the tabs, 8 points lower than before.
+
+Only the app changed. The engine is the one of 0.10.5 with a new number, and nothing changed between computers.
+
+**Tested**: all 1,060 tests of the app. 19 pages were drawn with sample data as in full screen at 1,800 × 1,169 points, and the
+places of the button and of the lines were measured: the same on all of them. Not tried: the real window in full screen.
+
 ## v0.10.5 (2027-01-02)
 
 A new layout: one place for projects. A project is a folder you open, and the work on an issue no longer disappears from

@@ -2249,7 +2249,7 @@ impl Render for SettingsView {
             .text_size(theme::BODY)
             // The header every full page has: it moves the window, and leaves room for the
             // window's buttons while the sidebar is hidden.
-            .child(parts::page_header(page.label(), "", Vec::new(), parts::PAGE_INSET, &p))
+            .child(parts::page_header(page.label(), "", Vec::new(), &p))
             .child(
                 div()
                     .id(SharedString::from(format!("settings-scroll-{page:?}")))

@@ -69,9 +69,9 @@ column of the board, the buttons of an issue.
 
 - **Rail** (48 px, `ui/rail.rs`): icons alone, each in a square of 48 px and named by its tooltip. From the top Dashboard ⌘1,
   Projects ⌘2 and Team ⌘3; at the foot light and dark, Search ⌘K, Settings ⌘, and under them the 6 px dot of the engine.
-  The three buttons of macOS are 60 px wide (`parts::LIGHTS`), wider than the rail. In a window 40 px at the top of the rail
-  and of the sidebar are theirs, so the first row stands where the top row of the content ends, and the line beside the
-  rail begins there too: it never runs through the buttons. In full screen there are none: both columns begin at the top,
+  The three buttons of macOS are 60 px wide (`parts::LIGHTS`), wider than the rail. In a window the top 48 px of the rail
+  and of the sidebar are theirs, so the first row stands on the line of the tabs beside it. The line beside the rail begins
+  under them: it never runs through the buttons. In full screen there are none: both columns begin at the top,
   and the first icon, the first row and the words in the top row stand on one line.
   The button for light and dark is a moon while the app is light ("Switch to dark") and a sun while it is dark. A click sets
   the opposite of what shows now and saves it as the choice of Settings > Appearance (`Appearance::switched`); a choice that
@@ -84,20 +84,22 @@ column of the board, the buttons of an issue.
   proxy is being started, stopped or restarted, red when the proxy does not answer or its settings cannot be read. Its
   tooltip says what the status line of the sidebar says, and a click opens the page of Settings that puts it right.
 - **The button that hides the sidebar** (⌘B) is the first thing in the top row of the content, before a slim line and the
-  words that say where one is (`parts::Corner`). With the sidebar hidden it stands beside the buttons of macOS, and in full
+  words that say where one is (`parts::Corner`). It has the same place on every page, 24 px from the sidebar: a page does not
+  choose the margin of its bar, and no page stands in the middle of a wide window with its bar. With the sidebar hidden it stands beside the buttons of macOS, and in full
   screen where the page begins. Back and forward have no buttons: they are ⌘[ and ⌘], the side buttons of a mouse and the
   View menu. Back returns to exactly what was shown before: the place, the project and its part, the session, issue, chat or
   review, the page of Settings.
 - **Sidebar** (240 px, ⌘B hides it, the rail stays; `ui/sidebar.rs`): the rows of the chosen place (table below), from the
-  top. The chosen row is filled softly (`sidebar_active`) and its name is medium. At the very end one status line appears
+  top. The chosen row is filled softly (`sidebar_active`) and its name is medium. Groups are divided by 16 px of room and their small
+  name, never by a line: the line under the top row of the content is the only one at that height. At the very end one status line appears
   when there is something to say: "Connecting…", "Argus is not running" (with Start), a settings error, or "Update to
   0.10.6". A click on it opens the page of Settings that belongs to it.
 - **Head of a project** (`ui/projects/head.rs`), over its list and its page: a row of 48 px with the button of the
   sidebar, the project, the chosen repository and service as crumbs (a click on one goes back to it), "running" or "waiting", "Invite" and the menu "…";
-  a row of 48 px with the tabs. Only Issues has a number, and Team a dot while something waits there. They stand in three groups with more room between them than inside one: **Issues, Chats,
-  Reviews**, what belongs to the project; **Changes, Branches, Worktrees, Database, Flame graph**, what a repository has;
-  **Team**, the people. "All projects" has the first group only, and a folder without any repository no Changes, Branches or
-  Worktrees. Below 880 px of page the gaps give way, never the words. The window moves by the first row.
+  a row of 48 px with the tabs. Only Issues has a number, and Team a dot while something waits there. One gap of 24 px
+  stands between all of them (`TAB_GAP`): **Issues, Chats, Reviews**, what belongs to the project; then **Changes, Branches,
+  Worktrees, Database, Flame graph**, what a repository has; then **Team**, the people. "All projects" has the first three
+  only, and a folder without any repository no Changes, Branches or Worktrees. All nine fit in the smallest window. The window moves by the first row.
 - **List column** (320 px, ⌘\ hides it): only Chats and Reviews have one. It begins with a row that says how many there
   are ("5 wait for you", "7 sessions") and has its buttons; the project is not named again. Below 1,200 px of window width
   it gives way once a chat, a session or a review is open, and ⌘\ brings it back until the app quits.
@@ -184,7 +186,7 @@ itself.
 
 **Pages**
 
-- **Dashboard** (at most 1400 px wide, centred beyond that): five numbers for 24 hours, 7 days or 30 days
+- **Dashboard** (at most 1,600 px wide, from the margin every page has): five numbers for 24 hours, 7 days or 30 days
   (tokens saved, cached input, input, output, requests); **Activity**, the year as a map of 53 weeks with the
   streak and the busiest day, over the whole width; **Over time**, the year as weekly bars in the four colours of
   the token mix, next to the bars of the chosen range; then two columns: the last 7 days against the 7 before and
@@ -351,7 +353,7 @@ are one ground, a soft step darker than the page. A slim light line stands betwe
 | `rail` | `#ffffff` | `#0f1116` | the rail |
 | `sidebar` | `#ffffff` | `#0f1116` | the sidebar |
 | `sidebar_ink` | `#3c3d42` | `#c6cad3` | text of its rows |
-| `sidebar_line` | `#e7e7eb` | `#20232b` | the line right of the rail and of the sidebar; the line over a group of the sidebar |
+| `sidebar_line` | `#e7e7eb` | `#20232b` | the line right of the rail and of the sidebar |
 | `sidebar_active` | `#efeff1` | `#1e222b` | its selected row, a soft fill (hovered: 55%) |
 | `sidebar_active_ink` | `#0f1320` | `#f3f4f7` | text of the selected row |
 | `list` | `#ffffff` | `#0f1115` | the list column |

@@ -174,7 +174,7 @@ impl TeamView {
         let Some((row, part)) = shown else {
             return match in_project {
                 true => gpui::div(),
-                false => parts::page_strip("Team", parts::PAGE_INSET, p),
+                false => parts::page_strip("Team", p),
             };
         };
         // The head of People has the button itself.
@@ -187,7 +187,7 @@ impl TeamView {
             true => parts::tab_strip(p)
                 .child(head::workspace_parts(&self.state, part))
                 .child(div().flex_1()),
-            false => parts::page_strip(format!("{} / {}", row.name, part.label()), parts::PAGE_INSET, p),
+            false => parts::page_strip(format!("{} / {}", row.name, part.label()), p),
         };
         strip.child(
             h_flex()

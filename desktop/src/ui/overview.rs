@@ -11,9 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
-    prelude::FluentBuilder as _, px,
+    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::Button;
 use gpui_component::skeleton::Skeleton;
@@ -44,8 +43,8 @@ const ROWS: usize = 6;
 /// Projects listed next to the other column, at least and at most.
 const PROJECTS: (usize, usize) = (4, 20);
 
-/// The page is at most this wide; in a wider window it stands in the middle.
-const WIDEST: f32 = 1400.;
+/// The page is at most this wide. It begins on the margin of every page, in a wider window too.
+const WIDEST: f32 = 1600.;
 /// Cards stand in two columns from this content width on.
 const TWO_COLUMNS: f32 = 980.;
 /// What a card takes from the width of its content: two lines and [`theme::LG`] on both sides.
@@ -494,7 +493,7 @@ impl OverviewView {
     // ---------------------------------------------------------------- parts
 
     /// `inset`: where the page begins, so that its title stands over it in a very wide window.
-    fn header(&self, inset: Pixels, p: &Palette, cx: &Context<Self>) -> AnyElement {
+    fn header(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
         let (view, refresh) = (cx.entity(), cx.entity());
         let line = match &self.shown {
             Some(series) => hero(&series.totals, &series.range).line,
@@ -514,7 +513,6 @@ impl OverviewView {
                     refresh.update(cx, |this, cx| this.refresh(cx))
                 }),
             ],
-            inset,
             p,
         )
         .into_any_element()
@@ -983,20 +981,12 @@ impl Render for OverviewView {
             stack(week.into_iter().chain(mix).chain(models).chain([projects, live]))
         });
         let body = v_flex().w(px(page)).flex_none().gap(theme::LG).children(parts);
-        v_flex()
-            .size_full()
-            .child(self.header(parts::PAGE_INSET + px((room - page) / 2.), &p, cx))
-            .child(
-                div().flex_1().min_h_0().child(sheet::sheet(
-                    "overview-page",
-                    [h_flex()
-                        .w_full()
-                        .flex_none()
-                        .justify_center()
-                        .child(body)
-                        .into_any_element()],
-                )),
-            )
+        v_flex().size_full().child(self.header(&p, cx)).child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .child(sheet::sheet("overview-page", [body.into_any_element()])),
+        )
     }
 }
 
@@ -1187,7 +1177,7 @@ mod tests {
     fn the_page_takes_the_width_up_to_its_largest() {
         assert_eq!(widths(700., false), (700., 700.));
         assert_eq!(widths(980., true), (980., 482.));
-        assert_eq!(widths(1600., true), (WIDEST, 692.));
+        assert_eq!(widths(1800., true), (WIDEST, 792.));
         // The names get what they need and leave most of the row to the bar.
         for (card, names) in [(482., 179.2), (692., 240.), (theme::PAGE_MIN, 240.)] {
             assert!((name_width(card) - names).abs() < 0.01, "{card}: {}", name_width(card));

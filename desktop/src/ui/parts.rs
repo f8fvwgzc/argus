@@ -97,9 +97,9 @@ pub fn menu_item(name: impl Into<SharedString>, lines: &[SharedString], p: &Pale
 /// the content.
 pub const LIGHTS: (f32, f32) = (10., 17.);
 const LIGHTS_WIDTH: f32 = 60.;
-/// What is kept free for them over the rail and the sidebar. With the margin of 8 px over the first
-/// row, the rows begin where the head of the content ends.
-const LIGHTS_ROOM: Pixels = px(40.);
+/// What is kept free for them over the rail and the sidebar: as high as the top row of the content.
+/// The first row stands on the line of what follows there, such as the tabs of a project.
+const LIGHTS_ROOM: Pixels = theme::TITLEBAR;
 /// The button that hides the sidebar, and the room around its icon.
 const CONTROL: Pixels = px(28.);
 const CONTROL_PAD: Pixels = px(6.);
@@ -120,10 +120,10 @@ fn beside_lights(start: Pixels, fullscreen: bool) -> Pixels {
 
 /// What stands first in the top row of the content, before the words that say where one is: the
 /// button that hides and shows the sidebar, and a slim line. Nothing in a row under another head.
+/// It stands on the same place on every page: the margin is not a choice of the page.
 #[derive(IntoElement)]
 struct Corner {
     of: HeadOf,
-    inset: Pixels,
     /// The gap of the row this is in.
     gap: Pixels,
 }
@@ -154,7 +154,7 @@ impl RenderOnce for Corner {
         }
         let p = theme::palette(cx);
         // The icon, not the room around it, stands on the margin of the page.
-        let start = left_width(hidden) + self.inset - CONTROL_PAD;
+        let start = left_width(hidden) + PAGE_INSET - CONTROL_PAD;
         let words = format!("{} the sidebar (⌘B)", if hidden { "Show" } else { "Hide" });
         h_flex()
             .flex_none()
@@ -180,11 +180,7 @@ impl RenderOnce for Corner {
 /// [`Corner`] at the start of the bar over the details of an issue, whose first button has room of
 /// its own around its words.
 pub fn details_corner(gap: Pixels) -> impl IntoElement {
-    let corner = Corner {
-        of: HeadOf::Page,
-        inset: PAGE_INSET,
-        gap,
-    };
+    let corner = Corner { of: HeadOf::Page, gap };
     div().flex_none().mr(-theme::SM).child(corner)
 }
 
@@ -379,18 +375,6 @@ impl SidebarRow {
     }
 }
 
-/// The line over a group of the sidebar: 1 px from the sidebar's left edge to its right one, out
-/// of the margin its rows keep, with a little room over and under it.
-fn group_line(p: &Palette) -> Div {
-    div()
-        .flex_none()
-        .h(px(1.))
-        .mx(px(-SIDEBAR_EDGE))
-        .mt(theme::MD)
-        .mb(theme::SM)
-        .bg(p.sidebar_line)
-}
-
 /// The row with the small quiet name of a group.
 fn group_name(label: SharedString, lead_inset: Pixels, p: &Palette) -> Div {
     h_flex()
@@ -405,13 +389,14 @@ fn group_name(label: SharedString, lead_inset: Pixels, p: &Palette) -> Div {
         .child(div().flex_1().min_w_0().truncate().child(label))
 }
 
-/// The head of a group of rows: the line that divides it from what is over it (the `first` has
-/// nothing over it), then its small quiet name, which starts where the icons of its rows do.
+/// The head of a group of rows: room that divides it from what is over it (the `first` has nothing
+/// over it), then its small quiet name, which starts where the icons of its rows do. No line: the
+/// one under the top row of the content is the only one at that height.
 pub fn group_label(label: impl Into<SharedString>, first: bool, p: &Palette) -> Div {
     let inset = axis_inset(LEAD_BOX, SIDEBAR_EDGE) + px((LEAD_BOX - NAV_ICON) / 2.);
     v_flex()
         .flex_none()
-        .children((!first).then(|| group_line(p)))
+        .when(!first, |s| s.mt(theme::LG))
         .child(group_name(label.into(), inset, p))
 }
 
@@ -512,11 +497,10 @@ pub fn page_header(
     title: impl Into<SharedString>,
     facts: impl Into<SharedString>,
     actions: Vec<AnyElement>,
-    inset: Pixels,
     p: &Palette,
 ) -> Div {
     let facts: SharedString = facts.into();
-    page_strip(title, inset, p)
+    page_strip(title, p)
         .when(!facts.is_empty(), |s| {
             s.child(
                 div()
@@ -559,19 +543,18 @@ pub fn cover_header(title: impl Into<SharedString>, actions: Vec<AnyElement>, wi
 
 /// The strip of the content alone, with the place in words (the name of the rail's icon, then
 /// `place`): for a full page that draws its own head under it. The same strip [`page_header`] is.
-pub fn page_strip(place: impl Into<SharedString>, inset: Pixels, p: &Palette) -> Div {
+pub fn page_strip(place: impl Into<SharedString>, p: &Palette) -> Div {
     moves_window(h_flex())
         .w_full()
         .flex_none()
         .h(theme::TITLEBAR)
-        .px(inset)
+        .px(PAGE_INSET)
         .gap(theme::ICON_GAP)
         .bg(theme::gradient(180., p.page_grad))
         .border_b_1()
         .border_color(p.hairline)
         .child(Corner {
             of: HeadOf::Page,
-            inset,
             gap: theme::ICON_GAP,
         })
         .child(Crumb {
@@ -619,7 +602,6 @@ pub fn project_strip(p: &Palette) -> Div {
         .bg(p.window)
         .child(Corner {
             of: HeadOf::Project,
-            inset: PAGE_INSET,
             gap: theme::SM,
         })
 }
@@ -752,7 +734,6 @@ impl ReaderHeader {
                     .border_color(p.hairline)
                     .child(Corner {
                         of: HeadOf::Page,
-                        inset: theme::XXL,
                         gap: theme::MD,
                     })
                     .child(
@@ -1271,10 +1252,10 @@ mod tests {
         // Those of macOS are 14 px high on macOS 26: in the middle of the strip.
         assert_eq!(LIGHTS.1 + 14. / 2., f32::from(theme::TITLEBAR) / 2.);
         assert_eq!(lights_end(false), px(82.));
-        // The rows of the rail and of the sidebar begin under them, where the head of the content
-        // ends.
+        // The rows of the rail and of the sidebar begin under them. The first one of 32 px has 8 px
+        // over it: its middle is that of the second bar of the content.
         assert!(LIGHTS_ROOM >= px(LIGHTS.1 + 14. + 8.));
-        assert_eq!(LIGHTS_ROOM + theme::SM, theme::TITLEBAR);
+        assert_eq!(LIGHTS_ROOM + theme::SM + px(32. / 2.), theme::TITLEBAR * 1.5);
         // What is first in the content begins beside them while the sidebar is hidden. Else
         // nothing is moved.
         assert_eq!(left_width(true), theme::RAIL_WIDTH);
@@ -1311,7 +1292,7 @@ mod tests {
         // A button in the head of a page, with words or with an icon alone.
         assert_eq!(theme::BUTTON, px(28.));
         assert!(HEAD_ICON < theme::BUTTON.as_f32() / 2.);
-        // The line of a group of the sidebar reaches both edges: it leaves the margin of the rows.
-        const { assert!(SIDEBAR_EDGE > 0. && GROUP_HEAD < 32.) };
+        // The name of a group in the sidebar takes less room than a row of it.
+        const { assert!(GROUP_HEAD < 32.) };
     }
 }

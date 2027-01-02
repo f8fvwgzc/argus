@@ -390,7 +390,6 @@ fn page(section: Section, body: AnyView, state: &Entity<AppState>, cx: &Context<
             vec![parts::refresh_button("page-refresh", false, move |_, _, cx| {
                 state.update(cx, |s, cx| s.refresh(cx))
             })],
-            parts::PAGE_INSET,
             &theme::palette(cx),
         ))
         .child(div().flex_1().min_h_0().text_size(theme::MESSAGE).child(body))
