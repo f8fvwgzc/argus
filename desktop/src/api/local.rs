@@ -40,6 +40,7 @@ wire! {
         /// Tokens of a conversation, and the other choices.
         pub window: u32,
         pub windows: Vec<WindowSize>,
+        pub size_gb: Option<String>,
         pub needs_gb: Option<String>,
         /// Argus fetched the file, and deletes it with the model.
         pub own: bool,
@@ -120,6 +121,8 @@ wire! {
         pub add: Option<Value>,
         pub note: Option<String>,
         pub smaller: Option<Value>,
+        /// What `POST local-models/delete` calls it. Only Argus's own downloads have it.
+        pub delete: Option<String>,
     }
 
     /// A file that a click fetches.

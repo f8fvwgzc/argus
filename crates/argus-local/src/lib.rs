@@ -634,6 +634,7 @@ impl Local {
             window: model.window,
             reply: model.reply,
             disk: (saved.disk_gb > 0).then(|| (self.prompts(), saved.disk_gb)),
+            unfit: api::not_for_blood(&head),
         })
     }
 

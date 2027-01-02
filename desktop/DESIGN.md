@@ -2005,6 +2005,7 @@ ever chooses one that the user did not choose.
 | `POST local-models` | any of `on program idle_minutes disk_gb` → the card |
 | `POST local-models/add` | `{"file"}` or `{"address","served"}` → the card with `"added": id` |
 | `POST local-models/get` | `{"id"}` of an offer → the card; fetches it in the background. `POST local-models/get/stop` ends that |
+| `POST local-models/delete` | `{"id"}`, the `delete` of a Found → the card; deletes what Argus fetched, or the part of it that came before a stop, and the model that uses it. 400 for everything else and while it is being fetched |
 | `POST local-models/smaller` | `{"name","address"}`, as in the `smaller` of a model → the card; looks for a smaller form of a model that Docker keeps, in the background |
 | `POST local-models/model/<id>` | any of `name window reply thinks`, or `{"remove":true}`, which deletes the file when Argus fetched it → the card |
 | `POST local-models/model/<id>/try` | asks the model one short question in the background → the card |
@@ -2022,7 +2023,7 @@ card:  {"on":true,"program":{"set":"","path":"/abs/llama-blood-server"|null,"ver
         "last":{"id","model","ok":true,"text","minutes":2}|null,"tried":{"id","state":"asking|ok|failed","text"}|null,
         "getting":{"id","name","state":"loading|checking|done|failed","percent":40,"text"}|null,"settings_error":"…"|null}
 Found: {"from":"Docker","name","file"|"address","size_gb","needs_gb","window","added":id|null,
-        "add":{"file"}|{"address","served"}|null,"note":"…"|null,"smaller":{"name","address"}|null}
+        "add":{"file"}|{"address","served"}|null,"note":"…"|null,"smaller":{"name","address"}|null,"delete":"qwen3-14b"|null}
 Offer: {"id":"qwen3-4b","name","about","size":"2.5 GB","needs_gb","window","problem":"…"|null,"here":false,"added":id|null}
 ```
 Sizes are texts, ready to show. `add` is the body of the click on **Add**; without it `note` says what is missing. `here`: the
@@ -2030,9 +2031,9 @@ file was fetched; `added`: the model that uses it, and then the app leaves the o
 programs of this computer, the reading ones too. An engine before 0.10.2 answers 404, and the card stays away.
 
 **The card** (`ui/providers/here.rs`), from above: the switch; while it is on, a row for
-llama.blood (Install with its size, or what it runs, with Stop; no row while it is installed and every model of the list is served by another program: it would only say that nothing is in memory), a row for each model (window, Try it, Remove;
+llama.blood (Install with its size, or what it runs, with Stop; no row while it is installed and every model of the list is served by another program: it would only say that nothing is in memory), a row for each model (window, Try it, Remove, which is called Delete when Argus fetched the file;
 below it the answer of the last try, else when it answered last in Codex or why it did not, or the problem), the line to copy for Codex's terminal, "Installed on this
-computer" with Look again and Add (a model that Docker keeps in its full form has **Smaller form** too, and what was found
+computer" with Look again, Add, and Delete for what Argus fetched and no model uses (the question before it names the size) (a model that Docker keeps in its full form has **Smaller form** too, and what was found
 stands in a row below it), "Download one", and "Another one" with a field for a path or an address. What a click downloads
 stands on its button with its size, and the source in the row. A removal that deletes a file is asked about first.
 

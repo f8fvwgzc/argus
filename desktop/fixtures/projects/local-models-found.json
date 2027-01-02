@@ -60,17 +60,6 @@
    "problem": null,
    "here": false,
    "added": null
-  },
-  {
-   "id": "qwen3-14b",
-   "name": "Qwen3 14B",
-   "about": "huggingface.co/Qwen/Qwen3-14B-GGUF, Apache 2.0",
-   "size": "9 GB",
-   "needs_gb": "11.1",
-   "window": 8192,
-   "problem": null,
-   "here": false,
-   "added": null
   }
  ]
 }

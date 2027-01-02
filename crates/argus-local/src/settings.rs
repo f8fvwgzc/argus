@@ -381,7 +381,7 @@ mod tests {
             thinks: true,
             quality: Some(15),
             bytes,
-            full: false,
+            ..Head::default()
         }
     }
 

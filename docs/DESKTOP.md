@@ -1481,14 +1481,18 @@ you choose none.
 entry that ends with "(this computer)". The menu shows a new model within five minutes, `-m` works at once. With an API key
 Codex asks for no list of models, so there only `-m` works.
 
-**You have no model yet?** **Download one** offers Qwen3 in three sizes, from Qwen's own pages on Hugging Face (licence
+**You have no model yet?** **Download one** offers Qwen3 in two sizes, from Qwen's own pages on Hugging Face (licence
 Apache 2.0). On a Mac with 16 GB of memory the card says:
 
 | Model | Download | Memory it needs | Window |
 |---|---|---|---|
 | Qwen3 4B | 2.5 GB | 8 GB | 32,768 tokens |
 | Qwen3 8B | 5 GB | 8.1 GB | 16,384 tokens |
-| Qwen3 14B | 9 GB | 11.1 GB | 8,192 tokens |
+
+**Delete a model.** A model that Argus downloaded has **Delete** in its row. After your yes the file is gone from this
+computer, not only from the list. This also works for a model that no longer runs, and for a download that you stopped.
+What Docker, Ollama, LM Studio or you keep here has **Remove**: it goes from the list, and its file stays. That program
+deletes it, for example `docker model rm <name>`.
 
 The window is how much the model can have before it: instructions, tools, your conversation and its answer. You choose it in
 the row of the model; a larger one needs more memory. A window that needs more than four fifths of the memory is refused.
@@ -1498,6 +1502,8 @@ the row of the model; a larger one needs more memory. A window that needs more t
 - **llama.blood** runs Llama and Qwen3 models (without "MoE" in their name), from the file where it lies: a model of
   Docker, Hugging Face or Ollama is not copied. Argus starts it when a model is asked for, one model at a time, on a port
   that only Argus uses, and ends it after 10 minutes without a question. **Stop** ends it now.
+  On a Mac it has no code for the shape of some larger models, such as Qwen3 14B and 32B. Argus does not offer those, and
+  the row of such a model says so.
 - **The program that keeps the model** runs every other kind, when its server is on. The row says how to turn it on, for
   Docker Desktop with `docker desktop enable model-runner --tcp 12434`. Argus tells Docker the window you chose, before the
   first question; you need no `docker model configure`. In Ollama and LM Studio you set it yourself.
@@ -1547,9 +1553,8 @@ an issue. For Codex a longer window helps: **Smaller form** leaves more memory f
 **What still leaves this computer.** Codex itself may ask OpenAI for its list of models, a title or an automatic review. So
 this is not a Codex without a network.
 
-**To remove it.** **Remove** takes the model out of the lists. A model that you got with **Download one** is deleted with it;
-every other file stays. On a Mac of a company, macOS or your IT may refuse the program that Argus fetched. Use a
-model server then that they allow.
+**On a Mac of a company,** macOS or your IT may refuse the program that Argus fetched. Use a model server then that they
+allow.
 
 **Not tried.** It was tried with the real Codex 0.180.0 and the real llama.blood 1.0.0, but with a tiny made-up model whose
 answers make no sense. The servers of Docker, Ollama and LM Studio were programs that stand in for them. The search for a

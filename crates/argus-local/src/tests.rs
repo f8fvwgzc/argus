@@ -318,6 +318,25 @@ fn a_server_that_cannot_start_says_why() {
         (&json!("failed"), &json!(false))
     );
 
+    // Of a model that it has no code for, it names only a function that it lacks.
+    let no_code = Home::new("echo 'error: Function attn_prefix_b1_r5_d128 was not found in the library' >&2\nexit 1");
+    let file = no_code.dir.path().join("two.gguf");
+    std::fs::write(&file, gguf::tests::with_heads("qwen3", "Qwen3 14B", 40)).unwrap();
+    let got = no_code.ask("local/two").got;
+    assert!(
+        got.contains(
+            "two did not start. llama.blood does not run it, because it has no code for the shape of this model on"
+        ) && got.contains("Argus offers those that run")
+            && !got.contains("attn_prefix"),
+        "{got}"
+    );
+    let state = no_code.state();
+    let note = |at: usize| state["models"][at]["note"].as_str();
+    assert!(
+        note(1).unwrap().contains("in groups of 5") && note(0).is_none(),
+        "{state}"
+    );
+
     // macOS ends a program it does not trust without a word.
     let silent = Home::new("kill -9 $$");
     assert!(silent
@@ -1004,6 +1023,57 @@ fn a_file_that_argus_fetched_is_used_and_goes_with_its_model() {
         (offer["id"].clone(), offer["here"].clone(), offer["added"].clone())
     };
     assert_eq!(offered(), (json!("qwen3-4b"), json!(false), Value::Null));
+    // llama.blood has no code for Qwen3 14B. Who has it from an older Argus can still remove it.
+    let offers = home.call("GET", "local-models/found", Value::Null).unwrap()["offers"].clone();
+    let ids: Vec<&str> = offers
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|it| it["id"].as_str())
+        .collect();
+    assert_eq!(ids, ["qwen3-4b", "qwen3-8b"]);
+    assert!(home.post("local-models/get", json!({ "id": "qwen3-14b" })).is_err());
+    let large = home.dir.path().join("data/models/Qwen3-14B-Q4_K_M.gguf");
+    argus_core::process::private_dir(large.parent().unwrap()).unwrap();
+    std::fs::write(&large, gguf::tests::with_heads("qwen3", "Qwen3 14B", 40)).unwrap();
+    let added = home.post("local-models/add", json!({ "file": large })).unwrap();
+    let id = added["added"].as_str().unwrap();
+    home.post(&format!("local-models/model/{id}"), json!({ "remove": true }))
+        .unwrap();
+    assert!(!large.exists());
+    // It can be deleted where it is not in use, where it is, and when only a part of it came.
+    let files = || home.call("GET", "local-models/found", Value::Null).unwrap()["files"].clone();
+    let delete = |id: &str| home.post("local-models/delete", json!({ "id": id }));
+    let part = large.with_file_name("Qwen3-14B-Q4_K_M.gguf.part");
+    for is_added in [false, true] {
+        std::fs::write(&large, gguf::tests::with_heads("qwen3", "Qwen3 14B", 40)).unwrap();
+        if is_added {
+            home.post("local-models/add", json!({ "file": large })).unwrap();
+        }
+        let row = files()[0].clone();
+        assert_eq!(
+            (&row["name"], &row["delete"]),
+            (&json!("Qwen3 14B"), &json!("qwen3-14b"))
+        );
+        assert_eq!((row["add"].is_null(), row["added"].is_null()), (true, !is_added));
+        assert!(row["note"].as_str().unwrap().contains("in groups of 5"), "{row}");
+        delete("qwen3-14b").unwrap();
+        assert!(!large.exists());
+        assert_eq!(home.state()["models"].as_array().unwrap().len(), 2);
+    }
+    std::fs::write(&part, vec![0; 300_000]).unwrap();
+    let row = files()[0].clone();
+    assert_eq!(row["note"], "The download was stopped after 0.3 MB of 9 GB.");
+    assert_eq!((&row["delete"], &row["add"]), (&json!("qwen3-14b"), &Value::Null));
+    delete("qwen3-14b").unwrap();
+    assert!(!part.exists() && files().as_array().unwrap().is_empty());
+    delete("qwen3-14b").unwrap();
+    for other in ["llama-blood", "one", "../one", ""] {
+        assert!(
+            delete(other).unwrap_err().to_string().contains("did not download"),
+            "{other}"
+        );
+    }
     let getting = get::Getting::of(offer);
     for _ in 0..2 {
         home.local.bring(offer, &getting).unwrap();
@@ -1026,6 +1096,10 @@ fn a_file_that_argus_fetched_is_used_and_goes_with_its_model() {
     // So does one that the user put beside those that Argus fetched.
     let mine = home.dir.path().join("data/models/mine.gguf");
     std::fs::write(&mine, gguf::tests::small("qwen3", "Mine")).unwrap();
+    assert_eq!(
+        (&files()[0]["name"], &files()[0]["delete"]),
+        (&json!("mine"), &Value::Null)
+    );
     let added = home.post("local-models/add", json!({ "file": mine })).unwrap();
     let id = added["added"].as_str().unwrap();
     let state = home.state();

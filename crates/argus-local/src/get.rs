@@ -2,7 +2,7 @@
 //! models from Hugging Face. Each stands here with its length and its SHA-256, and a file that
 //! turns out to be another one is deleted.
 
-use crate::gguf::Head;
+use crate::gguf::{Head, Shape};
 use crate::{gigabytes, lock, TURN};
 use anyhow::{anyhow, bail, Context, Result};
 use argus_core::process;
@@ -34,6 +34,8 @@ pub(crate) struct Offer {
     pub sha256: &'static str,
     /// Memory for each token of a conversation; 0 for the program.
     pub per_token: u64,
+    /// How many heads its attention has; 0 for the program.
+    pub heads: u64,
 }
 
 pub(crate) const PROGRAM: Offer = Offer {
@@ -45,8 +47,11 @@ pub(crate) const PROGRAM: Offer = Offer {
     bytes: 1_615_951,
     sha256: "415746dde7ee91fe950c04054977c08d13bf5a1b3628625d1e7394f317d6f667",
     per_token: 0,
+    heads: 0,
 };
 
+/// The models that Argus knows by name. It offers those that llama.blood runs on this computer, and
+/// deletes the file of each of them with its model.
 pub(crate) const MODELS: [Offer; 3] = [
     Offer {
         id: "qwen3-4b",
@@ -57,6 +62,7 @@ pub(crate) const MODELS: [Offer; 3] = [
         bytes: 2_497_280_256,
         sha256: "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5",
         per_token: 147_456,
+        heads: 32,
     },
     Offer {
         id: "qwen3-8b",
@@ -67,6 +73,7 @@ pub(crate) const MODELS: [Offer; 3] = [
         bytes: 5_027_783_488,
         sha256: "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785",
         per_token: 147_456,
+        heads: 32,
     },
     Offer {
         id: "qwen3-14b",
@@ -77,6 +84,7 @@ pub(crate) const MODELS: [Offer; 3] = [
         bytes: 9_001_752_960,
         sha256: "500a8806e85ee9c83f3ae08420295592451379b4f8cf2d0f41c15dffeb6b81f0",
         per_token: 163_840,
+        heads: 40,
     },
 ];
 
@@ -89,13 +97,18 @@ impl Offer {
             true => bail!("llama.blood has a ready program only for Macs with a chip of Apple"),
             false => MODELS
                 .iter()
-                .find(|offer| offer.id == id)
+                .find(|offer| offer.id == id && offer.runs())
                 .ok_or_else(|| anyhow!("there is no file {id} to fetch")),
         }
     }
 
     pub(crate) fn is_program(&self) -> bool {
         self.per_token == 0
+    }
+
+    /// llama.blood runs the model on this computer.
+    pub(crate) fn runs(&self) -> bool {
+        crate::api::not_for_blood(&self.head()).is_none()
     }
 
     /// What the head of the model file will say.
@@ -110,6 +123,8 @@ impl Offer {
             quality: Some(15),
             bytes: self.bytes,
             full: false,
+            shape: Shape::of(self.heads, 8, 128),
+            splits: Some("qwen2".into()),
         }
     }
 }
@@ -147,6 +162,11 @@ impl Getting {
             state: Mutex::new(State::Loading),
             stop: AtomicBool::new(false),
         }
+    }
+
+    /// The file `id` is being fetched now.
+    pub(crate) fn fetches(&self, id: &str) -> bool {
+        self.id == id && self.goes_on()
     }
 
     pub(crate) fn goes_on(&self) -> bool {
@@ -190,6 +210,13 @@ pub(crate) fn size(bytes: u64) -> String {
     }
 }
 
+/// Where the file `path` is while it is being fetched.
+pub(crate) fn part(path: &Path) -> PathBuf {
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    part.into()
+}
+
 /// Fetches the file into `folder`, where it goes on with a part that is there already, and gives
 /// its path.
 pub(crate) fn fetch(http: &outbound::Client, offer: &Offer, folder: &Path, getting: &Getting) -> Result<PathBuf> {
@@ -199,7 +226,7 @@ pub(crate) fn fetch(http: &outbound::Client, offer: &Offer, folder: &Path, getti
     if length(&path) == offer.bytes && is_it(&path, offer, getting)? {
         return Ok(path);
     }
-    let part = folder.join(format!("{}.part", offer.file));
+    let part = part(&path);
     if length(&part) > offer.bytes {
         fs::remove_file(&part)?;
     }

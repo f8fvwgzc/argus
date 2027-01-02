@@ -43,6 +43,8 @@ pub(crate) struct Start {
     pub reply: u32,
     /// Where prompts that were read are kept, and how many gigabytes of them.
     pub disk: Option<(PathBuf, u32)>,
+    /// Why the program most likely cannot run the model. A newer one may be able to, so it is tried.
+    pub unfit: Option<String>,
 }
 
 impl Start {
@@ -248,7 +250,16 @@ impl Server {
     }
 
     fn start(&self, start: &Start, stops: u32, waits: &mut dyn FnMut() -> bool) -> Result<Running, No> {
-        let why = |why: String| No::Why(format!("{} did not start: {why}", start.name));
+        let why = |why: String| {
+            No::Why(match &start.unfit {
+                Some(unfit) => format!(
+                    "{} did not start. llama.blood does not run it, because {unfit}. Choose another model: Argus offers those that run in Settings, \
+                     AI providers.",
+                    start.name
+                ),
+                None => format!("{} did not start: {why}", start.name),
+            })
+        };
         if let Some((folder, _)) = &start.disk {
             process::private_dir(folder).map_err(|error| why(error.to_string()))?;
         }

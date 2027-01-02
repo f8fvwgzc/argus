@@ -248,16 +248,33 @@ impl Here {
 
     fn remove(&self, model: &LocalModel, window: &mut Window, cx: &mut Context<Self>) {
         let (here, path) = (cx.entity(), local_model_path(&model.id));
-        let about = if model.own {
-            "Its file is deleted too. You can download it again here."
-        } else {
-            "Argus and Codex can no longer use it. Its file stays where it is."
+        let offers = self.found.iter().flat_map(|found| &found.offers);
+        let again = offers.into_iter().any(|offer| offer.added.as_ref() == Some(&model.id));
+        let (verb, about) = match model.own {
+            true => ("Delete", deletes(model.size_gb.as_deref(), again)),
+            false => (
+                "Remove",
+                "Argus and Codex can no longer use it. Its file stays where it is.".to_string(),
+            ),
         };
-        overlay::Question::new(format!("Remove {}?", model.name))
+        overlay::Question::new(format!("{verb} {}?", model.name))
             .text(about)
-            .deletes("Remove")
+            .deletes(verb)
             .ask(window, cx, move |_, cx| {
                 here.update(cx, |this, cx| this.send(path.clone(), json!({ "remove": true }), cx));
+            });
+    }
+
+    /// Deletes what Argus downloaded as `id` and no model uses.
+    fn delete(&self, it: &Installed, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let here = cx.entity();
+        let offers = self.found.iter().flat_map(|found| &found.offers);
+        let again = offers.into_iter().any(|offer| offer.id == id);
+        overlay::Question::new(format!("Delete {}?", it.name))
+            .text(deletes(it.size_gb.as_deref(), again))
+            .deletes("Delete")
+            .ask(window, cx, move |_, cx| {
+                here.update(cx, |this, cx| this.send(local_call("delete"), json!({ "id": id }), cx));
             });
     }
 
@@ -428,7 +445,10 @@ impl Here {
             .loading(asking)
             .on_click(cx.listener(move |this, _, _, cx| this.send(format!("{path}/try"), json!({}), cx)));
         let remove = self
-            .button(format!("local-remove-{}", model.id), "Remove")
+            .button(
+                format!("local-remove-{}", model.id),
+                if model.own { "Delete" } else { "Remove" },
+            )
             .ghost()
             .on_click({
                 let model = model.clone();
@@ -473,13 +493,20 @@ impl Here {
             ),
             (None, None) => None,
         };
+        let delete = it.delete.clone().filter(|_| it.added.is_none()).map(|id| {
+            let it = it.clone();
+            self.button(format!("local-delete-{ix}"), "Delete")
+                .ghost()
+                .on_click(cx.listener(move |this, _, window, cx| this.delete(&it, id.clone(), window, cx)))
+                .into_any_element()
+        });
         // One that was added has the button in its own row above.
         let smaller = it.smaller.as_ref().filter(|_| it.added.is_none());
         let smaller = self.look_smaller(smaller, all, cx);
         row(
             &it.name,
             installed_line(it),
-            smaller.into_iter().chain(control).collect(),
+            smaller.into_iter().chain(control).chain(delete).collect(),
             it.note.clone(),
             p,
         )
@@ -751,6 +778,13 @@ fn installed_line(it: &Installed) -> String {
     parts.collect::<Vec<_>>().join(" · ")
 }
 
+/// What a click on Delete does, for a file of `size` gigabytes.
+fn deletes(size: Option<&str>, again: bool) -> String {
+    let size = size.map_or_else(String::new, |gb| format!(" ({gb} GB)"));
+    let again = if again { " You can download it again here." } else { "" };
+    format!("Its file{size} is deleted from this computer.{again}")
+}
+
 fn offer_line(offer: &Offer) -> String {
     match &offer.needs_gb {
         Some(gb) => format!("{} · needs {gb} GB of memory", offer.about),
@@ -805,6 +839,18 @@ mod tests {
         assert!(!not_needed(&all));
         all.models.clear();
         assert!(!not_needed(&all));
+    }
+
+    #[test]
+    fn a_question_before_deleting_says_what_goes() {
+        assert_eq!(
+            deletes(Some("9"), false),
+            "Its file (9 GB) is deleted from this computer."
+        );
+        assert_eq!(
+            deletes(None, true),
+            "Its file is deleted from this computer. You can download it again here."
+        );
     }
 
     #[test]

@@ -31,6 +31,27 @@ pub(crate) struct Head {
     pub bytes: u64,
     /// It is no GGUF file, but the form that its makers publish (safetensors).
     pub full: bool,
+    pub shape: Option<Shape>,
+    /// The way it splits text into words, by the name that GGUF has for it.
+    pub splits: Option<String>,
+}
+
+/// How its attention is built. A program needs code for each shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Shape {
+    pub heads: u64,
+    /// So many heads share what is kept of a token.
+    pub group: u64,
+    /// The numbers in each head.
+    pub size: u64,
+}
+
+impl Shape {
+    /// `None` when the numbers are no shape of a model.
+    pub(crate) fn of(heads: u64, kept: u64, size: u64) -> Option<Shape> {
+        let group = heads.checked_div(kept).filter(|group| *group > 0 && size > 0)?;
+        Some(Shape { heads, group, size })
+    }
 }
 
 enum Value {
@@ -98,8 +119,10 @@ fn head(from: &mut impl BufRead, bytes: u64) -> Result<Head> {
             _ => None,
         },
         bytes,
-        family,
         full: false,
+        shape: Shape::of(heads, kept, size),
+        splits: words("tokenizer.ggml.pre"),
+        family,
     })
 }
 
@@ -224,6 +247,11 @@ pub(crate) mod tests {
 
     /// A model file as small as one can be, for the tests of this crate.
     pub(crate) fn small(family: &str, name: &str) -> Vec<u8> {
+        with_heads(family, name, 32)
+    }
+
+    /// The same with so many heads, of which eight are kept.
+    pub(crate) fn with_heads(family: &str, name: &str, heads: u32) -> Vec<u8> {
         let key = |key: &str| format!("{family}.{key}");
         file(&[
             ("general.architecture", Put::Text(family)),
@@ -232,9 +260,10 @@ pub(crate) mod tests {
             (&key("block_count"), Put::Number(36)),
             (&key("embedding_length"), Put::Number(2560)),
             (&key("rope.freq_base"), Put::Float(1e6)),
-            (&key("attention.head_count"), Put::Number(32)),
+            (&key("attention.head_count"), Put::Number(heads)),
             (&key("attention.head_count_kv"), Put::Number(8)),
             (&key("attention.key_length"), Put::Number(128)),
+            ("tokenizer.ggml.pre", Put::Text("qwen2")),
             ("tokenizer.ggml.tokens", Put::Words(&["a", "", "the"])),
             ("tokenizer.chat_template", Put::Text("{% if enable_thinking %}")),
         ])
@@ -250,6 +279,12 @@ pub(crate) mod tests {
         );
         assert_eq!((head.trained, head.per_token), (Some(40_960), 147_456));
         assert!(head.thinks && !head.experts);
+        assert_eq!(head.shape, Shape::of(32, 8, 128));
+        assert_eq!((head.shape.unwrap().group, head.splits.as_deref()), (4, Some("qwen2")));
+        assert_eq!(
+            (Shape::of(32, 0, 128), Shape::of(4, 8, 128), Shape::of(0, 0, 0)),
+            (None, None, None)
+        );
     }
 
     #[test]

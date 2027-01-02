@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.10.12 (2027-01-02)
+
+**Fixed: Argus offered Qwen3 14B, and llama.blood could not start it**
+
+- **Download one** had Qwen3 14B (9 GB). llama.blood 1.0.0 has code for five shapes of attention on a Mac, and the one of
+  this model is not among them. After the download it ended with "Function attn_prefix_b1_r5_d128 was not found in the
+  library". Argus now offers Qwen3 4B and 8B.
+- Argus looks at the shape of every model file on your computer, and at the way it splits text, before it chooses
+  llama.blood for it. The row of a model that llama.blood cannot run says so, and why.
+- When such a model is asked anyway, the message says what is wrong and what to do, and not the name of a missing function.
+- You have Qwen3 14B already? **Delete** in its row, see below. llama.blood stays as it is.
+
+**New: Delete for the models that Argus downloaded**
+
+- In Settings, AI providers, the row of such a model has **Delete**. It says how large the file is, asks once, and deletes
+  it from your computer. Before, the button was called **Remove**, and only its question said that the file goes too.
+- It is also there under **Installed on this computer**, for a downloaded model that is not in use and for a download that
+  you stopped.
+- Files that Docker, Ollama, LM Studio or you keep are not deleted by Argus. Their rows keep **Remove**, which takes the
+  model out of the list only.
+
+Tested: 2,694 tests of the engine and 1,070 of the app. The real llama.blood 1.0.0 was started with tiny made-up models in
+nine shapes: those of Qwen3 1.7B, 4B and 8B answered, those of 14B and 32B ended as the whole model does. Argus with that
+program said why the shape of 14B does not start, and deleted a downloaded file, a part of one, and nothing else. Not tried:
+the real Qwen3 8B.
+
 ## v0.10.11 (2027-01-02)
 
 **Fixed: a small model answered "I cannot write code", and needed minutes for a small question**

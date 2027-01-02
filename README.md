@@ -1422,7 +1422,7 @@ Not covered yet:
   Codex desktop app has and Argus does not is listed in [docs/DESKTOP.md](docs/DESKTOP.md#4-chat).
 - **Models on this computer** were tried with Codex 0.180.0 and llama.blood 1.0.0 and a tiny made-up model. What real models
   answer, and the servers of Docker, Ollama and LM Studio, were not. llama.blood needs a Mac with an Apple chip and macOS 15
-  or later, and runs Llama and Qwen3 models.
+  or later, and runs Llama and Qwen3 models up to 8 billion parameters.
 - **Shorter command output** was tested with Codex 0.160.0 and 0.180.0: with its app server, which the Codex
   desktop app also uses, and a stand-in for the model. The desktop app's own page for trusting
   hooks was not. It runs on macOS and Linux.

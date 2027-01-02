@@ -28,6 +28,11 @@ const QUESTION: &str = "Say in one short sentence that you are ready to help wit
 /// Q4_0, Q4_1, Q8_0, Q4_K_S, Q4_K_M, Q6_K and BF16.
 const FAMILIES: [&str; 2] = ["llama", "qwen3"];
 const QUALITIES: [u64; 8] = [1, 2, 3, 7, 14, 15, 18, 32];
+/// The ways to split text that it knows.
+const SPLITS: [&str; 2] = ["llama-bpe", "qwen2"];
+/// The shapes of attention that llama.blood 1.0.0 has code for on a Mac: how many heads make a
+/// group, and the numbers in each. With another one it ends at its start: Qwen3 14B has groups of 5.
+const SHAPES: [(u64, u64); 5] = [(2, 128), (3, 64), (3, 128), (4, 64), (4, 128)];
 
 /// A short question to a model, asked from the settings.
 #[derive(Debug, Clone)]
@@ -95,7 +100,7 @@ struct Smaller {
 }
 
 /// Why llama.blood does not run a model with this head; `None` when it does.
-fn not_for_blood(head: &Head) -> Option<String> {
+pub(crate) fn not_for_blood(head: &Head) -> Option<String> {
     if head.full {
         return Some("it is in its full form (safetensors)".into());
     }
@@ -105,8 +110,22 @@ fn not_for_blood(head: &Head) -> Option<String> {
     if !FAMILIES.contains(&head.family.as_str()) {
         return Some(format!("it is of the kind {}", head.family));
     }
-    let other = head.quality.is_some_and(|quality| !QUALITIES.contains(&quality));
-    other.then(|| "its numbers are stored in a form that llama.blood does not read (it reads Q4_K_M)".into())
+    if head.quality.is_some_and(|quality| !QUALITIES.contains(&quality)) {
+        return Some("its numbers are stored in a form that llama.blood does not read (it reads Q4_K_M)".into());
+    }
+    if let Some(splits) = head.splits.as_deref().filter(|splits| !SPLITS.contains(splits)) {
+        return Some(format!(
+            "it splits text in a way that llama.blood does not know ({splits})"
+        ));
+    }
+    // Its program for graphics cards is another one.
+    let shape = head.shape.filter(|_| cfg!(any(target_os = "macos", test)))?;
+    (!SHAPES.contains(&(shape.group, shape.size))).then(|| {
+        format!(
+            "it has no code for the shape of this model on a Mac ({} attention heads in groups of {}, of {} numbers each)",
+            shape.heads, shape.group, shape.size
+        )
+    })
 }
 
 fn read<T: for<'a> Deserialize<'a>>(body: &Value) -> Result<T> {
@@ -129,6 +148,7 @@ impl Local {
             ("GET", ["found"]) => return Ok(self.found()),
             ("POST", ["get"]) => self.get(read(call.body)?)?,
             ("POST", ["get", "stop"]) => self.stop_getting(),
+            ("POST", ["delete"]) => self.delete_fetched(&read::<Get>(call.body)?.id)?,
             ("POST", ["smaller"]) => self.look_for_smaller(read(call.body)?)?,
             ("POST", []) => self.set(read(call.body)?)?,
             ("POST", ["add"]) => {
@@ -292,8 +312,8 @@ impl Local {
                     shown["windows"] = json!(model.windows(&head, memory).into_iter().map(window).collect::<Vec<_>>());
                     problem = model.too_big(&head, memory);
                     shown["note"] = json!(not_for_blood(&head).map(|why| format!(
-                        "llama.blood may not start it, because {why}. Another server on this computer can run it: add \
-                         the model by the address of that server."
+                        "llama.blood does not run it, because {why}. Download another one, or run this one with another \
+                         server on this computer and add it by the address of that server."
                     )));
                 }
                 Err(why) => problem = Some(why),
@@ -403,8 +423,60 @@ impl Local {
 
     /// Argus fetched `file`. Others in the same folder can be the user's.
     fn is_fetched(&self, file: &str) -> bool {
+        self.offer_of(Path::new(file)).is_some()
+    }
+
+    fn offer_of(&self, file: &Path) -> Option<&'static Offer> {
         let own = self.own_models();
-        MODELS.iter().any(|offer| Path::new(file) == own.join(offer.file))
+        MODELS.iter().find(|offer| file == own.join(offer.file))
+    }
+
+    /// Delete the model `id` that Argus fetched, or the part of it that came before a stop. What
+    /// another program or the user keeps here has no such id.
+    fn delete_fetched(&self, id: &str) -> Result<()> {
+        let offer = MODELS.iter().find(|offer| offer.id == id);
+        let offer = offer.with_context(|| format!("Argus did not download {id}, so it does not delete it"))?;
+        // Kept to the end, so that no download of it begins now.
+        let getting = lock(&self.getting);
+        if getting.as_ref().is_some_and(|it| it.fetches(id)) {
+            bail!("{} is being downloaded. Stop that first", offer.name);
+        }
+        let path = self.own_models().join(offer.file);
+        let file = path.display().to_string();
+        let mut gone = Vec::new();
+        if lock(&self.saved).models.iter().any(|model| model.file == file) {
+            self.save(|saved| {
+                let (with_it, others) = saved.models.drain(..).partition(|model| model.file == file);
+                (gone, saved.models) = (with_it, others);
+                Ok(())
+            })?;
+        }
+        gone.iter().for_each(|model| self.server.stop_if(&model.id));
+        for file in [get::part(&path), path] {
+            match std::fs::remove_file(&file) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(error).with_context(|| format!("{} could not be deleted", file.display()))
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Downloads that were stopped, each with what is here of it.
+    fn stopped(&self) -> Vec<Value> {
+        let now = lock(&self.getting).clone();
+        let part = |offer: &'static Offer| {
+            let path = self.own_models().join(offer.file);
+            let bytes = std::fs::metadata(get::part(&path)).ok()?.len();
+            let goes_on = now.as_ref().is_some_and(|it| it.fetches(offer.id));
+            (!goes_on && !path.exists()).then(|| {
+                let of = format!("The download was stopped after {} of {}.", get::size(bytes), get::size(offer.bytes));
+                let next = if offer.runs() { " Download goes on from there." } else { "" };
+                json!({ "from": "Argus", "name": offer.name, "add": null, "note": format!("{of}{next}"), "delete": offer.id })
+            })
+        };
+        MODELS.iter().filter_map(part).collect()
     }
 
     /// The files of models on this computer.
@@ -517,7 +589,10 @@ impl Local {
         let mut files = Vec::new();
         for it in self.files() {
             let path = it.path.display().to_string();
-            let mut row = json!({ "from": it.from, "name": it.name, "file": path, "add": null, "note": null });
+            let own = self.offer_of(&it.path);
+            let name = own.map_or(it.name.as_str(), |offer| offer.name);
+            let mut row = json!({ "from": it.from, "name": name, "file": path, "add": null, "note": null });
+            row["delete"] = json!(own.map(|offer| offer.id));
             let head = match it.full.clone().map_or_else(|| self.head(&path), Ok) {
                 Ok(head) => head,
                 Err(why) => {
@@ -558,6 +633,7 @@ impl Local {
             row["note"] = json!(note);
             files.push(row);
         }
+        files.extend(self.stopped());
         for (from, address, names) in servers {
             files.extend(names.into_iter().map(|name| {
                 json!({
@@ -570,7 +646,7 @@ impl Local {
                 })
             }));
         }
-        let offers = MODELS.iter().filter(|_| for_blood).map(|offer| {
+        let offers = MODELS.iter().filter(|offer| for_blood && offer.runs()).map(|offer| {
             let head = offer.head();
             let model = Model::of_file(&self.own_models().join(offer.file), None, &head, memory);
             json!({
@@ -874,4 +950,42 @@ fn is_there(address: &str) -> bool {
     places
         .into_iter()
         .any(|place| TcpStream::connect_timeout(&place, NEAR).is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::Shape;
+
+    #[test]
+    fn a_model_that_llama_blood_has_no_code_for_is_known_before_it_is_fetched() {
+        let of = |heads, kept, size| {
+            not_for_blood(&Head {
+                family: "qwen3".into(),
+                shape: Shape::of(heads, kept, size),
+                splits: Some("qwen2".into()),
+                ..Head::default()
+            })
+        };
+        // Qwen3 1.7B, 4B and 8B; Llama 3.2 1B and 3B. Each was tried with llama.blood 1.0.0.
+        for (heads, size) in [(16, 128), (32, 128), (32, 64), (24, 128)] {
+            assert_eq!(of(heads, 8, size), None, "{heads} heads of {size}");
+        }
+        // Qwen3 14B and 32B, and others that ended at their start.
+        for (heads, kept, size) in [(40, 8, 128), (64, 8, 128), (8, 8, 128), (16, 8, 64), (32, 8, 80)] {
+            let why = of(heads, kept, size).unwrap();
+            assert!(
+                why.contains(&format!("in groups of {}, of {size}", heads / kept)),
+                "{why}"
+            );
+        }
+        // What the file does not say is left to llama.blood.
+        assert_eq!(of(0, 0, 0), None);
+        let other = Head {
+            family: "llama".into(),
+            splits: Some("tekken".into()),
+            ..Head::default()
+        };
+        assert!(not_for_blood(&other).unwrap().contains("(tekken)"));
+    }
 }
