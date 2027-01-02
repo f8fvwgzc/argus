@@ -1,5 +1,6 @@
 //! What the user set (`<data dir>/local-models.json`), and the checks on it.
 
+use crate::docker;
 use crate::gguf::Head;
 use crate::gigabytes;
 use anyhow::{anyhow, bail, Context, Result};
@@ -17,6 +18,10 @@ const TEXT_MAX: usize = 1_000;
 pub(crate) const WINDOW_MIN: u32 = 8_192;
 const WINDOW_MAX: u32 = 1_000_000;
 const WINDOWS: [u32; 6] = [65_536, 49_152, 32_768, 24_576, 16_384, 12_288];
+/// The longest window that is chosen for a model which takes most of the memory, and the bytes
+/// that stay free then.
+const TIGHT: u32 = 16_384;
+const SPARE: u64 = 500_000_000;
 const REPLY: u32 = 4_096;
 const REPLY_MIN: u32 = 256;
 const REPLY_MAX: u32 = 65_536;
@@ -93,57 +98,87 @@ impl Model {
 
     /// Bytes of memory that it takes while its server runs.
     pub(crate) fn needs(&self, head: &Head) -> u64 {
-        let tokens = u64::from(self.window) + u64::from(self.reply + REST);
-        head.bytes + tokens * head.per_token
+        // At the address of another server the reply is a part of the window.
+        let more = if self.file.is_empty() { 0 } else { self.reply + REST };
+        let tokens = u64::from(self.window) + u64::from(more);
+        let work = if head.full { docker::WORK } else { 0 };
+        head.bytes + tokens * head.per_token + work
     }
 
     /// Why this computer, which has `memory`, cannot hold it.
     pub(crate) fn too_big(&self, head: &Head, memory: u64) -> Option<String> {
         let needs = self.needs(head);
-        (memory > 0 && needs > memory / 5 * 4).then(|| {
-            format!(
-                "{} needs about {} GB of the {} GB of memory that this computer has. Choose a shorter window for it, \
-                 or a smaller model.",
-                self.name,
-                gigabytes(needs),
-                gigabytes(memory)
-            )
-        })
+        let room = match head.full {
+            true => docker::room(memory),
+            false => memory / 5 * 4,
+        };
+        if memory == 0 || needs <= room {
+            return None;
+        }
+        let (name, needs, all) = (&self.name, gigabytes(needs), gigabytes(memory));
+        if !head.full {
+            return Some(format!(
+                "{name} needs about {needs} GB of the {all} GB of memory that this computer has. Choose a shorter \
+                 window for it, or a smaller model."
+            ));
+        }
+        let shortest = Model {
+            window: WINDOW_MIN,
+            ..self.clone()
+        };
+        let advice = match shortest.needs(head) <= room {
+            true => "Choose a shorter conversation for it, or a smaller form of the model.",
+            false => "No length fits. A smaller form of the model takes about a third.",
+        };
+        Some(format!(
+            "{name} is kept in its full form (safetensors). With {} tokens it needs about {needs} GB of memory, and \
+             Docker's program for this form can use about {} of the {all} GB here. {advice}",
+            self.window,
+            gigabytes(room)
+        ))
     }
 
     /// A model for the file `path`, which who keeps it calls `called`, with the longest window
     /// that leaves half of `memory` free.
     pub(crate) fn of_file(path: &Path, called: Option<&str>, head: &Head, memory: u64) -> Model {
-        let called = called.unwrap_or_else(|| stem(path));
-        let called = called.rsplit('/').next().unwrap_or(called);
-        let name = head.name.as_deref().unwrap_or(called);
+        let called = plain(called.unwrap_or_else(|| stem(path)));
+        let name = head.name.as_deref().unwrap_or(&called);
         let mut model = Model {
-            id: id_of(called),
+            id: id_of(&called),
             name: shown(name),
-            file: path.display().to_string(),
+            // Docker runs the full form, and no file of it is a model of its own.
+            file: match head.full {
+                true => String::new(),
+                false => path.display().to_string(),
+            },
             reply: REPLY,
             thinks: head.thinks,
             ..Model::default()
         };
         let trained = head.trained.unwrap_or(WINDOW_MIN).max(WINDOW_MIN);
-        let fits = |window: &u32| {
-            let wider = Model {
-                window: *window,
-                ..model.clone()
+        let longest = |most: u32, room: u64| {
+            let fits = |window: &u32| {
+                let wider = Model {
+                    window: *window,
+                    ..model.clone()
+                };
+                *window <= trained.min(most) && wider.needs(head) <= room
             };
-            *window <= trained && wider.needs(head) <= memory / 2
+            WINDOWS.iter().copied().find(fits)
         };
-        model.window = WINDOWS.iter().copied().find(fits).unwrap_or(WINDOW_MIN);
+        // When the weights alone take more than half, a conversation of some length is still
+        // better than the shortest one.
+        let tight = || longest(TIGHT, docker::room(memory).saturating_sub(SPARE)).filter(|_| head.full);
+        model.window = longest(WINDOW_MAX, memory / 2).or_else(tight).unwrap_or(WINDOW_MIN);
         model
     }
 
     /// A model that the server at `address` calls `served`.
     pub(crate) fn at(address: &str, served: &str) -> Model {
-        let short = crate::found::short(served);
-        let short = short.rsplit('/').next().unwrap_or(short);
+        let short = plain(crate::found::short(served));
         Model {
-            id: id_of(short),
-            name: shown(short),
+            id: id_of(&short),
+            name: shown(&short),
             address: address.to_string(),
             served: served.to_string(),
             window: 16_384,
@@ -293,6 +328,14 @@ fn stem(path: &Path) -> &str {
     path.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default()
 }
 
+/// The name of a model without its maker, and without what says that it is a GGUF file.
+fn plain(name: &str) -> String {
+    let name = name.rsplit('/').next().unwrap_or(name);
+    ["-gguf:", "-GGUF:"]
+        .iter()
+        .fold(name.to_string(), |name, form| name.replace(form, ":"))
+}
+
 /// `name` in the letters that a model's name has in Codex.
 fn id_of(name: &str) -> String {
     let mut id = String::new();
@@ -312,16 +355,14 @@ fn id_of(name: &str) -> String {
 
 /// A name in one line, without what its makers add for machines.
 fn shown(name: &str) -> String {
+    // Behind a colon stands the form of the model, as in `Q4_K_M`.
+    let (name, form) = name.split_at(name.find(':').unwrap_or(name.len()));
     let words: Vec<&str> = name
         .split(|c: char| c.is_whitespace() || c == '_' || c.is_control())
+        .filter(|word| !word.is_empty())
         .collect();
-    let line = words
-        .iter()
-        .filter(|w| !w.is_empty())
-        .copied()
-        .collect::<Vec<_>>()
-        .join(" ");
-    line.chars().take(60).collect()
+    let form = form.chars().filter(|c| !c.is_control());
+    words.join(" ").chars().chain(form).take(60).collect()
 }
 
 #[cfg(test)]
@@ -340,6 +381,7 @@ mod tests {
             thinks: true,
             quality: Some(15),
             bytes,
+            full: false,
         }
     }
 

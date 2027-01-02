@@ -1396,10 +1396,10 @@ on this computer and gives Codex the answer in the form that Codex reads. Nothin
 
 Settings → **AI providers** → **Models on this computer**:
 
-1. Turn the switch on.
+1. The switch is on from the start. Nothing runs and nothing is in a list until you add a model.
 2. **Installed on this computer** lists the models that are here already: those of Docker Model Runner, Hugging Face,
    Ollama, LM Studio and llama.cpp, and what a model server that runs here offers. Click **Add**. Argus looks into the
-   folders of these programs only.
+   folders of these programs only. It finds Docker's server at any port, and the others at their usual one.
 3. When the row of **llama.blood** has the button **Install**, click it. Argus fetches this small model server (1.6 MB) from
    its release page on GitHub and compares its checksum.
 4. **Try it** asks the model one short question.
@@ -1427,10 +1427,30 @@ the row of the model; a larger one needs more memory. A window that needs more t
   Docker, Hugging Face or Ollama is not copied. Argus starts it when a model is asked for, one model at a time, on a port
   that only Argus uses, and ends it after 10 minutes without a question. **Stop** ends it now.
 - **The program that keeps the model** runs every other kind, when its server is on. The row says how to turn it on, for
-  Docker Desktop with `docker desktop enable model-runner --tcp 12434`. Argus tells Docker the window you chose; in Ollama
-  and LM Studio you set it yourself.
+  Docker Desktop with `docker desktop enable model-runner --tcp 12434`. Argus tells Docker the window you chose, before the
+  first question; you need no `docker model configure`. In Ollama and LM Studio you set it yourself.
 - **Another one** takes the path of a model file (one `.gguf` file), or the address of any model server on this computer that
   speaks like OpenAI's chat completions.
+
+**When Docker has a model in its full form.** Makers publish a model in its full form (safetensors), and Docker gets
+that when you pull it by the name of its usual page on Hugging Face. On a Mac Docker runs it with vllm-metal, which
+needs all of it in memory and ends at its start when the conversation has no room beside it. A model of 7 billion
+parameters takes 15 GB like this, and about 5 GB in a smaller form (GGUF, Q4_K_M), which Docker runs with llama.cpp.
+So:
+
+- Argus chooses a window for which there is room, and does not start one for which there surely is none.
+- **Smaller form** asks Hugging Face for the same model as a GGUF file: from its maker, or from unsloth, bartowski or
+  LM Studio, who publish them for many models. The row then shows the page, the licence and the size. Docker fetches it
+  after your click on **Download**, and Argus adds it. The large one stays until you delete it (`docker model rm
+  <name>`).
+- While Docker loads a model, **Try it** says so and how long it has taken. When Docker cannot start it, the row says
+  why.
+
+**Codex says "Exceeded skills context budget".** This is a note and no error. Codex gives its list of skills 2% of the
+window, which is about 330 tokens at 16,384. With hundreds of skills most names have no room there, and below 24,000
+tokens Argus leaves the list out for a model of this computer. Each skill still works when you call it by its name:
+write `$skill-name` in your message, and Codex adds its whole text. To switch the list and the note off for one start
+of Codex, add `-c skills.include_instructions=false`.
 
 **What to expect**
 
@@ -1454,7 +1474,8 @@ every other file stays. On a Mac of a company, macOS or your IT may refuse the p
 model server then that they allow.
 
 **Not tried.** It was tried with the real Codex 0.180.0 and the real llama.blood 1.0.0, but with a tiny made-up model whose
-answers make no sense. The servers of Docker, Ollama and LM Studio were programs that stand in for them.
+answers make no sense. The servers of Docker, Ollama and LM Studio were programs that stand in for them. The search for a
+smaller form was tried with the real answers of Hugging Face, and the fetching with the stand-in for Docker.
 
 ---
 

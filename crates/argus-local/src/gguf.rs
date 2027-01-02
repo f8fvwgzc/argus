@@ -29,6 +29,8 @@ pub(crate) struct Head {
     pub quality: Option<u64>,
     /// Bytes of the file, which is what its weights take in memory.
     pub bytes: u64,
+    /// It is no GGUF file, but the form that its makers publish (safetensors).
+    pub full: bool,
 }
 
 enum Value {
@@ -97,6 +99,7 @@ fn head(from: &mut impl BufRead, bytes: u64) -> Result<Head> {
         },
         bytes,
         family,
+        full: false,
     })
 }
 

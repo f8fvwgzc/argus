@@ -1,6 +1,8 @@
 //! Models that other programs keep on this computer: files that can be run as they are, and
 //! servers that run already.
 
+use crate::docker;
+use crate::gguf::Head;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::io::Read;
@@ -11,6 +13,8 @@ const FILES_MAX: usize = 200;
 const DEEP: usize = 6;
 /// A list of what a program keeps is short.
 const LIST_MAX: u64 = 4 * 1024 * 1024;
+/// The settings of a model are short; the list of its words is not.
+const SETTINGS_MAX: u64 = 256 * 1024;
 
 pub(crate) const DOCKER: &str = "Docker";
 pub(crate) const OLLAMA: &str = "Ollama";
@@ -41,6 +45,8 @@ pub(crate) struct Found {
     /// What that program calls it.
     pub name: String,
     pub path: PathBuf,
+    /// What its settings say, when it is no GGUF file but in the form that its makers publish.
+    pub full: Option<Head>,
 }
 
 /// The model files of the user with the folder `home`; `own` is where Argus keeps those that it
@@ -49,7 +55,7 @@ pub(crate) fn files(home: &Path, own: &Path, set: &dyn Fn(&str) -> Option<PathBu
     let at = |name: &str, usual: &str| set(name).unwrap_or_else(|| home.join(usual));
     let hub = set("HF_HUB_CACHE").or_else(|| set("HF_HOME").map(|home| home.join("hub")));
     let mut found = Vec::new();
-    docker(&home.join(".docker/models"), &mut found);
+    docker(home, &mut found);
     ollama(&at("OLLAMA_MODELS", ".ollama/models"), &mut found);
     let caches = match cfg!(target_os = "macos") {
         true => "Library/Caches/llama.cpp",
@@ -72,6 +78,7 @@ pub(crate) fn files(home: &Path, own: &Path, set: &dyn Fn(&str) -> Option<PathBu
                     from,
                     name: name.to_string(),
                     path: path.to_path_buf(),
+                    full: None,
                 });
             }
         });
@@ -89,7 +96,8 @@ fn is_whole(name: &str) -> bool {
 }
 
 /// Docker's model runner: a list of models, each with the sums of its files.
-fn docker(store: &Path, found: &mut Vec<Found>) {
+pub(crate) fn docker(home: &Path, found: &mut Vec<Found>) {
+    let store = home.join(".docker/models");
     let Some(list) = json(&store.join("models.json")) else {
         return;
     };
@@ -98,15 +106,43 @@ fn docker(store: &Path, found: &mut Vec<Found>) {
         let files = model["files"].as_array().into_iter().flatten();
         let blobs = files.filter_map(|file| sum(file.as_str()?));
         // Its license, its template and its settings are files of the model as well.
-        let whole = blobs
-            .map(|sum| store.join("blobs/sha256").join(sum))
-            .find(|path| is_model(path));
-        found.extend(whole.map(|path| Found {
+        let blobs: Vec<PathBuf> = blobs.map(|sum| store.join("blobs/sha256").join(sum)).collect();
+        let whole = blobs.iter().find(|path| is_model(path));
+        let model = match whole {
+            Some(path) => Some((path.clone(), None)),
+            None => full(&blobs).map(|(path, head)| (path, Some(head))),
+        };
+        found.extend(model.map(|(path, full)| Found {
             from: DOCKER,
             name: short(tag).to_string(),
             path,
+            full,
         }));
     }
+}
+
+/// A model in the form that its makers publish: its weights, in one file or more, and a file with
+/// its settings.
+fn full(blobs: &[PathBuf]) -> Option<(PathBuf, Head)> {
+    let length = |path: &Path| std::fs::metadata(path).map_or(0, |about| about.len());
+    let (weights, others): (Vec<&PathBuf>, Vec<&PathBuf>) = blobs.iter().partition(|path| is_weights(path));
+    let first = weights.first()?.to_path_buf();
+    let bytes = weights.iter().map(|path| length(path)).sum();
+    let settings = others.into_iter().filter(|path| length(path) < SETTINGS_MAX);
+    let settings = settings.filter_map(|path| json(path)).find(|it| {
+        [it, &it["text_config"]]
+            .iter()
+            .any(|it| it["num_hidden_layers"].is_u64())
+    });
+    Some((first, docker::head(&settings.unwrap_or_default(), bytes)))
+}
+
+/// A safetensors file: the length of its head in eight bytes, and then the head, which is JSON.
+fn is_weights(path: &Path) -> bool {
+    let mut begin = [0; 9];
+    let read = std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut begin));
+    // No head has more than a few megabytes.
+    read.is_ok() && begin[4..8] == [0; 4] && begin[8] == b'{'
 }
 
 /// Ollama: a file for each tag of each model, which names the one with the weights.
@@ -136,6 +172,7 @@ fn ollama(store: &Path, found: &mut Vec<Found>) {
                 None => name.to_string(),
             },
             path: blob,
+            full: None,
         });
     });
 }

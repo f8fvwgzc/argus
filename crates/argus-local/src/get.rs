@@ -109,6 +109,7 @@ impl Offer {
             thinks: true,
             quality: Some(15),
             bytes: self.bytes,
+            full: false,
         }
     }
 }
@@ -124,16 +125,24 @@ pub(crate) enum State {
 
 /// A file on its way.
 pub(crate) struct Getting {
-    pub offer: &'static Offer,
+    id: String,
+    pub name: String,
+    bytes: u64,
     pub have: AtomicU64,
     pub state: Mutex<State>,
     pub stop: AtomicBool,
 }
 
 impl Getting {
-    pub(crate) fn of(offer: &'static Offer) -> Getting {
+    pub(crate) fn of(offer: &Offer) -> Getting {
+        Getting::new(offer.id.into(), offer.name.into(), offer.bytes)
+    }
+
+    pub(crate) fn new(id: String, name: String, bytes: u64) -> Getting {
         Getting {
-            offer,
+            id,
+            name,
+            bytes,
             have: AtomicU64::new(0),
             state: Mutex::new(State::Loading),
             stop: AtomicBool::new(false),
@@ -146,7 +155,7 @@ impl Getting {
 
     /// For the settings: how far it is.
     pub(crate) fn json(&self) -> Value {
-        let (have, all) = (self.have.load(Ordering::Relaxed), self.offer.bytes);
+        let (have, all) = (self.have.load(Ordering::Relaxed), self.bytes.max(1));
         let (state, text) = match &*lock(&self.state) {
             State::Loading => ("loading", format!("{} of {}", size(have), size(all))),
             State::Checking => ("checking", "Comparing its SHA-256".to_string()),
@@ -154,15 +163,15 @@ impl Getting {
             State::Failed(why) => ("failed", why.clone()),
         };
         json!({
-            "id": self.offer.id,
-            "name": self.offer.name,
+            "id": self.id,
+            "name": self.name,
             "state": state,
             "percent": have.min(all) * 100 / all,
             "text": text,
         })
     }
 
-    fn has(&self, bytes: u64) -> io::Result<()> {
+    pub(crate) fn has(&self, bytes: u64) -> io::Result<()> {
         self.have.store(bytes, Ordering::Relaxed);
         match self.stop.load(Ordering::Relaxed) {
             true => Err(io::Error::other(
@@ -195,13 +204,7 @@ pub(crate) fn fetch(http: &outbound::Client, offer: &Offer, folder: &Path, getti
         fs::remove_file(&part)?;
     }
     let missing = offer.bytes - length(&part);
-    if let Some(free) = free(folder).filter(|free| *free < missing + SPARE) {
-        bail!(
-            "{} GB are free on the disk, and {} more are needed. Make room first",
-            gigabytes(free),
-            gigabytes(missing + SPARE - free)
-        );
-    }
+    has_room(folder, missing)?;
     if missing > 0 {
         load(http, offer, &part, getting)?;
     }
@@ -273,6 +276,18 @@ fn is_it(path: &Path, offer: &Offer, getting: &Getting) -> Result<bool> {
     }
     let sum: String = sum.finish().as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
     Ok(sum == offer.sha256)
+}
+
+/// Says what is missing when `bytes` more do not fit where `folder` is.
+pub(crate) fn has_room(folder: &Path, bytes: u64) -> Result<()> {
+    match free(folder).filter(|free| *free < bytes + SPARE) {
+        None => Ok(()),
+        Some(free) => bail!(
+            "{} GB are free on the disk, and {} more are needed. Make room first",
+            gigabytes(free),
+            gigabytes(bytes + SPARE - free)
+        ),
+    }
 }
 
 /// Bytes that are free where `folder` is.

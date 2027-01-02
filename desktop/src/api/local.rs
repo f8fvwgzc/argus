@@ -17,6 +17,7 @@ wire! {
         pub last: Option<Last>,
         pub tried: Option<Tried>,
         pub getting: Option<Getting>,
+        pub smaller: Option<Smaller>,
         pub settings_error: Option<String>,
     }
 
@@ -43,6 +44,8 @@ wire! {
         pub address: Option<String>,
         pub note: Option<String>,
         pub problem: Option<String>,
+        /// What `POST local-models/smaller` wants to look for a smaller form of it.
+        pub smaller: Option<Value>,
     }
 
     pub struct WindowSize {
@@ -67,6 +70,16 @@ wire! {
         /// `"asking" | "ok" | "failed"`.
         pub state: String,
         pub text: String,
+    }
+
+    /// The smaller form of a model that was looked for last.
+    pub struct Smaller {
+        /// The model, by the name in its `smaller`.
+        pub of: String,
+        /// `"looking" | "found" | "none"`.
+        pub state: String,
+        pub text: String,
+        pub offer: Option<Offer>,
     }
 
     /// A download that goes on, or the last one.
@@ -98,6 +111,7 @@ wire! {
         /// What `POST local-models/add` wants for it; `None`: it cannot be added now.
         pub add: Option<Value>,
         pub note: Option<String>,
+        pub smaller: Option<Value>,
     }
 
     /// A file that a click fetches.
@@ -128,6 +142,18 @@ impl LocalModels {
         self.getting.as_ref().is_some_and(Getting::goes_on)
             || self.server.state == "starting"
             || self.tried.as_ref().is_some_and(|tried| tried.state == "asking")
+            || self.smaller.as_ref().is_some_and(Smaller::goes_on)
+    }
+
+    /// What was looked for because of the button that sends `of`.
+    pub fn smaller_of(&self, of: &Value) -> Option<&Smaller> {
+        self.smaller.as_ref().filter(|it| of["name"] == it.of.as_str())
+    }
+}
+
+impl Smaller {
+    pub fn goes_on(&self) -> bool {
+        self.state == "looking"
     }
 }
 
@@ -142,7 +168,7 @@ pub fn local_path() -> &'static str {
     "local-models"
 }
 
-/// `local-models/<what>`: `found`, `add`, `get`, `get/stop`, `stop`.
+/// `local-models/<what>`: `found`, `add`, `get`, `get/stop`, `smaller`, `stop`.
 pub fn local_call(what: &str) -> String {
     format!("local-models/{what}")
 }
@@ -173,8 +199,13 @@ mod tests {
             "models": [{ "id": "qwen3", "slug": "local/qwen3", "name": "Qwen3 4B", "window": 32768, "needs_gb": "8",
                 "windows": [{ "tokens": 32768, "needs_gb": "8" }, { "tokens": 65536, "needs_gb": null }], "own": true }],
             "server": { "state": "starting", "text": "Qwen3 4B starts." },
+            "smaller": { "of": "hf.co/a/b", "state": "found", "text": "",
+                "offer": { "id": "docker:x/b-GGUF", "name": "b", "size": "4.7 GB", "added": null } },
             "soon": 1
         }));
+        let of = json!({ "name": "hf.co/a/b", "address": "http://127.0.0.1:9777/engines/v1" });
+        assert_eq!(all.smaller_of(&of).unwrap().offer.as_ref().unwrap().size, "4.7 GB");
+        assert!(all.smaller_of(&json!({ "name": "hf.co/a/c" })).is_none());
         assert!(all.is_busy() && all.models[0].own && all.getting.is_none());
         assert_eq!(all.program.offer.unwrap().size, "1.6 MB");
         assert_eq!(all.models[0].windows[1].needs_gb, None);

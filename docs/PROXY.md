@@ -881,6 +881,14 @@ start, after a look that it is that program.
 **Files** in `~/.argus`: `local-models.json` (what you set), `local-server.json` (the server that runs), `tools/` and `models/`
 (what Argus fetched), `local-cache/`. The log has the name of the model, times and numbers of tokens, and no text.
 
+**Docker.** A server is Docker's when its address has `/engines/`, or when it answers `GET /models` with Docker's list,
+whatever its port. Argus keeps the address `<root>/engines/v1` and sends the window to `POST /engines/_configure`
+before the first request, and again when Docker forgot it. On a Mac it looks for the port with `lsof`, among the
+programs of Docker only, and asks each of up to 8 ports `GET /models`. What a model in its full form needs is read from
+its `config.json` in `~/.docker/models`: its weights, the window, and 0.6 GB to work in, compared with about two thirds
+of the memory. Above that it is not started. `POST /models/create` lets Docker fetch a smaller form, and only one that
+the card has shown.
+
 ## Code mode
 
 Current models run tools from a JavaScript script (a `custom_tool_call` named `exec`).

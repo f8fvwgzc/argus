@@ -1,6 +1,7 @@
 //! The calls of Argus.app (desktop/DESIGN.md section 10). They name files of the user and start
 //! programs, so only this computer gets an answer. No answer holds a prompt.
 
+use crate::docker::{self, Small};
 use crate::get::{Getting, Offer, State, MODELS, PROGRAM};
 use crate::gguf::Head;
 use crate::settings::{here, Model, Saved, LOCAL};
@@ -14,7 +15,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A list of models is short.
 const LIST_MAX: u64 = 4 * 1024 * 1024;
@@ -29,11 +30,21 @@ const FAMILIES: [&str; 2] = ["llama", "qwen3"];
 const QUALITIES: [u64; 8] = [1, 2, 3, 7, 14, 15, 18, 32];
 
 /// A short question to a model, asked from the settings.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct Tried {
     id: String,
+    since: Instant,
     /// What it answered, or why it did not. `None` while it is being asked.
     end: Option<Result<String, String>>,
+}
+
+/// A smaller form of a model, looked for because the user asked for one.
+#[derive(Debug, Clone)]
+pub(crate) struct Looked {
+    /// The model, as its row calls it.
+    of: String,
+    /// What there is, or why nothing. `None` while Argus looks.
+    end: Option<Result<Small, String>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -69,8 +80,19 @@ struct Get {
     id: String,
 }
 
+/// A model that Docker serves at `address`.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Smaller {
+    name: String,
+    address: String,
+}
+
 /// Why llama.blood does not run a model with this head; `None` when it does.
 fn not_for_blood(head: &Head) -> Option<String> {
+    if head.full {
+        return Some("it is in its full form (safetensors)".into());
+    }
     if head.experts {
         return Some("it is a mixture of experts".into());
     }
@@ -101,6 +123,7 @@ impl Local {
             ("GET", ["found"]) => return Ok(self.found()),
             ("POST", ["get"]) => self.get(read(call.body)?)?,
             ("POST", ["get", "stop"]) => self.stop_getting(),
+            ("POST", ["smaller"]) => self.look_for_smaller(read(call.body)?)?,
             ("POST", []) => self.set(read(call.body)?)?,
             ("POST", ["add"]) => {
                 let added = self.add(read(call.body)?)?;
@@ -118,6 +141,7 @@ impl Local {
 
     /// `GET local-models`.
     fn json(&self) -> Value {
+        self.settle();
         let saved = lock(&self.saved).clone();
         let memory = gguf::memory();
         let (path, missing) = match self.program(&saved) {
@@ -143,14 +167,32 @@ impl Local {
         }
         if let Some(tried) = lock(&self.tried).as_ref() {
             let (state, text) = match &tried.end {
-                None => ("asking", ""),
-                Some(Ok(text)) => ("ok", text.as_str()),
-                Some(Err(text)) => ("failed", text.as_str()),
+                None => ("asking", self.waiting(tried, &saved)),
+                Some(Ok(text)) => ("ok", text.clone()),
+                Some(Err(text)) => ("failed", text.clone()),
             };
             all["tried"] = json!({ "id": tried.id, "state": state, "text": text });
         }
         if let Some(getting) = lock(&self.getting).as_ref() {
             all["getting"] = getting.json();
+        }
+        if let Some(looked) = lock(&self.smaller).as_ref() {
+            let (state, text) = match &looked.end {
+                None => ("looking", "Argus asks Hugging Face for a smaller form of it."),
+                Some(Ok(_)) => ("found", ""),
+                Some(Err(why)) => ("none", why.as_str()),
+            };
+            all["smaller"] = json!({ "of": looked.of, "state": state, "text": text, "offer": null });
+            if let Some(Ok(small)) = &looked.end {
+                let added = saved.models.iter().find(|model| small.is(&model.served));
+                all["smaller"]["offer"] = json!({
+                    "id": small.id(),
+                    "name": small.name(),
+                    "about": small.about(),
+                    "size": get::size(small.bytes),
+                    "added": added.map(|model| &model.id),
+                });
+            }
         }
         if let Some(damage) = lock(&self.damage).as_ref() {
             all["settings_error"] = json!(damage);
@@ -171,13 +213,23 @@ impl Local {
         if model.file.is_empty() {
             shown["address"] = json!(model.address);
             shown["served"] = json!(model.served);
-            shown["windows"] = json!(model
-                .windows(&Head::default(), 0)
-                .into_iter()
-                .map(window)
-                .collect::<Vec<_>>());
-            if !is_there(&model.address) {
+            let there = is_there(&model.address);
+            let root = there.then(|| self.docker(&model.address)).flatten();
+            let head = root.as_ref().and_then(|root| self.kept(root, &model.served));
+            let known = if head.is_some() { memory } else { 0 };
+            let windows = model.windows(head.as_ref().unwrap_or(&Head::default()), known);
+            shown["windows"] = json!(windows.into_iter().map(window).collect::<Vec<_>>());
+            if !there {
                 problem = Some(format!("No server answers at {} now. Start it there.", model.address));
+            }
+            if let Some(head) = head {
+                shown["size_gb"] = json!(gigabytes(head.bytes));
+                shown["needs_gb"] = json!(gigabytes(model.needs(&head)));
+                problem = problem.or_else(|| model.too_big(&head, memory));
+                if head.full {
+                    shown["note"] = json!(FULL);
+                    shown["smaller"] = can_be_smaller(&model.served, &model.address);
+                }
             }
         } else {
             shown["file"] = json!(model.file);
@@ -319,6 +371,20 @@ impl Local {
     /// A model that the server at `address` calls `served`. When its file is known, its window is
     /// as long as the memory lets it be.
     fn at(&self, address: &str, served: &str) -> Model {
+        if let Some(root) = self.docker(address) {
+            let model = Model::at(&docker::address(&root), served);
+            let Some(head) = self.kept(&root, served) else {
+                return model;
+            };
+            let known = Model::of_file(Path::new(""), Some(found::short(served)), &head, gguf::memory());
+            return Model {
+                name: known.name,
+                window: known.window,
+                // Only Docker passes on whether the model shall think.
+                thinks: known.thinks,
+                ..model
+            };
+        }
         let model = Model::at(address, served);
         let keeper = self.servers.iter().find(|(_, other)| other == address);
         let file = keeper.and_then(|(name, _)| {
@@ -333,10 +399,49 @@ impl Local {
         Model {
             name: known.name,
             window: known.window,
-            // Only Docker passes on whether the model shall think.
-            thinks: known.thinks && file.from == found::DOCKER,
             ..model
         }
+    }
+
+    /// A model that was added by Docker's short address, before Argus knew that for Docker's, was
+    /// never given its window there. It gets the address and the window that it would get now.
+    pub(crate) fn settle(&self) {
+        let short = |model: &&Model| model.file.is_empty() && !model.address.contains("/engines/");
+        let old: Vec<Model> = lock(&self.saved).models.iter().filter(short).cloned().collect();
+        for old in old {
+            if !is_there(&old.address) || self.docker(&old.address).is_none() {
+                continue;
+            }
+            let new = self.at(&old.address, &old.served);
+            let set_by_user = old.window != Model::at("", "").window;
+            let _ = self.save(|saved| {
+                let same = saved.models.iter_mut().find(|model| model.id == old.id);
+                if let Some(model) = same.filter(|model| model.address == old.address) {
+                    model.address = new.address.clone();
+                    model.window = if set_by_user { old.window } else { new.window };
+                }
+                Ok(())
+            });
+        }
+    }
+
+    /// The servers that may run here: each where it usually listens, and Docker where the user
+    /// told it to.
+    fn around(&self, saved: &Saved) -> Vec<(&'static str, String)> {
+        let mut all = self.servers.clone();
+        let set = saved.models.iter().filter(|model| model.file.is_empty());
+        let set = set.filter_map(|model| docker::root(&model.address).map(String::from));
+        let heard = (self.ports)()
+            .into_iter()
+            .map(|port| format!("http://127.0.0.1:{port}"));
+        for root in set.chain(heard) {
+            let address = docker::address(&root);
+            let known = all.iter().any(|(_, other)| port(other) == port(&address));
+            if !known && is_there(&address) && self.docker_list(&root).is_some() {
+                all.push((found::DOCKER, address));
+            }
+        }
+        all
     }
 
     /// `GET local-models/found`: what other programs keep here, each with the call that adds it,
@@ -345,8 +450,10 @@ impl Local {
         let (saved, memory) = (lock(&self.saved).clone(), gguf::memory());
         let has_program = self.program(&saved).is_ok();
         let for_blood = has_program || Offer::named(PROGRAM.id).is_ok();
-        let mut servers: Vec<(&str, &str, Vec<String>)> = self
-            .servers
+        // What was fetched or deleted a moment ago counts.
+        lock(&self.dockers).clear();
+        let around = self.around(&saved);
+        let mut servers: Vec<(&str, &str, Vec<String>)> = around
             .iter()
             .filter(|(_, address)| is_there(address))
             .filter_map(|(name, address)| Some((*name, address.as_str(), self.names_at(address, SOON).ok()?)))
@@ -362,7 +469,7 @@ impl Local {
         for it in self.files() {
             let path = it.path.display().to_string();
             let mut row = json!({ "from": it.from, "name": it.name, "file": path, "add": null, "note": null });
-            let head = match self.head(&path) {
+            let head = match it.full.clone().map_or_else(|| self.head(&path), Ok) {
                 Ok(head) => head,
                 Err(why) => {
                     row["note"] = json!(why);
@@ -379,12 +486,15 @@ impl Local {
             }
             let model = Model::of_file(&it.path, Some(&it.name), &head, memory);
             let why_not = not_for_blood(&head);
+            if let Some((address, name)) = served.as_ref().filter(|_| head.full) {
+                row["smaller"] = can_be_smaller(name, address);
+            }
             let (add, note) = match (&served, &why_not) {
                 _ if model.too_big(&head, memory).is_some() => (Value::Null, model.too_big(&head, memory)),
                 (served, None) if for_blood && (has_program || served.is_none()) => (json!({ "file": path }), None),
                 (Some((address, name)), _) => (
                     json!({ "address": address, "served": name }),
-                    by_its_own(it.from, model.window),
+                    by_its_own(it.from, model.window).or_else(|| head.full.then(|| FULL.to_string())),
                 ),
                 (None, why) => (Value::Null, Some(how_else(it.from, why.as_deref()))),
             };
@@ -392,9 +502,9 @@ impl Local {
             row["needs_gb"] = json!(gigabytes(model.needs(&head)));
             row["window"] = json!(model.window);
             row["added"] = json!(added(&|model| model.file == path
-                || served
-                    .as_ref()
-                    .is_some_and(|(address, name)| model.address == *address && model.served == *name)));
+                || served.as_ref().is_some_and(
+                    |(address, name)| port(&model.address) == port(address) && model.served == *name
+                )));
             row["add"] = add;
             row["note"] = json!(note);
             files.push(row);
@@ -405,7 +515,7 @@ impl Local {
                     "from": from,
                     "name": found::short(&name),
                     "address": address,
-                    "added": added(&|model| model.address == address && model.served == name),
+                    "added": added(&|model| port(&model.address) == port(address) && model.served == name),
                     "add": { "address": address, "served": name },
                     "note": by_its_own(from, Model::at(address, &name).window),
                 })
@@ -431,17 +541,32 @@ impl Local {
 
     /// Fetch the file that the user clicked on. How far it is, is in the state.
     fn get(self: &Arc<Self>, what: Get) -> Result<()> {
-        let offer = Offer::named(&what.id)?;
+        // Docker fetches only what was shown with its size.
+        let small = match lock(&self.smaller).as_ref().map(|looked| &looked.end) {
+            Some(Some(Ok(small))) if small.id() == what.id => Some(small.clone()),
+            _ => None,
+        };
+        let (getting, offer) = match &small {
+            Some(small) => (Getting::new(small.id(), small.name(), small.bytes), None),
+            None => {
+                let offer = Offer::named(&what.id)?;
+                (Getting::of(offer), Some(offer))
+            }
+        };
         let mut now = lock(&self.getting);
         if let Some(other) = now.as_ref().filter(|it| it.goes_on()) {
-            bail!("{} is being fetched already", other.offer.name);
+            bail!("{} is being fetched already", other.name);
         }
-        let getting = Arc::new(Getting::of(offer));
+        let getting = Arc::new(getting);
         *now = Some(getting.clone());
         drop(now);
         let local = self.clone();
         std::thread::spawn(move || {
-            let end = local.bring(offer, &getting);
+            let end = match (offer, small) {
+                (Some(offer), _) => local.bring(offer, &getting),
+                (None, Some(small)) => local.bring_by_docker(&small, &getting),
+                (None, None) => Ok(()),
+            };
             *lock(&getting.state) = match end {
                 Ok(()) => State::Done,
                 Err(why) => State::Failed(format!("{why:#}.")),
@@ -467,6 +592,70 @@ impl Local {
         Ok(())
     }
 
+    /// Docker keeps the model that it fetched, and serves it like its others.
+    fn bring_by_docker(&self, small: &Small, getting: &Getting) -> Result<()> {
+        docker::has_room(small, &self.home)?;
+        docker::pull(&self.http, small, getting)?;
+        lock(&self.dockers).clear();
+        let address = docker::address(&small.root);
+        let names = self.names_at(&address, Duration::from_secs(10))?;
+        let served = names.into_iter().find(|name| small.is(name));
+        let served = served.context("Docker fetched it, but does not have it in its list. Look again")?;
+        if lock(&self.saved).models.iter().all(|model| model.served != served) {
+            self.add(Add {
+                address,
+                served,
+                ..Add::default()
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Look for a smaller form of a model that Docker serves. What came of it is in the state.
+    fn look_for_smaller(self: &Arc<Self>, what: Smaller) -> Result<()> {
+        let address = here(&what.address)?;
+        let root = self.docker(&address);
+        let root = root.with_context(|| format!("Docker does not answer at {address}. Start it, then try again"))?;
+        if docker::published(&what.name).is_none() {
+            bail!("Argus looks only for models that are published at Hugging Face");
+        }
+        let mut now = lock(&self.smaller);
+        if now.as_ref().is_some_and(|looked| looked.end.is_none()) {
+            bail!("Argus looks for a smaller form of another model now");
+        }
+        *now = Some(Looked {
+            of: what.name.clone(),
+            end: None,
+        });
+        drop(now);
+        let local = self.clone();
+        std::thread::spawn(move || {
+            let page = docker::published(&what.name).unwrap_or_default();
+            let end = docker::smaller(&local.web, &local.hub, &root, page);
+            if let Some(looked) = lock(&local.smaller).as_mut() {
+                looked.end = Some(end.map_err(|why| format!("{why:#}.")));
+            }
+        });
+        Ok(())
+    }
+
+    /// What there is to say while the model that is being tried says nothing.
+    fn waiting(&self, tried: &Tried, saved: &Saved) -> String {
+        let model = saved.models.iter().find(|model| model.id == tried.id);
+        let root = model
+            .filter(|model| model.file.is_empty())
+            .map(|model| self.docker(&model.address));
+        if root.flatten().is_none() {
+            return String::new();
+        }
+        let seconds = tried.since.elapsed().as_secs();
+        format!(
+            "Docker loads the model before it answers, which can take some minutes. {}:{:02} so far.",
+            seconds / 60,
+            seconds % 60
+        )
+    }
+
     pub(crate) fn stop_getting(&self) {
         if let Some(getting) = lock(&self.getting).as_ref() {
             getting.stop.store(true, Ordering::Relaxed);
@@ -481,21 +670,24 @@ impl Local {
     }
 
     fn names_at(&self, address: &str, patience: Duration) -> Result<Vec<String>> {
-        let url = format!("{address}/models");
-        let asked = self.http.to(&url).get(&url).config();
-        let asked = asked.timeout_global(Some(patience)).build();
-        let answer = asked
-            .call()
+        let list = self
+            .json_at(&format!("{address}/models"), patience)
             .map_err(|error| anyhow!("no server answers at {address} ({error}). Start it, then try again"))?;
-        let mut body = Vec::new();
-        answer.into_body().into_reader().take(LIST_MAX).read_to_end(&mut body)?;
-        let list: Value = serde_json::from_slice(&body).unwrap_or_default();
         let list = list["data"].as_array();
         let list = list.with_context(|| format!("what answers at {address} gives no list of models"))?;
         Ok(list
             .iter()
             .filter_map(|model| model["id"].as_str().map(String::from))
             .collect())
+    }
+
+    /// What a server on this computer answers to a question at `url`; null for what is no JSON.
+    pub(crate) fn json_at(&self, url: &str, patience: Duration) -> Result<Value> {
+        let asked = self.http.to(url).get(url).config();
+        let answer = asked.timeout_global(Some(patience)).build().call()?;
+        let mut body = Vec::new();
+        answer.into_body().into_reader().take(LIST_MAX).read_to_end(&mut body)?;
+        Ok(serde_json::from_slice(&body).unwrap_or_default())
     }
 
     /// Ask the model `id` a short question. The answer is in the state when it has come.
@@ -509,6 +701,7 @@ impl Local {
         }
         *tried = Some(Tried {
             id: id.to_string(),
+            since: Instant::now(),
             end: None,
         });
         drop(tried);
@@ -569,6 +762,25 @@ fn by_its_own(from: &str, window: u32) -> Option<String> {
              length in Ollama's settings to {window} at least."
         )
     })
+}
+
+/// What the user has to know of a model that Docker keeps as its makers published it.
+const FULL: &str =
+    "Docker keeps it in its full form (safetensors), which takes the most memory and minutes to start. A \
+                    smaller form of the same model (GGUF) takes about a third, and Docker runs that with llama.cpp.";
+
+/// What the app sends to look for a smaller form of the model that Docker serves as `name`; null
+/// when there is no page to begin at.
+fn can_be_smaller(name: &str, address: &str) -> Value {
+    match docker::published(name) {
+        Some(_) => json!({ "name": name, "address": address }),
+        None => Value::Null,
+    }
+}
+
+/// The port of an address of this computer: what listens there is one server.
+fn port(address: &str) -> Option<&str> {
+    address.split('/').nth(2)?.rsplit_once(':').map(|(_, port)| port)
 }
 
 /// How a model can be run that llama.blood does not run, when its own program does not answer.

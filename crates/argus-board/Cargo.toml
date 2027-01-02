@@ -16,8 +16,8 @@ libc = "0.2"
 argus-core = { path = "../argus-core" }
 argus-store = { path = "../argus-store" }
 argus-projects = { path = "../argus-projects" }
-argus-providers = { version = "0.10.2", path = "../argus-providers" }
-argus-memory = { version = "0.10.2", path = "../argus-memory" }
+argus-providers = { version = "0.10.3", path = "../argus-providers" }
+argus-memory = { version = "0.10.3", path = "../argus-memory" }
 # Reads the names of the tool servers in Codex's config.toml, as argus-projects reads its settings.
 toml = { version = "1.2.1", default-features = false, features = ["std", "serde", "parse"] }
 

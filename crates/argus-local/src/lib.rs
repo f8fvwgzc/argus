@@ -10,6 +10,7 @@
 //! | `settings` | what the user set, and the checks on it |
 //! | `gguf` | what a model file says of its model |
 //! | `found` | the models that Docker and others keep here, and the servers that run already |
+//! | `docker` | Docker's model runner: its own calls, its errors, and what it fetches |
 //! | `get` | the files that the user lets Argus fetch |
 //! | `listed` | the entries in Codex's list of models |
 //! | `ask`, `tell` | a request in the form that a model server reads, and its answer in Codex's |
@@ -18,6 +19,7 @@
 
 mod api;
 mod ask;
+mod docker;
 mod found;
 mod get;
 mod gguf;
@@ -56,6 +58,8 @@ const COMMENT: &[u8] = b":\n\n";
 /// The parts of a window that are filled, one after the other, until the server takes the prompt.
 const TIGHTER: [f64; 2] = [0.75, 0.55];
 const ERROR_MAX: u64 = 64 * 1024;
+/// Docker's list is asked for again after this.
+const LIST_LASTS: Duration = Duration::from_secs(60);
 const JSON: &str = "application/json";
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -124,6 +128,9 @@ fn without_tools(body: &mut Value, model: &Model) {
 /// What a file says, as long as it is the same one (its length and its date).
 type Heads = HashMap<String, (Option<(u64, i64)>, Result<Head, String>)>;
 
+/// When a server was asked for its list of models, and the list if it is Docker.
+type Heard = (Instant, Option<Vec<docker::Kept>>);
+
 pub struct Local {
     data_dir: PathBuf,
     saved: Mutex<Saved>,
@@ -141,6 +148,13 @@ pub struct Local {
     listed: Mutex<HashSet<String>>,
     /// Bytes of a token, as the server of each model counted them last.
     tokens: Mutex<HashMap<String, f64>>,
+    /// Where Docker's own calls begin, with its list; `None` where another server listens.
+    dockers: Mutex<HashMap<String, Heard>>,
+    /// The smaller form of a model that the user asked for last.
+    smaller: Mutex<Option<api::Looked>>,
+    /// Ports of this computer where Docker listens, and the address of Hugging Face.
+    ports: fn() -> Vec<u16>,
+    hub: String,
     /// Docker's models that were given their window since Argus runs.
     widened: Mutex<HashSet<String>>,
     home: PathBuf,
@@ -176,6 +190,10 @@ impl Local {
             }),
             listed: Mutex::default(),
             tokens: Mutex::default(),
+            dockers: Mutex::default(),
+            smaller: Mutex::default(),
+            ports: docker::ports,
+            hub: "https://huggingface.co".into(),
             widened: Mutex::default(),
             home: std::env::home_dir().unwrap_or_default(),
             servers: found::SERVERS
@@ -258,6 +276,7 @@ impl Local {
     /// Answer `request`, which is for the model `slug`. Says for the log what came of it: numbers,
     /// and no word of the request or the answer.
     pub fn answer(&self, slug: &str, request: &[u8], client: &mut dyn Client) -> String {
+        self.settle();
         let found = {
             let saved = lock(&self.saved);
             match saved.model(slug) {
@@ -360,6 +379,9 @@ impl Local {
     ) -> Result<(), End> {
         let (_guest, address) = match model.file.is_empty() {
             true => {
+                if let Some(why) = self.no_room(model) {
+                    return Err(End::Why(Why::Other(why)));
+                }
                 self.widen(model);
                 (None, model.address.clone())
             }
@@ -378,7 +400,8 @@ impl Local {
         };
         let (mut body, mut tighter) = (first.body.clone(), TIGHTER.iter());
         // Docker forgets the window of a model when it is started anew.
-        let (mut forgot, mut once_more) = (docker(model).is_some(), false);
+        let is_docker = model.file.is_empty() && self.docker(&model.address).is_some();
+        let (mut forgot, mut once_more) = (is_docker, false);
         loop {
             match self.ask_once(&address, model, &body.to_string(), telling, turn) {
                 Err(End::Why(Why::TooLong(_))) if forgot && !telling.has_begun() => {
@@ -427,15 +450,85 @@ impl Local {
     /// Docker starts a model with a window of its own, which is short, unless it was told another
     /// one (`docker model configure`). It is told once; that it answers later shows if it worked.
     fn widen(&self, model: &Model) {
-        let Some(docker) = docker(model) else { return };
-        if !lock(&self.widened).insert(format!("{} {}", model.served, model.window)) {
+        let Some(root) = self.docker(&model.address) else {
+            return;
+        };
+        let told = format!("{} {}", model.served, model.window);
+        if !lock(&self.widened).insert(told.clone()) {
             return;
         }
-        let url = format!("{docker}/_configure");
+        let url = format!("{root}/engines/_configure");
         let wish = json!({ "model": model.served, "context-size": model.window }).to_string();
         let asked = self.http.to(&url).post(&url).header("Content-Type", JSON).config();
         let asked = asked.timeout_global(Some(Duration::from_secs(30))).build();
-        let _ = asked.send(wish.as_bytes());
+        // While the model answers somebody else Docker refuses, so it is told again the next time.
+        if !asked
+            .send(wish.as_bytes())
+            .is_ok_and(|answer| answer.status().is_success())
+        {
+            lock(&self.widened).remove(&told);
+        }
+    }
+
+    /// Where Docker's own calls begin, when it is Docker that serves models at `address`.
+    fn docker(&self, address: &str) -> Option<String> {
+        let root = docker::root(address)?;
+        let other = |(name, known): &(&str, String)| *name != found::DOCKER && known == address;
+        let is_docker =
+            address.contains("/engines/") || !self.servers.iter().any(other) && self.docker_list(root).is_some();
+        is_docker.then(|| root.to_string())
+    }
+
+    /// Docker's own list, when it is Docker that listens at `root`.
+    fn docker_list(&self, root: &str) -> Option<Vec<docker::Kept>> {
+        let known = lock(&self.dockers).get(root).cloned();
+        if let Some((_, list)) = known.filter(|(at, _)| at.elapsed() < LIST_LASTS) {
+            return list;
+        }
+        // Another server answers something else, and one that is not there nothing.
+        let answer = self.json_at(&format!("{root}/models"), Duration::from_secs(2)).ok()?;
+        let list = docker::list(&answer);
+        lock(&self.dockers).insert(root.to_string(), (Instant::now(), list.clone()));
+        list
+    }
+
+    /// What is known of the model that Docker at `root` calls `served`.
+    fn kept(&self, root: &str, served: &str) -> Option<Head> {
+        let name = found::short(served);
+        let mut files = Vec::new();
+        found::docker(&self.home, &mut files);
+        if let Some(it) = files.into_iter().find(|it| it.name.eq_ignore_ascii_case(name)) {
+            return it.full.or_else(|| self.head(&it.path.display().to_string()).ok());
+        }
+        // Its files are elsewhere: the list has the form and the size.
+        let list = self.docker_list(root)?;
+        let it = list
+            .into_iter()
+            .find(|it| it.names.iter().any(|other| other.eq_ignore_ascii_case(name)))?;
+        it.full.then(|| Head {
+            bytes: it.bytes,
+            full: true,
+            // It was made for more, most likely. Nobody has said so.
+            trained: Some(16_384),
+            ..Head::default()
+        })
+    }
+
+    /// Why Docker cannot start `model`, when that is sure before it has tried for minutes.
+    fn no_room(&self, model: &Model) -> Option<String> {
+        let root = self.docker(&model.address)?;
+        let head = self.kept(&root, &model.served).filter(|head| head.full)?;
+        model.too_big(&head, gguf::memory())
+    }
+
+    /// Why a server gave no answer.
+    fn refused(&self, status: u16, text: &str, model: &Model) -> Why {
+        let root = model.file.is_empty().then(|| self.docker(&model.address)).flatten();
+        let why = root.and_then(|root| {
+            let head = self.kept(&root, &model.served);
+            docker::failed(text, model, head.as_ref(), gguf::memory())
+        });
+        why.map_or_else(|| refusal(status, text, model), Why::Other)
     }
 
     fn start_of(&self, model: &Model, saved: &Saved) -> Result<Start, String> {
@@ -502,7 +595,7 @@ impl Local {
         if status != 200 {
             let mut text = Vec::new();
             let _ = reader.take(ERROR_MAX).read_to_end(&mut text);
-            return Err(End::Why(refusal(status, &String::from_utf8_lossy(&text), model)));
+            return Err(End::Why(self.refused(status, &String::from_utf8_lossy(&text), model)));
         }
         let (mut line, mut whole, mut heard) = (Vec::new(), Vec::new(), Instant::now());
         loop {
@@ -541,12 +634,6 @@ impl Local {
         let end = telling.end();
         turn.end(200, &end)
     }
-}
-
-/// The address of Docker's settings, when `model` is one that Docker runs.
-fn docker(model: &Model) -> Option<&str> {
-    let (engines, rest) = model.address.split_once("/engines/")?;
-    (model.file.is_empty() && !rest.is_empty()).then(|| &model.address[..engines.len() + "/engines".len()])
 }
 
 enum End {
@@ -628,9 +715,9 @@ fn refusal(status: u16, text: &str, model: &Model) -> Why {
     let said = error["message"]
         .as_str()
         .or_else(|| error.as_str())
-        .unwrap_or(text)
-        .trim();
-    let said: String = said.chars().take(400).collect();
+        .or_else(|| parsed["message"].as_str())
+        .unwrap_or(text);
+    let said = gist(said);
     let small = said.to_lowercase();
     let too_long = error["type"] == "exceed_context_size_error"
         || small.contains("context")
@@ -656,6 +743,31 @@ fn refusal(status: u16, text: &str, model: &Model) -> Why {
         )),
         false => Why::Other(format!("The server of {} refused the request: {said}", model.name)),
     }
+}
+
+/// What of a long report a person can use: the error that it ends with, or how it begins.
+pub(crate) fn gist(said: &str) -> String {
+    // Some begin each line with who writes it, in brackets.
+    let bare = |line: &str| {
+        let line = line.trim();
+        let rest = line.strip_prefix('(').and_then(|line| line.split_once(") "));
+        rest.map_or(line, |(_, rest)| rest.trim()).to_string()
+    };
+    let is_error = |line: &String| {
+        let kind = line.split(": ").next().unwrap_or_default();
+        kind.len() < line.len() && !kind.contains(' ') && (kind.ends_with("Error") || kind.ends_with("Exception"))
+    };
+    let said = said
+        .lines()
+        .map(bare)
+        .rfind(is_error)
+        .unwrap_or(said.trim().to_string());
+    let mut short: String = said.chars().take(300).collect();
+    if short.len() < said.len() {
+        short.truncate(short.rfind(char::is_whitespace).unwrap_or(short.len()));
+        short.push_str(" …");
+    }
+    short
 }
 
 /// `bytes` in gigabytes, as a person says it.

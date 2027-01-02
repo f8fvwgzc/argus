@@ -1963,6 +1963,7 @@ ever chooses one that the user did not choose.
 | `POST local-models` | any of `on program idle_minutes disk_gb` → the card |
 | `POST local-models/add` | `{"file"}` or `{"address","served"}` → the card with `"added": id` |
 | `POST local-models/get` | `{"id"}` of an offer → the card; fetches it in the background. `POST local-models/get/stop` ends that |
+| `POST local-models/smaller` | `{"name","address"}`, as in the `smaller` of a model → the card; looks for a smaller form of a model that Docker keeps, in the background |
 | `POST local-models/model/<id>` | any of `name window reply thinks`, or `{"remove":true}`, which deletes the file when Argus fetched it → the card |
 | `POST local-models/model/<id>/try` | asks the model one short question in the background → the card |
 | `POST local-models/stop` | ends the server → the card |
@@ -1972,12 +1973,14 @@ card:  {"on":true,"program":{"set":"","path":"/abs/llama-blood-server"|null,"pro
         "idle_minutes":10,"disk_gb":8,"memory_gb":"16",
         "models":[{"id":"qwen3-4b","slug":"local/qwen3-4b","name","window":32768,"windows":[{"tokens":32768,"needs_gb":"8"}],"reply":4096,
                    "thinks":true,"file":"/abs.gguf"|null,"own":true,"size_gb":"2.5","needs_gb":"8","trained":40960,"note":"…"|null,
-                   "address":"http://127.0.0.1:12434/engines/v1"|null,"served":"ai/qwen3"|null,"problem":"…"|null}],
+                   "address":"http://127.0.0.1:12434/engines/v1"|null,"served":"ai/qwen3"|null,"problem":"…"|null,
+                   "smaller":{"name","address"}|null}],
+        "smaller":{"of":"<name>","state":"looking|found|none","text","offer":{"id":"docker:<page>","name","about","size","added"}|null}|null,
         "server":{"state":"off|starting|running|failed","text","model","pid","seconds"},
         "last":{"model","ok":true,"text"}|null,"tried":{"id","state":"asking|ok|failed","text"}|null,
         "getting":{"id","name","state":"loading|checking|done|failed","percent":40,"text"}|null,"settings_error":"…"|null}
 Found: {"from":"Docker","name","file"|"address","size_gb","needs_gb","window","added":id|null,
-        "add":{"file"}|{"address","served"}|null,"note":"…"|null}
+        "add":{"file"}|{"address","served"}|null,"note":"…"|null,"smaller":{"name","address"}|null}
 Offer: {"id":"qwen3-4b","name","about","size":"2.5 GB","needs_gb","window","problem":"…"|null,"here":false,"added":id|null}
 ```
 Sizes are texts, ready to show. `add` is the body of the click on **Add**; without it `note` says what is missing. `here`: the
@@ -1987,7 +1990,8 @@ programs of this computer, the reading ones too. An engine before 0.10.2 answers
 **The card** (`ui/providers/here.rs`), from above: the switch with what it does in one sentence; while it is on, a row for
 llama.blood (Install with its size, or where it is and what it runs, with Stop), a row for each model (window, Try it, Remove;
 below it the answer of the last try, or the problem), the line to copy for Codex's terminal, "Installed on this
-computer" with Look again and Add, "Download one", and "Another one" with a field for a path or an address. What a click downloads
+computer" with Look again and Add (a model that Docker keeps in its full form has **Smaller form** too, and what was found
+stands in a row below it), "Download one", and "Another one" with a field for a path or an address. What a click downloads
 stands on its button with its size, and the source in the row. A removal that deletes a file is asked about first.
 
 ## 11. One context and one memory for every model

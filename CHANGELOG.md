@@ -1,5 +1,35 @@
 # Changelog
 
+## v0.10.3 (2027-01-02)
+
+For open-weight models that Docker keeps: they start, or Argus says why not.
+
+**Fixed**
+
+- **Docker is told the length that the card shows.** A model that was added with the address `http://127.0.0.1:<port>`
+  got no length, because Argus knew Docker only by an address with `/engines/`. Docker then took the longest
+  conversation of the model. A large model had no memory left for that and ended after some minutes. Argus now asks the
+  server who it is. A model that you added before gets the right address and a length that fits, without a click.
+- **Try it** says while Docker loads a model that it does, and for how long. When Docker cannot start a model, the row
+  says why in plain words, and no longer the middle of a Python report.
+- A model that surely has no room is refused at once, and not after minutes.
+- For a model with a window below 24,000 tokens, instructions that you wrote for Codex could stay out together with
+  Codex's list of skills. Now only Codex's own lists stay out.
+
+**New**
+
+- **Argus finds Docker at any port**, not only at 12434, and lists the models that Docker keeps in their full form
+  (safetensors), with what they need.
+- **Smaller form.** A model in its full form needs about three times the memory. This button looks at Hugging Face for
+  the same model as a GGUF file with about four bits for each number, and shows who made it, its licence and its size.
+  Docker fetches it after a second click, and Argus adds it. The large one stays.
+- The handbook says what Codex's note "Exceeded skills context budget" means with such a model, and how to call a skill
+  by name.
+
+**Tested** with Codex 0.180.0, a program that stands in for Docker's server, and the real answers of Hugging Face.
+Docker's own server with a real model was not tried here. 1,243 tests of the changed parts of the engine and all 1,035
+of the app pass.
+
 ## v0.10.2 (2027-01-02)
 
 Open-weight models that run on your own computer, for Codex and in Argus, at the address that Codex uses already. And two

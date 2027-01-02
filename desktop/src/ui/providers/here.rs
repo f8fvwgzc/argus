@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 use super::page::part_head;
 use crate::api::ApiError;
 use crate::api::local::{
-    Found, Getting, Installed, LocalModel, LocalModels, Offer, Served, local_call, local_model_path, local_path,
-    served_path,
+    Found, Getting, Installed, LocalModel, LocalModels, Offer, Served, Smaller, local_call, local_model_path,
+    local_path, served_path,
 };
 use crate::state::{AppState, SettingsPage};
 use crate::theme::{self, Palette};
@@ -352,6 +352,44 @@ impl Here {
         )
     }
 
+    /// Looks for a smaller form of a model that Docker keeps in its full form.
+    fn look_smaller(&self, of: Option<&Value>, all: &LocalModels, cx: &Context<Self>) -> Option<AnyElement> {
+        let of = of?;
+        let looked = all.smaller_of(of);
+        // What was found has a row of its own.
+        if looked.is_some_and(|it| it.offer.is_some()) {
+            return None;
+        }
+        let name = of["name"].as_str().unwrap_or_default();
+        let button = self
+            .sends(
+                format!("local-smaller-{name}"),
+                "Smaller form",
+                "smaller",
+                of.clone(),
+                cx,
+            )
+            .tooltip("Look for a form of this model that takes less memory")
+            .loading(looked.is_some_and(Smaller::goes_on))
+            .disabled(self.sending > 0 || all.smaller.as_ref().is_some_and(Smaller::goes_on));
+        Some(button.into_any_element())
+    }
+
+    /// The smaller form that was found, which Docker fetches after a click, or why there is none.
+    fn smaller(&self, of: Option<&Value>, all: &LocalModels, p: &Palette, cx: &Context<Self>) -> Option<AnyElement> {
+        let looked = all.smaller_of(of?)?;
+        let Some(offer) = &looked.offer else {
+            let text = div().text_size(theme::CAPTION).text_color(p.dim);
+            return Some(text.child(looked.text.clone()).into_any_element());
+        };
+        if offer.added.is_some() {
+            return None;
+        }
+        let about = format!("{}. Docker fetches it and runs it.", offer.about.trim_end_matches('.'));
+        let label = format!("Download {}", offer.size);
+        Some(self.to_get(offer, label.into(), about, all, p, cx))
+    }
+
     fn model(&self, model: &LocalModel, all: &LocalModels, p: &Palette, cx: &Context<Self>) -> AnyElement {
         let path = local_model_path(&model.id);
         let here = cx.entity().downgrade();
@@ -401,15 +439,16 @@ impl Here {
             Some(tried) => Some(tried.text.clone()),
             None => model.note.clone(),
         };
-        let controls = vec![
+        let smaller = self.look_smaller(model.smaller.as_ref(), all, cx);
+        let controls = smaller.into_iter().chain([
             window.into_any_element(),
             ask.into_any_element(),
             remove.into_any_element(),
-        ];
-        row(&model.name, model_line(model), controls, below, p)
+        ]);
+        row(&model.name, model_line(model), controls.collect(), below, p)
     }
 
-    fn installed(&self, ix: usize, it: &Installed, p: &Palette, cx: &Context<Self>) -> AnyElement {
+    fn installed(&self, ix: usize, it: &Installed, all: &LocalModels, p: &Palette, cx: &Context<Self>) -> AnyElement {
         let control = match (&it.added, &it.add) {
             (Some(_), _) => Some(
                 div()
@@ -424,10 +463,13 @@ impl Here {
             ),
             (None, None) => None,
         };
+        // One that was added has the button in its own row above.
+        let smaller = it.smaller.as_ref().filter(|_| it.added.is_none());
+        let smaller = self.look_smaller(smaller, all, cx);
         row(
             &it.name,
             installed_line(it),
-            control.into_iter().collect(),
+            smaller.into_iter().chain(control).collect(),
             it.note.clone(),
             p,
         )
@@ -551,7 +593,10 @@ impl Render for Here {
         }));
         if all.on {
             rows.push(self.program(&all, &p, cx));
-            rows.extend(all.models.iter().map(|model| self.model(model, &all, &p, cx)));
+            for model in &all.models {
+                rows.push(self.model(model, &all, &p, cx));
+                rows.extend(self.smaller(model.smaller.as_ref(), &all, &p, cx));
+            }
             rows.extend(all.models.first().map(|model| self.how(model, &p, cx)));
             let again = Button::new("local-look")
                 .label("Look again")
@@ -573,7 +618,11 @@ impl Render for Here {
                         .into_any_element(),
                 );
             }
-            rows.extend(files.iter().enumerate().map(|(ix, it)| self.installed(ix, it, &p, cx)));
+            for (ix, it) in files.iter().enumerate() {
+                rows.push(self.installed(ix, it, &all, &p, cx));
+                let smaller = it.smaller.as_ref().filter(|_| it.added.is_none());
+                rows.extend(self.smaller(smaller, &all, &p, cx));
+            }
             let offers = self.found.iter().flat_map(|found| &found.offers);
             let offers: Vec<&Offer> = offers.filter(|offer| offer.added.is_none()).collect();
             if !offers.is_empty() {
@@ -653,7 +702,8 @@ fn size_words(tokens: u32, needs_gb: Option<&str>) -> String {
 
 fn model_line(model: &LocalModel) -> String {
     match (&model.address, &model.needs_gb) {
-        (Some(address), _) => format!("{} · runs at {}", model.slug, bare(address)),
+        (Some(address), Some(gb)) => format!("{} · runs at {} · {gb} GB of memory", model.slug, bare(address)),
+        (Some(address), None) => format!("{} · runs at {}", model.slug, bare(address)),
         (None, Some(gb)) => format!("{} · {gb} GB of memory", model.slug),
         (None, None) => model.slug.clone(),
     }
@@ -698,6 +748,14 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(model_line(&served), "local/gemma3 · runs at 127.0.0.1:12434");
+        let needs = LocalModel {
+            needs_gb: Some("16.5".into()),
+            ..served
+        };
+        assert_eq!(
+            model_line(&needs),
+            "local/gemma3 · runs at 127.0.0.1:12434 · 16.5 GB of memory"
+        );
         let docker = Installed {
             from: "Docker".into(),
             size_gb: Some("2.5".into()),

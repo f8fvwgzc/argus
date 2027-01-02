@@ -13,8 +13,14 @@ use serde_json::{json, Map, Value};
 pub const SUMMARY: &str = "argus-local-1:";
 const SUMMARY_INTRO: &str = "Summary of this conversation until here, written when it had become too long:";
 
-/// Below this window the lists of skills and plugins stay out: they alone would take a tenth.
+/// Below this window Codex's own lists and its long rules stay out: they alone would take a tenth.
 const SMALL: u32 = 24_000;
+const LISTS: [&str; 4] = [
+    "skills_instructions",
+    "plugins_instructions",
+    "apps_instructions",
+    "permissions instructions",
+];
 /// The part of the window that tools may take.
 const TOOLS_PART: usize = 4;
 /// Bytes of a token, where code and English words are counted.
@@ -234,6 +240,20 @@ struct Talk {
     open: Vec<String>,
 }
 
+/// `text` without the [`LISTS`], each of which stands between its tags. What the user wrote for
+/// Codex can stand beside them.
+fn without_lists(text: &str) -> String {
+    let mut rest = text.to_string();
+    for tag in LISTS {
+        let (begin, end) = (format!("<{tag}>"), format!("</{tag}>"));
+        while let Some(from) = rest.find(&begin) {
+            let to = rest[from..].find(&end).map_or(rest.len(), |at| from + at + end.len());
+            rest.replace_range(from..to, "");
+        }
+    }
+    rest
+}
+
 impl Talk {
     fn push(&mut self, kind: Kind, message: Value) {
         self.messages.push(message);
@@ -245,14 +265,16 @@ impl Talk {
         match item["type"].as_str().unwrap_or("message") {
             "message" => {
                 let text = text_of(&item["content"]);
-                let extra = ["<skills_instructions>", "<plugins_instructions>", "<apps_instructions>"];
                 match words("role") {
                     "assistant" => self.assistant(&text),
                     "user" if RULES.iter().any(|begin| text.trim_start().starts_with(begin)) => {
                         self.user(Kind::Rules, &text);
                     }
                     "user" => self.user(Kind::Typed, &text),
-                    _ if small && extra.iter().any(|tag| text.trim_start().starts_with(tag)) => {}
+                    _ if small => match without_lists(&text) {
+                        text if text.trim().is_empty() => {}
+                        text => self.told(&text),
+                    },
                     _ => self.told(&text),
                 }
             }
@@ -853,6 +875,9 @@ mod tests {
         // The lists of skills need more than a small window has.
         let small = of(start(), 16_384);
         assert!(!small.body["messages"][0].to_string().contains("skills_instructions"));
+        let all = "<permissions instructions>long</permissions instructions>\nMy rule: be kind.\n\
+                   <skills_instructions>\nMany</skills_instructions>";
+        assert_eq!(without_lists(all).trim(), "My rule: be kind.");
     }
 
     #[test]

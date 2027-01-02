@@ -93,6 +93,10 @@ so far, with the range the answer may lie in, or that they do not prove anything
 
 ## What is new
 
+0.10.3 is for models that Docker keeps. Argus finds Docker at any port, tells it a length of conversation that fits
+into the memory, and says in plain words why a model did not start. For a model that needs too much memory it looks for
+a smaller form, which Docker fetches after your click ([how it works](docs/DESKTOP.md#models-on-this-computer)).
+
 0.10.2 lets Codex work with an open-weight model on your own computer. Argus finds the models that Docker, Hugging Face,
 Ollama, LM Studio and llama.cpp keep, and a click on **Add** puts one into Codex's list. Codex stays connected to Argus
 on port 8787 ([how it works](docs/DESKTOP.md#models-on-this-computer)). It was tried with the real Codex and the real

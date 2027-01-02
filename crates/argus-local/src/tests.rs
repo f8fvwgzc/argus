@@ -14,6 +14,8 @@ struct Stand {
     asked: Arc<Mutex<Vec<Value>>>,
     /// What Docker was told of its models.
     told: Arc<Mutex<Vec<Value>>>,
+    /// Docker's own list, when it stands in for Docker.
+    list: Arc<Mutex<Option<Value>>>,
 }
 
 impl Stand {
@@ -22,6 +24,8 @@ impl Stand {
         let port = server.server_addr().to_ip().unwrap().port();
         let (asked, told) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
         let (seen, heard, answers) = (asked.clone(), told.clone(), answers.to_vec());
+        let list: Arc<Mutex<Option<Value>>> = Arc::default();
+        let own = list.clone();
         std::thread::spawn(move || {
             for mut request in server.incoming_requests() {
                 let mut body = String::new();
@@ -33,8 +37,30 @@ impl Stand {
                     ),
                     "/engines/v1/models" => (
                         200,
-                        json!({ "data": [{ "id": "docker.io/ai/qwen3:latest" }, { "id": "docker.io/ai/gemma3:4B" }] })
-                            .to_string(),
+                        json!({ "data": [{ "id": "docker.io/ai/qwen3:latest" }, { "id": "docker.io/ai/gemma3:4B" },
+                            { "id": FULL }, { "id": "huggingface.co/unsloth/coder-7b-gguf:Q4_K_M" }] })
+                        .to_string(),
+                    ),
+                    "/models" => match &*lock(&own) {
+                        Some(list) => (200, list.to_string()),
+                        None => (404, "no such page".to_string()),
+                    },
+                    "/models/create" => {
+                        let wish: Value = serde_json::from_str(&body).unwrap();
+                        let layer = |current: u64| {
+                            json!({ "type": "progress", "message": "", "total": 47,
+                            "layer": { "id": "sha256:1", "size": 40, "current": current } })
+                        };
+                        let end = json!({ "type": "success", "message": "Model pulled successfully" });
+                        lock(&heard).push(wish);
+                        (200, format!("{}\n{}\n{end}\n", layer(10), layer(40)))
+                    }
+                    "/api/models/maker/coder-7b-GGUF?blobs=true" => (401, json!({ "error": "no" }).to_string()),
+                    "/api/models/unsloth/coder-7b-GGUF?blobs=true" => (
+                        200,
+                        json!({ "id": "unsloth/Coder-7B-GGUF", "gated": false, "cardData": { "license": "apache-2.0" },
+                            "siblings": [{ "rfilename": "Coder-7B-Q4_K_M.gguf", "size": 4_683_000_000_u64 }] })
+                        .to_string(),
                     ),
                     "/engines/_configure" => {
                         lock(&heard).push(serde_json::from_str(&body).unwrap());
@@ -50,7 +76,12 @@ impl Stand {
                 let _ = request.respond(tiny_http::Response::from_string(text).with_status_code(status));
             }
         });
-        Stand { port, asked, told }
+        Stand {
+            port,
+            asked,
+            told,
+            list,
+        }
     }
 
     fn saying(text: &str) -> Stand {
@@ -60,7 +91,16 @@ impl Stand {
     fn address(&self) -> String {
         format!("http://127.0.0.1:{}/v1", self.port)
     }
+
+    /// It is Docker, which keeps a model of `size` in its full form.
+    fn docker(self, size: &str) -> Stand {
+        let config = json!({ "format": "safetensors", "size": size });
+        *lock(&self.list) = Some(json!([{ "id": "sha256:1", "tags": [FULL], "config": config }]));
+        self
+    }
 }
+
+const FULL: &str = "huggingface.co/maker/coder-7b:latest";
 
 fn words(text: &str) -> String {
     let piece = json!({ "choices": [{ "index": 0, "delta": { "content": text }, "finish_reason": null }] });
@@ -120,6 +160,7 @@ impl Home {
         }
         let mut local = Local::open(&home.join("data"));
         (local.home, local.servers) = (home.join("home"), Vec::new());
+        local.ports = Vec::new;
         set(&mut local);
         std::fs::create_dir(home.join("data")).unwrap();
         let this = Home {
@@ -513,7 +554,7 @@ fn a_model_that_docker_keeps_is_added_with_one_click() {
         (local.home, local.servers) = (home.local.home.clone(), vec![(found::DOCKER, docker.clone())]);
     });
     let rows = found(&other)["files"].clone();
-    assert_eq!(rows.as_array().unwrap().len(), 3, "no model is named twice");
+    assert_eq!(rows.as_array().unwrap().len(), 5, "no model is named twice");
     assert_eq!(rows[0]["add"], json!({ "file": path }));
     assert_eq!(
         rows[1]["add"],
@@ -533,6 +574,153 @@ fn a_model_that_docker_keeps_is_added_with_one_click() {
     assert_eq!(*lock(&stand.told), [wish]);
     assert!(other.starts().is_empty());
     assert_eq!(found(&other)["files"][1]["added"], "gemma3-4b");
+}
+
+/// A home with the model that Argus 0.10.2 added at the address that the user typed.
+fn with_docker(stand: &Stand) -> Home {
+    let home = Home::new("exit 1");
+    lock(&home.local.saved).models.push(Model::at(&stand.address(), FULL));
+    home
+}
+
+#[test]
+fn docker_is_known_at_any_port_and_told_the_window() {
+    let stand = Stand::saying("Hello").docker("1.5GB");
+    let home = with_docker(&stand);
+    assert!(home.ask("local/coder-7b").got.contains("Hello"));
+    let wish = json!({ "model": FULL, "context-size": 16_384 });
+    assert_eq!(*lock(&stand.told), [wish]);
+    let address = format!("http://127.0.0.1:{}/engines/v1", stand.port);
+    let model = home.state()["models"][2].clone();
+    assert_eq!((&model["address"], &model["window"]), (&json!(address), &json!(16_384)));
+    assert_eq!((&model["size_gb"], &model["problem"]), (&json!("1.5"), &Value::Null));
+    assert!(model["note"].as_str().unwrap().contains("full form"));
+
+    // It is in the list of what is installed, without a word of the user about the port.
+    let found = home.call("GET", "local-models/found", Value::Null).unwrap();
+    let rows = found["files"].as_array().unwrap();
+    let row = rows
+        .iter()
+        .find(|row| row["name"] == "huggingface.co/maker/coder-7b")
+        .unwrap();
+    assert_eq!((&row["from"], &row["added"]), (&json!("Docker"), &json!("coder-7b")));
+    static PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    PORT.store(stand.port, std::sync::atomic::Ordering::Relaxed);
+    let other = Home::with("exit 1", |local| {
+        local.ports = || vec![9, PORT.load(std::sync::atomic::Ordering::Relaxed)];
+    });
+    let found = other.call("GET", "local-models/found", Value::Null).unwrap();
+    assert_eq!(found["files"].as_array().unwrap().len(), 4, "{found}");
+    assert_eq!(found["files"][2]["add"], json!({ "address": address, "served": FULL }));
+}
+
+#[test]
+fn the_full_form_of_a_model_is_read_where_docker_keeps_it() {
+    let stand = Stand::saying("Hello").docker("1GB");
+    let home = with_docker(&stand);
+    let store = home.local.home.join(".docker/models");
+    std::fs::create_dir_all(store.join("blobs/sha256")).unwrap();
+    let sums = ["a", "b", "c"].map(|n| n.repeat(64));
+    let config = json!({ "model_type": "qwen2", "num_hidden_layers": 28, "num_attention_heads": 28, "hidden_size": 3584,
+        "num_key_value_heads": 4, "max_position_embeddings": 12_288 });
+    let weights = [&2_u64.to_le_bytes()[..], b"{}", &[0; 2_000]].concat();
+    for (sum, bytes) in sums
+        .iter()
+        .zip([b"{}".to_vec(), config.to_string().into_bytes(), weights])
+    {
+        std::fs::write(store.join("blobs/sha256").join(sum), bytes).unwrap();
+    }
+    let files: Vec<String> = sums.iter().map(|sum| format!("sha256:{sum}")).collect();
+    let list = json!({ "models": [{ "id": "1", "tags": [FULL], "files": files }] });
+    std::fs::write(store.join("models.json"), list.to_string()).unwrap();
+    let model = home.state()["models"][2].clone();
+    assert_eq!(model["window"], 12_288, "as long as it was made for: {model}");
+    // 2,010 bytes of weights, 12,288 tokens of 57,344 bytes, and room to work in.
+    assert_eq!(model["needs_gb"], "1.3");
+}
+
+#[test]
+fn a_model_that_docker_cannot_start_says_why() {
+    let said = "unable to load runner: error waiting for runner to be ready: vllm-metal terminated unexpectedly: \
+                vllm-metal failed: e \"/Users/sam/.docker/core_client.py\", line 535, in __init__\n  with launch(\n";
+    let stand = Stand::with(&[(500, said.to_string())]).docker("1.5GB");
+    let got = with_docker(&stand).ask("local/coder-7b").got;
+    assert!(
+        got.contains("Docker could not start coder-7b. It keeps the model in its full form"),
+        "{got}"
+    );
+    assert!(!got.contains("core_client"), "{got}");
+
+    // One that has no room is not loaded for minutes first.
+    let stand = Stand::saying("Hello").docker("900GB");
+    let home = with_docker(&stand);
+    let got = home.ask("local/coder-7b").got;
+    assert!(
+        got.contains("is kept in its full form (safetensors). With 8192 tokens it needs about 900.6 GB"),
+        "{got}"
+    );
+    assert!(lock(&stand.asked).is_empty() && lock(&stand.told).is_empty());
+    let problem = home.state()["models"][2]["problem"].clone();
+    assert!(
+        problem.as_str().unwrap().contains("No length fits. A smaller form"),
+        "{problem}"
+    );
+}
+
+#[test]
+fn a_smaller_form_is_looked_for_shown_and_fetched_by_docker() {
+    let stand = Stand::saying("Hello").docker("1.5GB");
+    let mut home = with_docker(&stand);
+    let local = Arc::get_mut(&mut home.local).unwrap();
+    local.hub = format!("http://127.0.0.1:{}", stand.port);
+    local.web = outbound::client(|config| config.http_status_as_error(false));
+    let wait = |until: &dyn Fn(&Value) -> bool| {
+        for _ in 0..200 {
+            let state = home.state();
+            if until(&state) {
+                return state;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("{}", home.state());
+    };
+    let id = "docker:unsloth/Coder-7B-GGUF";
+    let early = home.post("local-models/get", json!({ "id": id })).unwrap_err();
+    assert!(
+        early.to_string().contains("there is no file"),
+        "only what was shown is fetched: {early}"
+    );
+    let of = home.state()["models"][2]["smaller"].clone();
+    assert_eq!(of["name"], FULL);
+    home.post("local-models/smaller", of).unwrap();
+    let state = wait(&|state| state["smaller"]["state"] != "looking");
+    let offer = &state["smaller"]["offer"];
+    assert_eq!(
+        (&offer["id"], &offer["size"]),
+        (&json!(id), &json!("4.7 GB")),
+        "{state}"
+    );
+    assert_eq!(offer["about"], "huggingface.co/unsloth/Coder-7B-GGUF, Apache 2.0");
+    assert!(lock(&stand.told).is_empty(), "nothing is fetched before a click");
+
+    home.post("local-models/get", json!({ "id": id })).unwrap();
+    let state = wait(&|state| state["getting"]["state"] != "loading");
+    assert_eq!(state["getting"]["state"], "done", "{state}");
+    assert_eq!(
+        *lock(&stand.told),
+        [json!({ "from": "huggingface.co/unsloth/Coder-7B-GGUF:Q4_K_M" })]
+    );
+    assert_eq!(
+        state["models"][3]["served"],
+        "huggingface.co/unsloth/coder-7b-gguf:Q4_K_M"
+    );
+    assert_eq!(state["smaller"]["offer"]["added"], state["models"][3]["id"]);
+
+    let other = home.post(
+        "local-models/smaller",
+        json!({ "name": "ai/qwen3", "address": stand.address() }),
+    );
+    assert!(other.unwrap_err().to_string().contains("published at Hugging Face"));
 }
 
 #[test]
