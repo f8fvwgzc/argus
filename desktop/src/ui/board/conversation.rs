@@ -448,7 +448,8 @@ impl IssueView {
             .child(composer::text_area(&self.message));
         let bar = v_flex()
             .w_full()
-            .py(theme::MD)
+            // With one line of words it is as high as every bar.
+            .py((theme::TITLEBAR - BAR_LINE) / 2.)
             .gap(theme::SM)
             .children(ground)
             .children(nothing.map(|why| blocked("issue-providers", why, &self.state, p)))

@@ -7,5 +7,6 @@
   "takes": "",
   "set_up": false,
   "branch": "argus/1-show-the-total",
-  "from": "main"
+  "from": "main",
+  "alone": false
 }

@@ -45,8 +45,9 @@ use crate::api::team::{Address, LinkPatch, TeamLink, WorkspaceRow};
 use crate::api::{ApiError, OLDER_ENGINE};
 use crate::state::AppState;
 use crate::theme::{self, Palette};
+use crate::ui::parts;
 use crate::ui::prompts::copy_chip;
-use crate::ui::settings::{group, setting_row};
+use crate::ui::settings::{explained_row, group, setting_row};
 use crate::ui::widgets::{self, DotState, Tone};
 
 /// What the switch says while the link can be turned on.
@@ -415,8 +416,9 @@ impl LinkPage {
             .into_any_element();
         let address_hint = match none {
             true => NO_ADDRESSES,
-            false => "The link listens on this one address. Teammates connect to it.",
+            false => "",
         };
+        let address_hint = (!address_hint.is_empty()).then(|| address_hint.into());
 
         let port_changed = self.port.read(cx).value().trim() != link.port.to_string();
         let port = h_flex()
@@ -450,14 +452,11 @@ impl LinkPage {
         let fingerprint = v_flex()
             .w_full()
             .gap(theme::SM)
-            .child(
-                v_flex().gap(px(2.)).child(div().child("Fingerprint")).child(
-                    div()
-                        .text_size(theme::CAPTION)
-                        .text_color(p.dim)
-                        .child("Who this computer is to the others. A teammate compares it before admitting you."),
-                ),
-            )
+            .child(h_flex().gap(theme::ICON_GAP).child("Fingerprint").child(parts::about(
+                "about-fingerprint",
+                "Who this computer is to the others. A teammate compares it before admitting you.",
+                p,
+            )))
             .child(
                 h_flex()
                     .w_full()
@@ -495,24 +494,11 @@ impl LinkPage {
                     p,
                 ),
                 status,
-                self.row(
-                    What::Address,
-                    setting_row("Address", Some(address_hint.into()), select, p),
-                    p,
-                ),
-                self.row(
-                    What::Port,
-                    setting_row(
-                        "Port",
-                        Some("UDP. 8788, unless another program has it.".into()),
-                        port,
-                        p,
-                    ),
-                    p,
-                ),
+                self.row(What::Address, setting_row("Address", address_hint, select, p), p),
+                self.row(What::Port, setting_row("UDP port", None, port, p), p),
                 self.row(
                     What::Name,
-                    setting_row("Name of this computer", Some(NAME_HELP.into()), name, p),
+                    explained_row("Name of this computer", NAME_HELP, None, name, p),
                     p,
                 ),
                 fingerprint,
@@ -527,7 +513,7 @@ impl LinkPage {
         if link.workspaces.is_empty() {
             let none = div()
                 .text_color(p.dim)
-                .child("No workspace yet. Open Workspaces to make one, or to join one.")
+                .child("No workspace yet. Open Team to make one, or to join one.")
                 .into_any_element();
             return group(Some("Workspaces"), vec![none], p);
         }

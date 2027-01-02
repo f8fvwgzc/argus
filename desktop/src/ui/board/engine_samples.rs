@@ -47,6 +47,7 @@ use crate::api::board::{
 use crate::api::models::{ErrorBody, Health, from_value};
 use crate::api::projects::{Project, ProjectAnswer, ProjectDetail, ProjectRemoved, ProjectsResponse};
 use crate::api::reviewer::{ReviewItem, ReviewTokens};
+use crate::scope::Scope;
 
 macro_rules! sample {
     ($name:literal) => {
@@ -317,7 +318,7 @@ fn the_board_of_the_project_puts_every_issue_into_one_of_its_columns() {
     let project = board.issues[0].project_id.clone();
     let shown: Vec<Vec<i64>> = (0..columns.len())
         .map(|at| {
-            cards(&board.issues, &columns, at, Some(&project))
+            cards(&board.issues, &columns, at, &Scope::of(&project))
                 .iter()
                 .map(|i| i.number)
                 .collect()
@@ -348,7 +349,7 @@ fn all_projects_together_have_the_six_columns_of_the_kinds() {
     assert_eq!(columns, default_columns());
     let shown: Vec<Vec<i64>> = (0..columns.len())
         .map(|at| {
-            cards(&all.issues, &columns, at, None)
+            cards(&all.issues, &columns, at, &Scope::default())
                 .iter()
                 .map(|i| i.number)
                 .collect()

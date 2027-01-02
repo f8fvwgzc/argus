@@ -27,25 +27,17 @@ use crate::ui::widgets::{self, Tone, n};
 /// The page lists at most this many never-called tools (`ghost_tools.slice(0, 50)`).
 pub const GHOSTS_SHOWN: usize = 50;
 
-/// Note of the "Fixed prefix" pane, verbatim; `true` parts are monospace.
-pub const PREFIX_NOTE: [(&str, bool); 5] = [
-    (
-        "What Codex sends at the start of every request, by tool group, since the daemon started. Report only: \
-         Argus never changes tool definitions or your configuration. To drop a server you do not use, remove its ",
-        false,
-    ),
-    ("[mcp_servers.<name>]", true),
-    (" entry from ", false),
-    ("~/.codex/config.toml", true),
-    (".", false),
-];
+/// What the "Fixed prefix" pane counts.
+pub const PREFIX_NOTE: &str = "What Codex sends at the start of every request, by tool group, since the daemon \
+                               started. Argus never changes it. To drop a server you do not use, remove its \
+                               [mcp_servers.<name>] entry from ~/.codex/config.toml.";
 
 /// Note of the "Tools never called" pane.
 pub const GHOSTS_NOTE: &str = "Not called since the daemon started, but sent with every request. A call inside an exec \
                                script counts by its name there.";
 
 /// What the page has over and under its tables: the header, the numbers, the words of a card.
-const ABOVE_TABLES: f32 = 366.;
+const ABOVE_TABLES: f32 = 272.;
 
 /// One row of the "Fixed prefix" table, formatted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -511,10 +503,8 @@ impl Render for CacheView {
         let most = sheet::rows_that_fit(window, ROW, ABOVE_TABLES);
         sheet::fit(&self.groups, pair.first(), most, cx);
         sheet::fit(&self.ghosts, pair.second(), most, cx);
-        let mono = theme::mono(cx);
         let prefix = widgets::pane(&p)
-            .child(widgets::section_header("Fixed prefix", None, &p))
-            .child(note(mixed_text(PREFIX_NOTE, &mono), &p))
+            .child(widgets::explained_header("Fixed prefix", PREFIX_NOTE, None, &p))
             .child(sheet::table_box("cache-groups-all", &self.groups, ROW, cx));
         let (shown, all) = (ghost_rows(&status).len(), status.ghost_tools.len());
         let count = (shown < all).then(|| {
@@ -525,8 +515,7 @@ impl Render for CacheView {
                 .into_any_element()
         });
         let ghosts = widgets::pane(&p)
-            .child(widgets::section_header("Tools never called", count, &p))
-            .child(note(GHOSTS_NOTE, &p))
+            .child(widgets::explained_header("Tools never called", GHOSTS_NOTE, count, &p))
             .child(sheet::table_box("cache-ghosts-all", &self.ghosts, ROW, cx));
         sheet::sheet(
             "cache-page",
@@ -610,16 +599,5 @@ mod tests {
             0,
         );
         assert_eq!(ghosts_empty(&with_groups), "Every tool in the definitions was called.");
-    }
-
-    #[test]
-    fn prefix_note_reads_like_the_page() {
-        let text: String = PREFIX_NOTE.iter().map(|(part, _)| *part).collect();
-        assert_eq!(
-            text,
-            "What Codex sends at the start of every request, by tool group, since the daemon started. Report only: \
-             Argus never changes tool definitions or your configuration. To drop a server you do not use, remove \
-             its [mcp_servers.<name>] entry from ~/.codex/config.toml."
-        );
     }
 }

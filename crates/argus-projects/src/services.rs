@@ -8,7 +8,8 @@
 //!
 //! Only those four files are read, each up to 1 MiB; of everything else only
 //! names are looked at. A link is taken only when what it names is inside the
-//! root. At most [`FOLDERS_MAX`] folders are looked at and at most
+//! root. A folder with a repository of its own is no service ([`is_apart`]): it
+//! is listed beside them, with the services it has itself. At most [`FOLDERS_MAX`] folders are looked at and at most
 //! [`ENTRIES_MAX`] directory entries are read for one project, so a huge
 //! folder costs a bounded time; what lies beyond is not found.
 
@@ -85,6 +86,7 @@ pub(crate) fn find_within(root: &Path, limits: Limits) -> (Vec<Service>, (usize,
         entries: 0,
     };
     let mut paths = look.members();
+    paths.retain(|path| !is_apart(&look.root, path));
     if paths.len() < 2 {
         paths = look.scan();
     }
@@ -93,6 +95,22 @@ pub(crate) fn find_within(root: &Path, limits: Limits) -> (Vec<Service>, (usize,
         return (Vec::new(), looked);
     }
     (named(paths.into_iter().take(SERVICES_MAX).collect()), looked)
+}
+
+/// Whether the folder `rel` in the project at `root` is another repository, or lies in one. In
+/// a repository only another clone is one: what has its `.git` elsewhere is a part of it.
+pub(crate) fn is_apart(root: &Path, rel: &str) -> bool {
+    let is_one = root.join(".git").exists();
+    let mut folder = root.to_path_buf();
+    rel.split('/').any(|name| {
+        folder.push(name);
+        let git = folder.join(".git");
+        if is_one {
+            git.is_dir()
+        } else {
+            git.exists()
+        }
+    })
 }
 
 /// Name each path by its last part, or by the whole path when two share it.
@@ -455,13 +473,16 @@ impl Look {
             if self.folders >= self.limits.folders {
                 break;
             }
+            if is_apart(&self.root, &top) {
+                continue;
+            }
             if self.has_manifest(&top) {
                 found.insert(top);
                 continue;
             }
             for sub in self.folders_in(&top, &SKIPPED) {
                 let rel = format!("{top}/{sub}");
-                if self.has_manifest(&rel) {
+                if !is_apart(&self.root, &rel) && self.has_manifest(&rel) {
                     found.insert(rel);
                 }
             }
@@ -670,7 +691,7 @@ mod tests {
             (".venv/pyproject.toml", ""),
             (".hidden/package.json", "{}"),
             ("services/node_modules/package.json", "{}"),
-            ("services/.git/package.json", "{}"),
+            ("services/.cache/package.json", "{}"),
         ]);
         assert_eq!(
             found(&dir),
@@ -791,6 +812,38 @@ mod tests {
         ]);
         symlink(names.path().join("package.json"), file.path().join("package.json")).unwrap();
         assert_eq!(found(&file), pairs(&[("one", "one"), ("two", "two")]));
+    }
+
+    #[test]
+    fn a_repository_in_the_folder_is_none_of_its_services() {
+        let dir = tree(&[
+            ("api/.git/HEAD", ""),
+            ("api/go.mod", ""),
+            ("web/.git/HEAD", ""),
+            ("web/client/package.json", "{}"),
+            ("web/server/go.mod", ""),
+            ("group/ui/.git/HEAD", ""),
+            ("group/ui/package.json", "{}"),
+            ("group/docs/package.json", "{}"),
+            ("tools/go.mod", ""),
+        ]);
+        let own = pairs(&[("docs", "group/docs"), ("tools", "tools")]);
+        assert_eq!(found(&dir), own);
+        // Nor is one that a workspace file of the folder names.
+        let named = r#"{"workspaces":["api","web/client","group/*","tools"]}"#;
+        fs::write(dir.path().join("package.json"), named).unwrap();
+        assert_eq!(found(&dir), own);
+
+        // A submodule has its `.git` elsewhere and is a part of the repository; a clone is not.
+        let one = tree(&[
+            (".git/HEAD", ""),
+            ("api/.git", "gitdir: ../.git/modules/api\n"),
+            ("api/go.mod", ""),
+            ("clone/.git/HEAD", ""),
+            ("clone/go.mod", ""),
+            ("web/package.json", "{}"),
+        ]);
+        assert_eq!(found(&one), pairs(&[("api", "api"), ("web", "web")]));
     }
 
     #[test]

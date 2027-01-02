@@ -1,5 +1,5 @@
-//! What the Projects icon shows of the chosen project, or of all projects: its board (or an
-//! issue of it), a conversation, or a review.
+//! What the tabs Issues, Chats and Reviews show of the chosen project, or of all projects: the
+//! board (or an issue of it), a conversation, or a review.
 //!
 //! ```text
 //!  part            list column (shell.rs)            content (this view)
@@ -72,7 +72,8 @@ impl WorkView {
             (place.part, place.conversations)
         };
         match (part, kind) {
-            (ProjectPart::Board, _) => self
+            // The shell shows the tab Team itself: its workspace has the pages of Team.
+            (ProjectPart::Board | ProjectPart::Team, _) => self
                 .board
                 .get_or_insert_with(|| {
                     let providers = data.reviews.read(cx).providers.clone();

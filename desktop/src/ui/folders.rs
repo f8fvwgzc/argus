@@ -35,8 +35,9 @@ use crate::api::{self, ApiError};
 use crate::log::info;
 use crate::state::{AppState, STATUS_EVERY};
 use crate::theme::{self, Palette};
-use crate::ui::cache::{self, mixed_text, note};
+use crate::ui::cache::{self, mixed_text};
 use crate::ui::overlay::{self, ButtonHeights as _, Notice};
+use crate::ui::parts;
 use crate::ui::projects::style::{base_name, tilde};
 use crate::ui::rules::content_width;
 use crate::ui::sheet::{self, Col, Fact, Fit, Fitted, middle};
@@ -81,7 +82,7 @@ const BULKY_SHOWN: usize = 5;
 /// Height of a row: a name and a quiet second line.
 const FOLDER_ROW: Pixels = px(48.);
 /// What the page has over and under a table: the header, the numbers, the head of a card.
-const ABOVE_TABLES: f32 = 366.;
+const ABOVE_TABLES: f32 = 272.;
 /// Widest the path input gets with its two buttons.
 const ADD_WIDTH: Pixels = px(640.);
 /// Height and least width of a folder in the picker, and the lines of them it shows at first.
@@ -1587,6 +1588,7 @@ impl FoldersView {
             .child(div().flex_none().child(PRUNE_LABEL))
             .child(div().flex_none().w(px(90.)).child(Input::new(&self.days_input).small()))
             .child(div().flex_none().child("days"))
+            .child(parts::about("about-prune", PRUNE_HELP, p))
             .child(
                 Button::new("graphs-prune-save")
                     .label("Save")
@@ -1619,14 +1621,6 @@ impl FoldersView {
                     .child(days)
                     .child(div().flex_none().child(now)),
             )
-            .child(
-                div()
-                    .w_full()
-                    .max_w(theme::READING_WIDTH)
-                    .text_size(theme::LABEL)
-                    .text_color(p.dim)
-                    .child(PRUNE_HELP),
-            )
             .into_any_element()
     }
 
@@ -1635,14 +1629,7 @@ impl FoldersView {
         widgets::pane(p)
             .w_full()
             .flex_none()
-            .child(widgets::section_header("Graphs on disk", None, p))
-            .child(
-                div()
-                    .w_full()
-                    .flex_none()
-                    .max_w(theme::READING_WIDTH)
-                    .child(note(self.graphs_note.clone(), p)),
-            )
+            .child(widgets::explained_header("Graphs on disk", &self.graphs_note, None, p))
             .child(sheet::table_box("folders-graphs-all", &self.graphs, FOLDER_ROW, cx))
             .child(prune)
             .into_any_element()

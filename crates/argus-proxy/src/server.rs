@@ -5955,22 +5955,13 @@ impl Daemon {
                 local,
             }),
             (method, path) if argus_projects::Projects::changes(method.as_str(), path) => {
-                let changed = self.with_projects(|projects, ctx| {
-                    projects.change(
-                        ctx,
-                        &argus_projects::Call {
-                            method: method.as_str(),
-                            path,
-                            query,
-                            body: &body,
-                            local,
-                        },
-                    )
-                });
-                if changed.is_ok() && (method.as_str(), path) == ("POST", "projects") {
-                    self.gather_issues();
-                }
-                changed
+                self.change_projects(&argus_projects::Call {
+                    method: method.as_str(),
+                    path,
+                    query,
+                    body: &body,
+                    local,
+                })
             }
             (method, path) if argus_board::Board::handles(path) => {
                 let host: Arc<dyn argus_board::Host> = self.clone();
@@ -6196,6 +6187,25 @@ impl Daemon {
             mate.or_else(|| self.board.works_in(dir).then(|| "a run of the Board".to_string()))
         };
         self.with_projects(|projects, ctx| projects.act(ctx, call, &busy))
+    }
+
+    /// A project is opened, changed or removed.
+    fn change_projects(&self, call: &argus_projects::Call) -> Result<Value> {
+        // The issue of a run would be gone from every board, and the run would go on.
+        if let ("DELETE", Some(id)) = (call.method, call.path.strip_prefix("projects/")) {
+            let id = percent_decode(id.trim_end_matches('/'));
+            let held = self.with_projects(|projects, ctx| projects.held(ctx, &id));
+            if self.board.works_for(self, &held)? {
+                bail!("a model works on an issue of this project, stop the run first");
+            }
+        }
+        let changed = self.with_projects(|projects, ctx| projects.change(ctx, call))?;
+        // A folder was opened, or a project got another one: what was noted for it under another
+        // id comes home.
+        if call.path == "projects" || call.body.get("root").is_some() {
+            self.gather_issues();
+        }
+        Ok(changed)
     }
 
     /// Bring home the issues and contexts that were noted for a folder before it was listed as
@@ -6654,6 +6664,16 @@ impl argus_board::Host for Daemon {
         if let Err(e) = self.with_projects(|projects, ctx| projects.keep(ctx, id)) {
             eprintln!("argus: the project {id} could not be kept as it is: {e:#}");
         }
+    }
+
+    fn open_project(&self, id: &str) {
+        if let Err(e) = self.with_projects(|projects, ctx| projects.reopen(ctx, id)) {
+            eprintln!("argus: the project {id} could not be opened: {e:#}");
+        }
+    }
+
+    fn removed_projects(&self) -> Vec<String> {
+        self.with_projects(|projects, ctx| projects.removed(ctx))
     }
 
     fn project_name_given(&self, id: &str) -> String {

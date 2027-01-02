@@ -421,15 +421,21 @@ impl Shared {
     }
 
     fn list(self: &Arc<Shared>, host: &Arc<dyn Host>, call: &Call) -> Result<Value> {
+        // One project, or several with commas between them: a folder and the repositories in it.
         let project = call.param("project").filter(|id| !id.is_empty());
         let search = call.param("search").map(|text| text.trim().to_string());
         let search = search.filter(|text| !text.is_empty());
         let archived = call.param("archived").is_some_and(|value| value == "1");
         let mut next = json!(call.param("cursor").filter(|cursor| !cursor.is_empty()));
         let places = self.places(&**host, PLACES);
-        if let Some(id) = &project {
-            let known = places.projects.iter().any(|project| project.id == *id);
-            ensure!(known, "there is no project {id}");
+        let is_asked = |id: &str| match &project {
+            Some(ids) => ids.split(',').any(|one| one == id),
+            None => true,
+        };
+        if let Some(ids) = &project {
+            // One of several may have gone meanwhile: the others have their chats all the same.
+            let known = places.projects.iter().any(|project| is_asked(&project.id));
+            ensure!(known, "there is no project {ids}");
         }
         let server = self.server(host, Why::Look)?;
         let ask = |how: &str, next: &Value, word: Option<&str>, has_names: bool| {
@@ -452,7 +458,7 @@ impl Shared {
                 let id = thread["id"].as_str().unwrap_or("");
                 let of = places.find(&about.cwd, None).0.map(|project| &project.id);
                 let is_new = threads.iter().all(|known| known["id"] != id);
-                if is_new && (project.is_none() || project.as_ref() == of) && is_wanted(&about) {
+                if is_new && of.map_or(project.is_none(), |id| is_asked(id)) && is_wanted(&about) {
                     threads.push(self.listed(&places, id, about));
                 }
             }

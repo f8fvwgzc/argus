@@ -45,7 +45,7 @@ use crate::api::models::{
 use crate::log::{debug, info};
 use crate::state::AppState;
 use crate::theme::{self, Palette};
-use crate::ui::cache::{empty_row, mixed_text, note, read_only_table};
+use crate::ui::cache::{empty_row, note, read_only_table};
 use crate::ui::drawer::{self, api_message, task_title};
 use crate::ui::icons;
 use crate::ui::overlay::Notice;
@@ -56,7 +56,7 @@ use crate::ui::widgets::{self, UNKNOWN, counted, js_round, n, nn, pct, rate, to_
 /// Height of a row of the three tables: two lines.
 const TWO_LINES: Pixels = px(46.);
 /// What the page has over and under the sessions table: the header, the numbers, the card's head.
-const AROUND_TABLE: f32 = 356.;
+const AROUND_TABLE: f32 = 304.;
 /// What each of the two columns of text under the cards needs.
 const TEXT_LEAST: f32 = 482.;
 /// Widest line of the texts at the end of the page: about 110 characters.
@@ -86,20 +86,11 @@ pub const BACKGROUND_NOTE: &str = "Approval reviews, reviews, titles, recaps, me
 pub const NO_BACKGROUND: &str = "No background request yet.";
 /// Title of the before/after card.
 pub const MODES_TITLE: &str = "Before and after";
-/// Its note; the `true` part is monospace.
-const MODES_NOTE: [(&str, bool); 3] = [
-    (
-        "Averages per session, over every stored session. Sessions of an ",
-        false,
-    ),
-    ("argus ab", true),
-    (
-        " run are counted apart; runs recorded before Argus tagged them cannot be told apart and count as through \
-         the proxy. Importing past sessions reads token counts from the agent's session files to get a baseline. No \
-         conversation text is stored.",
-        false,
-    ),
-];
+/// What its numbers are, behind its name.
+const MODES_NOTE: &str = "Averages per session, over every stored session. Sessions of an argus ab run are counted \
+                          apart; runs recorded before Argus tagged them cannot be told apart and count as through the \
+                          proxy. Importing past sessions reads token counts from the agent's session files to get a \
+                          baseline. No conversation text is stored.";
 /// The before/after table without rows.
 pub const NO_MODES: &str = "Nothing measured yet.";
 /// The import button.
@@ -1090,8 +1081,12 @@ impl SessionsView {
             .disabled(self.importing)
             .on_click(cx.listener(|this, _, window, cx| this.import(window, cx)));
         widgets::pane(p)
-            .child(widgets::section_header(MODES_TITLE, Some(import.into_any_element()), p))
-            .child(note(mixed_text(MODES_NOTE, &theme::mono(cx)), p))
+            .child(widgets::explained_header(
+                MODES_TITLE,
+                MODES_NOTE,
+                Some(import.into_any_element()),
+                p,
+            ))
             .child(sheet::table_box("modes-all", &self.modes, TWO_LINES, cx))
             .into_any_element()
     }

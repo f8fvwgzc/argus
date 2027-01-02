@@ -1,5 +1,5 @@
 {
- "repo": "/Users/dev/src/payments-api",
+ "repo": "/Users/dev/src/payments/payments-api",
  "kept": 20,
  "profiles": [
   {
@@ -20,7 +20,7 @@
    "notes": [
     "The profile does not say when it was recorded; the time its file was last written is taken."
    ],
-   "repo": "/Users/dev/src/payments-api"
+   "repo": "/Users/dev/src/payments/payments-api"
   }
  ]
 }

@@ -39,14 +39,7 @@ pub fn sheet(id: &'static str, parts: impl IntoIterator<Item = AnyElement>) -> A
         .id(id)
         .size_full()
         .overflow_y_scrollbar()
-        .child(
-            v_flex()
-                .w_full()
-                .px(theme::XXL)
-                .pb(theme::XXL)
-                .gap(theme::LG)
-                .children(parts),
-        )
+        .child(v_flex().w_full().p(theme::XXL).gap(theme::LG).children(parts))
         .into_any_element()
 }
 

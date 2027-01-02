@@ -17,6 +17,9 @@ pub struct Ask<'a> {
     pub work: Work,
     /// Ids. An empty project matches no rule that names one.
     pub project: &'a str,
+    /// The project of the repository the work is in when that is another one: a rule for it
+    /// counts as well, and before one for `project`. Else empty.
+    pub repository: &'a str,
     pub contexts: &'a [String],
     /// The column of the issue.
     pub status: Option<&'a str>,
@@ -109,19 +112,22 @@ fn missing(saved: &Saved, state: &dyn Fn(ProviderId) -> State, work: Work, pick:
     }
 }
 
-/// How exactly a rule describes the work; `None` when it does not match.
-fn weight(rule: &Rule, ask: &Ask) -> Option<u8> {
+/// How exactly a rule describes the work, and whether it names the repository the work is in and
+/// not only the project around it; `None` when it does not match.
+fn weight(rule: &Rule, ask: &Ask) -> Option<(u8, bool)> {
+    let inner = rule.project.as_deref().is_some_and(|p| p == ask.repository);
     let conditions = [
         (8, rule.context.as_ref().map(|c| ask.contexts.contains(c))),
-        (4, rule.project.as_ref().map(|p| p == ask.project)),
+        (4, rule.project.as_ref().map(|p| inner || p == ask.project)),
         (2, rule.status.as_deref().map(|s| ask.status == Some(s))),
         (1, rule.work.map(|w| w == ask.work)),
     ];
-    conditions.into_iter().try_fold(0, |sum, (worth, holds)| match holds {
+    let sum = conditions.into_iter().try_fold(0, |sum, (worth, holds)| match holds {
         None => Some(sum),
         Some(true) => Some(sum + worth),
         Some(false) => None,
-    })
+    });
+    Some((sum?, inner))
 }
 
 /// A rule in words: "plans in repo-a with Decision, status todo".
@@ -218,7 +224,7 @@ fn waits_for_a_cli(work: Work, pick: &Use) -> bool {
 
 /// What the user decided for this work, in the order it counts.
 fn by_the_user<'a>(ask: &Ask, saved: &'a Saved) -> Vec<(&'a Use, Reason)> {
-    let mut rules: Vec<(u8, &Rule)> = saved
+    let mut rules: Vec<((u8, bool), &Rule)> = saved
         .rules
         .iter()
         .filter_map(|rule| Some((weight(rule, ask)?, rule)))

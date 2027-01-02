@@ -21,9 +21,9 @@ use serde_json::Value;
 use super::{fixtures, selftest};
 use crate::api::models::from_value;
 use crate::api::projects::{
-    CodexSession, CommitsResponse, Project, ProjectAnswer, ProjectDetail, ProjectRemoved, ProjectsResponse, Service,
-    SessionsResponse, Worktree, commits_path, make_project_body, project_change_path, project_path, projects_path,
-    rename_body, services_body, sessions_path,
+    CodexSession, CommitsResponse, FolderLook, Project, ProjectAnswer, ProjectDetail, ProjectRemoved, ProjectsResponse,
+    Service, SessionsResponse, Worktree, commits_path, folder_body, look_path, make_project_body, project_change_path,
+    project_path, projects_path, rename_body, services_body, sessions_path,
 };
 use crate::api::{ApiError, Client, encode_component, schema};
 use crate::log::{debug, info};
@@ -104,6 +104,23 @@ pub fn delete(client: &Client, path: &str) -> Result<Value, ApiError> {
 /// [`AppState::refresh`] asks for the list again.
 pub fn make_project(client: &Client, root: &str, name: Option<&str>) -> Result<Project, ApiError> {
     let answer: ProjectAnswer = post(client, &projects_path(), &make_project_body(root, name))?;
+    Ok(answer.project)
+}
+
+/// What the folder `root` would be as a project.
+pub fn look_at(client: &Client, root: &str) -> Result<FolderLook, ApiError> {
+    let path = look_path(root);
+    let bytes = match fixtures::enabled() {
+        true => fixtures::get_bytes(&path),
+        false => client.get_bytes(&path),
+    };
+    let value: Value = serde_json::from_slice(&bytes?).unwrap_or_default();
+    Ok(from_value(&value))
+}
+
+/// Gives a project another folder; its name, its issues and its chats stay with it.
+pub fn move_project(client: &Client, id: &str, root: &str) -> Result<Project, ApiError> {
+    let answer: ProjectAnswer = post(client, &project_change_path(id), &folder_body(root))?;
     Ok(answer.project)
 }
 
@@ -403,8 +420,11 @@ impl ProjectData {
         self.sync_all(cx);
         let (id, summary) = {
             let state = self.state.read(cx);
-            // A project that is not listed any more counts as none, as everywhere else.
-            (state.chosen_project().cloned(), state.current_project().cloned())
+            // The repository on the pages of git, else what the sidebar has chosen. A project that
+            // is not listed any more counts as none, as everywhere else.
+            let asked = state.asked_project().cloned();
+            let id = asked.as_ref().map(|project| project.id.clone().into());
+            (id.or_else(|| state.chosen_project().cloned()), asked)
         };
         if id != self.project_id {
             self.project_id = id;

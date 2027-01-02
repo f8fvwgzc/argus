@@ -574,6 +574,11 @@ impl TeamLink {
 }
 
 impl WorkspaceRow {
+    /// This person may pass on its link and its code.
+    pub fn can_invite(&self) -> bool {
+        self.role == ADMIN && !self.removed && !self.closed
+    }
+
     /// The repository a project of this computer stands for.
     pub fn repo_of(&self, project: &str) -> Option<&RepoRow> {
         let is = |repo: &&RepoRow| repo.project_id.as_deref() == Some(project);

@@ -216,10 +216,16 @@ pub struct Folder {
 }
 
 /// The repositories of this computer, those that can be chosen first. A repository is in one
-/// workspace only, and a folder without git has no branches to share.
+/// workspace only, and a folder without git has no branches to share. A folder whose repositories
+/// are listed is left out.
 pub fn folders(projects: &[&Project], rows: &[WorkspaceRow]) -> Vec<Folder> {
+    let stands_for_others = |project: &Project| {
+        let mut others = projects.iter().filter(|one| one.id != project.id);
+        !project.is_repository() && others.any(|one| one.is_repository() && project.holds.contains(&one.id))
+    };
     let mut folders: Vec<Folder> = projects
         .iter()
+        .filter(|project| !stands_for_others(project))
         .map(|project| {
             let taken = rows
                 .iter()
@@ -446,5 +452,18 @@ mod tests {
                 ("gone", "its folder is not there", true),
             ]
         );
+    }
+
+    #[test]
+    fn a_folder_is_left_out_where_its_repositories_are_listed() {
+        let all = crate::scope::tests::projects();
+        let listed = |ids: &[&str]| -> Vec<String> {
+            let projects: Vec<&Project> = all.iter().filter(|one| ids.contains(&one.id.as_str())).collect();
+            let folders = folders(&projects, &[]);
+            folders.iter().map(|folder| folder.project.to_string()).collect()
+        };
+        assert_eq!(listed(&["work", "api", "web"]), ["api", "web"]);
+        // Alone it says why it cannot be chosen.
+        assert_eq!(listed(&["work"]), ["work"]);
     }
 }

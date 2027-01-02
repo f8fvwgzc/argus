@@ -102,17 +102,32 @@ fn work_takes_the_only_repository_in_the_folder() {
             moved["number"],
             moved["branch"],
             moved["service"],
-            moved["contexts"]
+            moved["contexts"],
+            moved["repository"]
         ]),
-        json!(["p3", 1, "argus/1-sort", "", [context["id"]]])
+        json!(["p2", 1, "argus/1-sort", "shop", [context["id"]], "p3"])
     );
-    // The whole project went: the other issue, and the context.
-    assert_eq!(b.read(&second)["project_id"], "p3");
-    let there = b.get("board?project=p3");
-    assert_eq!(there["issues"].as_array().unwrap().len(), 2);
-    assert_eq!(there["contexts"][0]["id"], context["id"]);
-    let next = b.post("board/issues", json!({ "project_id": "p3", "title": "Next" }));
-    assert_eq!(next["number"], 3);
+    // The branch is in that repository, and the board of the project has everything still.
+    let made = PathBuf::from(moved["worktree"].as_str().unwrap());
+    let common = git(&made, &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    assert_eq!(
+        Path::new(common.trim()).canonicalize().unwrap(),
+        root.join(".git").canonicalize().unwrap()
+    );
+    let after = place(&b, &first);
+    assert_eq!(json!([after["state"], after["root"]]), json!(["ready", root]));
+    assert_eq!(b.read(&second)["repository"], "");
+    let board = b.get("board?project=p2");
+    let status = |id: &str| {
+        let mut issues = board["issues"].as_array().unwrap().iter();
+        issues.find(|i| i["id"] == id).unwrap()["status"].clone()
+    };
+    assert_eq!(
+        json!([status(&first), status(&second)]),
+        json!(["in_progress", "backlog"])
+    );
+    assert_eq!(board["contexts"][0]["id"], context["id"]);
+    assert!(b.get("board?project=p3")["issues"].as_array().unwrap().is_empty());
 }
 
 #[test]
@@ -143,32 +158,28 @@ fn of_several_repositories_a_person_chooses_for_one_issue() {
 
     let web = json!({ "do": "use", "root": notes(&b).join("web") });
     let done = b.post(&format!("board/issues/{first}/place"), web);
-    assert_eq!(done["text"], "This issue is in web now.");
+    assert_eq!(done["text"], "The work on this issue is in web now.");
     let moved = b.read(&first);
     assert_eq!(
-        (moved["project_id"].as_str(), moved["number"].as_i64()),
-        (Some("p4"), Some(2))
+        json!([
+            moved["project_id"],
+            moved["repository"],
+            moved["number"],
+            moved["contexts"]
+        ]),
+        json!(["p2", "p4", 1, [context["id"]]])
     );
-    assert!(moved["position"].as_f64() > there["position"].as_f64());
-    // The other issue stays, with its context; the first has a copy.
-    let stayed = b.read(&second);
-    assert_eq!(
-        json!([stayed["project_id"], stayed["contexts"]]),
-        json!(["p2", [context["id"]]])
-    );
-    let copy = &b.get("board?project=p4")["contexts"][0];
-    assert_ne!(copy["id"], context["id"]);
-    assert_eq!(
-        json!([copy["id"], copy["title"]]),
-        json!([moved["contexts"][0], "Rules"])
-    );
-
-    // A second issue with the same context finds the copy there.
-    let third = issue(&b, "Third", json!({ "contexts": [context["id"]] }));
-    let web = json!({ "do": "use", "root": notes(&b).join("web") });
-    b.post(&format!("board/issues/{third}/place"), web);
-    assert_eq!(b.read(&third)["contexts"], json!([copy["id"]]));
-    assert_eq!(b.get("board?project=p4")["contexts"].as_array().unwrap().len(), 1);
+    assert_eq!(place(&b, &first)["state"], "ready");
+    // It is for this issue alone, and nothing goes to the board of the repository.
+    assert_eq!(b.read(&second)["repository"], "");
+    let board = b.get("board?project=p4");
+    assert_eq!(board["issues"].as_array().unwrap().len(), 1);
+    assert_eq!(board["issues"][0]["id"], there["id"]);
+    assert!(board["contexts"].as_array().unwrap().is_empty());
+    // Another one can be chosen as long as there is no branch.
+    let api = json!({ "do": "use", "root": notes(&b).join("api") });
+    b.post(&format!("board/issues/{first}/place"), api);
+    assert_eq!(b.read(&first)["repository"], "p3");
 
     // A folder that is none of them is for this issue only as well.
     let root = b.host.dir.join("elsewhere/site");
@@ -187,7 +198,125 @@ fn of_several_repositories_a_person_chooses_for_one_issue() {
     assert_eq!(place(&b, &second)["takes"], "api");
     b.run(&second, json!({ "mode": "work" }));
     b.ended(&second);
-    assert_eq!(b.read(&second)["project_id"], "p3");
+    let worked = b.read(&second);
+    assert_eq!(json!([worked["project_id"], worked["repository"]]), json!(["p2", "p3"]));
+
+    // The folder of its repository has another name: its page offers the ones in the folder of
+    // the project, and the work goes on in the one it was begun in.
+    b.host.projects.lock().unwrap().retain(|p| p.id != "p3");
+    std::fs::rename(notes(&b).join("api"), notes(&b).join("server")).unwrap();
+    listed(&b, "p6", &notes(&b).join("server"));
+    let gone = place(&b, &second);
+    let names: Vec<&str> = gone["inside"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        (json!([gone["state"], gone["alone"]]), names),
+        (json!(["gone", true]), vec!["server", "web"])
+    );
+    let why = b.refused("POST", &format!("board/issues/{second}/run"), json!({ "mode": "plan" }));
+    assert!(why.contains("choose on its page where it is now"), "{why}");
+    let web = json!({ "do": "use", "root": notes(&b).join("web") });
+    let why = b.refused("POST", &format!("board/issues/{second}/place"), web);
+    assert!(why.contains("began in another repository than"), "{why}");
+    assert_eq!(b.read(&second)["repository"], "p3");
+    let api = json!({ "do": "use", "root": notes(&b).join("server") });
+    b.post(&format!("board/issues/{second}/place"), api.clone());
+    let again = b.read(&second);
+    git(Path::new(again["worktree"].as_str().unwrap()), &["status", "--short"]);
+    assert_eq!(
+        json!([again["repository"], again["worktree"]]),
+        json!(["p6", worked["worktree"]])
+    );
+    let why = b.refused("POST", &format!("board/issues/{second}/place"), api);
+    assert!(why.contains("has a branch and a worktree already"), "{why}");
+}
+
+/// What was chosen last counts: the repository of a part, a repository, or one elsewhere.
+#[test]
+fn an_issue_is_worked_on_where_it_was_said_last() {
+    let b = Bench::new();
+    for (name, id) in [("api", "p3"), ("web", "p4")] {
+        let root = notes(&b).join(name);
+        repository(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        listed(&b, id, &root);
+    }
+    let id = issue(&b, "Sort", json!({}));
+    let (path, at) = (format!("board/issues/{id}"), format!("board/issues/{id}/place"));
+    let now = |what: &str| {
+        let issue = b.read(&id);
+        assert_eq!(
+            format!(
+                "{} {} {}",
+                issue["project_id"].as_str().unwrap(),
+                issue["repository"].as_str().unwrap(),
+                issue["service"].as_str().unwrap()
+            ),
+            what
+        );
+    };
+    let choose = |root: PathBuf| b.post(&at, json!({ "do": "use", "root": root }));
+    choose(notes(&b).join("api"));
+    now("p2 p3 ");
+    b.post(&path, json!({ "service": "web/src" }));
+    now("p2  web/src");
+    assert_eq!(place(&b, &id)["takes"], "web");
+    // The same part again changes nothing.
+    choose(notes(&b).join("web"));
+    b.post(&path, json!({ "service": "web/src" }));
+    now("p2 p4 web/src");
+    // Another repository: it is not about the part any more.
+    choose(notes(&b).join("api"));
+    now("p2 p3 ");
+
+    // One that is no part of the folder: the issue goes alone, and its work with it.
+    let other = issue(&b, "Count", json!({}));
+    let site = b.host.dir.join("elsewhere/site");
+    repository(&site);
+    listed(&b, "p5", &site);
+    assert_eq!(place(&b, &id)["alone"], true);
+    choose(site.clone());
+    now("p5  ");
+    assert_eq!(b.read(&other)["project_id"], "p2");
+    b.run(&id, json!({ "mode": "work" }));
+    b.ended(&id);
+    let worktree = b.read(&id)["worktree"].as_str().unwrap().to_string();
+    assert!(Path::new(&worktree).is_dir());
+    git(
+        &site,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/heads/{}", b.read(&id)["branch"].as_str().unwrap()),
+        ],
+    );
+}
+
+/// One repository in the folder: an issue that has it goes alone as well when it is given another
+/// one elsewhere. The others stay, and so does the project.
+#[test]
+fn an_issue_with_a_repository_leaves_the_others_of_its_project_behind() {
+    let b = Bench::new();
+    let only = notes(&b).join("api");
+    repository(&only);
+    listed(&b, "p3", &only);
+    let (first, second) = (issue(&b, "Sort", json!({})), issue(&b, "Count", json!({})));
+    let at = |id: &str| format!("board/issues/{id}/place");
+    b.post(&at(&first), json!({ "do": "use", "root": only }));
+    assert_eq!(place(&b, &first)["alone"], true);
+    assert_eq!(place(&b, &second)["alone"], false);
+    let site = b.host.dir.join("elsewhere/site");
+    repository(&site);
+    listed(&b, "p5", &site);
+    let done = b.post(&at(&first), json!({ "do": "use", "root": site }));
+    assert_eq!(done["text"], "This issue is in site now.");
+    let moved = b.read(&first);
+    assert_eq!(json!([moved["project_id"], moved["repository"]]), json!(["p5", ""]));
+    assert_eq!(b.read(&second)["project_id"], "p2");
 }
 
 #[test]
@@ -258,6 +387,35 @@ fn work_goes_on_when_the_folder_of_the_repository_has_another_name() {
     assert_eq!(moved["project_id"], "p4");
     assert_eq!(moved["worktree"], worktree.to_str().unwrap());
     git(&worktree, &["status", "--short"]);
+}
+
+/// An issue that was written in a chat in the home folder: the repository that is chosen for it is
+/// no part of a project over that folder, and its board is the one that is looked at then.
+#[test]
+fn from_the_home_folder_an_issue_goes_to_the_project_of_its_repository() {
+    let b = Bench::new();
+    let home = b.host.dir.join("home");
+    let shop = home.join("src/shop");
+    repository(&shop);
+    b.host.projects.lock().unwrap().push(ProjectInfo {
+        id: "p5".into(),
+        name: "home".into(),
+        root: home.clone(),
+        git: false,
+        default_branch: None,
+        worktrees: Vec::new(),
+    });
+    listed(&b, "p6", &shop);
+    let id = issue(&b, "Charge the saved card", json!({ "project_id": "p5" }));
+    assert_eq!(place(&b, &id)["state"], "folder");
+    let done = b.post(
+        &format!("board/issues/{id}/place"),
+        json!({ "do": "use", "root": shop }),
+    );
+    assert_eq!(done["text"], "This issue is in shop now.");
+    let now = b.read(&id);
+    assert_eq!(json!([now["project_id"], now["repository"]]), json!(["p6", ""]));
+    assert_eq!(b.get("board?project=p6")["issues"].as_array().unwrap().len(), 1);
 }
 
 #[test]

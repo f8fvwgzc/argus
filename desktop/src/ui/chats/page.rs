@@ -701,8 +701,7 @@ impl ChatPage {
             };
         }
         if self.chat.read(cx).is_empty() {
-            let text = "What you write goes to Codex, which works in the folder of this chat.";
-            return parts::empty_card(icons::message(), "Nothing was said yet", text, None, p);
+            return parts::empty_card(icons::message(), "Nothing was said yet", "", None, p);
         }
         self.chat.clone().into_any_element()
     }

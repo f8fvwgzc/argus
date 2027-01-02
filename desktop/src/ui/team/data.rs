@@ -9,7 +9,7 @@
 //! | the page without a workspace shows | `GET team` | second |
 //! | either of the two | the other workspaces where something waits for this person: that agents of members ask to work here stands only there | 5 seconds, and at once when another number waits |
 //! | Settings > Team link shows | `GET team` | 2 seconds |
-//! | an issue shows and the link is on | `GET team` | 10 seconds |
+//! | a project or an issue shows and the link is on | `GET team` | 10 seconds |
 //! | anything else | nothing | |
 //!
 //! Elsewhere the numbers of `GET status` have to do (the dot of the rail, the menu-bar panel): the
@@ -36,6 +36,7 @@ use serde_json::Value;
 
 use super::words;
 use super::{calls, core_words};
+use crate::api::projects::Project;
 use crate::api::team::{
     CHANNEL_LIMIT, Channel, JoinRequest, LinkPatch, Opened, Post, TeamLink, TeamStatus, Workspace, WorkspaceRow,
 };
@@ -56,11 +57,11 @@ const SOON: Duration = Duration::from_secs(2);
 /// waits.
 const OTHERS_EVERY: usize = 5;
 
-/// How often the engine is asked: in Workspaces, on the page of the link in Settings, on the page
-/// of an issue (which says when a teammate changes the same files), else not. `issue`: with a
-/// link that is on ([`link_is_on`]).
-fn every(workspaces: bool, settings: bool, issue: bool) -> Option<Duration> {
-    match (workspaces, settings, issue) {
+/// How often the engine is asked: in Workspaces, on the page of the link in Settings, beside a
+/// project (whose head invites people to its workspace) and an issue (which says when a teammate
+/// changes the same files), else not. `beside`: with a link that is on ([`link_is_on`]).
+fn every(workspaces: bool, settings: bool, beside: bool) -> Option<Duration> {
+    match (workspaces, settings, beside) {
         (true, _, _) => Some(Duration::from_secs(1)),
         (false, true, _) => Some(SOON),
         (false, false, true) => Some(Duration::from_secs(10)),
@@ -72,6 +73,27 @@ fn every(workspaces: bool, settings: bool, issue: bool) -> Option<Duration> {
 /// team makes nothing new. Whether there is a workspace the status does not say.
 fn link_is_on(status: Option<&TeamStatus>) -> bool {
     status.is_some_and(|team| team.on)
+}
+
+/// Where the page of a workspace is led ([`TeamData::lead`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Way {
+    /// To the workspace of the chosen project.
+    To(String),
+    /// To the page that says what a workspace is.
+    Start,
+    Stay,
+}
+
+/// `tab`: the tab of the chosen project shows; `start`: the page without a workspace, which gives
+/// way. `of_project`: the workspace of that project.
+fn way(tab: bool, start: bool, of_project: Option<String>) -> Way {
+    match (tab, of_project) {
+        (true, Some(id)) => Way::To(id),
+        (true, None) => Way::Start,
+        (false, Some(id)) if start => Way::To(id),
+        (false, _) => Way::Stay,
+    }
 }
 
 /// The number of the last thing that counts as read while the reader is at the foot of the
@@ -450,6 +472,12 @@ impl TeamData {
         self.link.as_ref()?.workspace_of(project)
     }
 
+    /// The row of the workspace that a project has, or one of the repositories in its folder.
+    pub fn row_for(&self, project: &Project) -> Option<&WorkspaceRow> {
+        let held = project.holds.iter().filter(|id| **id != project.id);
+        std::iter::once(&project.id).chain(held).find_map(|id| self.row_of(id))
+    }
+
     /// The row of the workspace that is shown. `None` on the page without one, and while the
     /// place names one that is not listed (yet: it was just made, or not any more: it was left).
     pub fn shown_row(&self, cx: &App) -> Option<&WorkspaceRow> {
@@ -547,10 +575,11 @@ impl TeamData {
     /// Asks while something of the team is on the screen, and stops when nothing is. Another
     /// workspace, or another part of it, is asked for at once.
     fn follow(&mut self, cx: &mut Context<Self>) {
+        self.lead(false, cx);
         let state = self.state.read(cx);
         let team = state.status.as_ref().and_then(|status| status.team.as_ref());
-        let issue = state.shows_issue().is_some() && link_is_on(team);
-        let wanted = every(state.shows_workspaces(), state.shows_team_link(), issue);
+        let beside = (state.shows_project() || state.shows_issue().is_some()) && link_is_on(team);
+        let wanted = every(state.shows_workspaces(), state.shows_team_link(), beside);
         let shown = self.shown(cx);
         if wanted == self.every && shown == self.asked {
             return;
@@ -587,20 +616,25 @@ impl TeamData {
         self.state.update(cx, |state, cx| state.settle_workspace(&id, cx));
     }
 
-    /// The window opened on the page without a workspace, for a project whose team was shown last
-    /// by 0.8.0, and nobody knew the workspaces yet. The list that came now names one for that
-    /// project: it shows.
-    fn lead(&mut self, cx: &mut Context<Self>) {
-        let id = {
+    /// The tab Team of a project shows the workspace of that project, or says that it has none:
+    /// also when another project is chosen while the tab shows. `first`: the engine just answered
+    /// for the first time; then the page without a workspace gives way to the project's one too.
+    fn lead(&mut self, first: bool, cx: &mut Context<Self>) {
+        let way = {
             let state = self.state.read(cx);
-            if !(state.shows_workspaces() && state.place.workspace_start) {
+            // Nothing is known before the first answer.
+            if self.link.is_none() || !state.shows_workspaces() {
                 return;
             }
-            let row = state.chosen_project().and_then(|project| self.row_of(project));
-            let Some(row) = row else { return };
-            row.id.clone()
+            let row = state.current_project().and_then(|project| self.row_for(project));
+            let id = row.map(|row| row.id.clone());
+            way(state.place.is_team(), first && state.place.workspace_start, id)
         };
-        self.state.update(cx, |state, cx| state.settle_workspace(&id, cx));
+        self.state.update(cx, |state, cx| match way {
+            Way::To(id) => state.settle_workspace(&id, cx),
+            Way::Start => state.settle_no_workspace(cx),
+            Way::Stay => {}
+        });
     }
 
     /// Asks now, and from now on as often as [`every`] says.
@@ -689,9 +723,7 @@ impl TeamData {
         for found in round.workspace.into_iter().chain(round.others) {
             changed |= self.held.entry(found.id.clone()).or_default().take(found);
         }
-        if first {
-            self.lead(cx);
-        }
+        self.lead(first, cx);
         self.settle(cx);
         self.read_at_the_foot(cx);
         changed |= self.note_joining();
@@ -1089,12 +1121,12 @@ mod tests {
         assert_eq!(every(true, false, false), Some(Duration::from_secs(1)));
         assert_eq!(every(true, true, true), Some(Duration::from_secs(1)));
         assert_eq!(every(false, true, true), Some(Duration::from_secs(2)));
-        // Nothing beside a project: the first `GET team` makes the engine write its device key.
+        // Nothing while the link is off: the first `GET team` makes the engine write its device key.
         assert_eq!(every(false, false, false), None);
     }
 
     #[test]
-    fn the_page_of_an_issue_learns_of_the_workspace_without_a_visit_to_workspaces() {
+    fn a_project_and_an_issue_learn_of_the_workspace_without_a_visit_to_workspaces() {
         assert_eq!(every(false, false, true), Some(Duration::from_secs(10)));
         let team = |on: bool| TeamStatus {
             on,
@@ -1104,6 +1136,20 @@ mod tests {
         // Without the link nobody changes anything there, and the engine is left alone.
         assert!(!link_is_on(Some(&team(false))));
         assert!(!link_is_on(None), "an engine before 0.8.0");
+    }
+
+    #[test]
+    fn the_tab_of_a_project_shows_its_own_workspace_or_none() {
+        let id = |id: &str| Some(id.to_string());
+        // Whatever was shown before: the one of this project, also right after another was chosen.
+        assert_eq!(way(true, false, id("w_1")), Way::To("w_1".into()));
+        assert_eq!(way(true, true, id("w_1")), Way::To("w_1".into()));
+        assert_eq!(way(true, false, None), Way::Start);
+        // Team in the rail stays where the user left it; its page without a workspace gives way
+        // once, with the first answer.
+        assert_eq!(way(false, false, id("w_1")), Way::Stay);
+        assert_eq!(way(false, true, id("w_1")), Way::To("w_1".into()));
+        assert_eq!(way(false, true, None), Way::Stay);
     }
 
     #[test]

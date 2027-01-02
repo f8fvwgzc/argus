@@ -60,22 +60,23 @@ pub const ROUTER_OPTIONS: [(&str, &str); 3] = [
     ("low-only", "low only (a change in one file)"),
     ("low-and-medium", "low and medium (one service)"),
 ];
-/// The dim help under the router select, verbatim.
+/// What the router may do, behind its label.
 pub const ROUTER_HELP: &str = "Never raises the effort. Decided on a conversation's first request (only when Argus \
                                sees it from its start) and kept for all of it, the request for a compaction's summary \
                                included. Held-out and background sessions are never changed.";
 /// Labels of the four switches, verbatim.
 pub const INJECT_LABEL: &str = "Add graph context after a message about the code";
 pub const ENHANCE_LABEL: &str = "Rewrite each request you type with the prompt templates";
-/// The dim line under the enhancer's switch, verbatim.
+/// What the enhancer does, behind its label.
 pub const ENHANCE_HELP: &str = "Each new request you type goes, word for word, into the template of its kind; one of a \
                                  single line loses words such as please and thanks first. Off, it is sent as you typed \
                                  it, and messages already sent keep their text, so the cache is not broken.";
-pub const SHORTEN_LABEL: &str = "Apply the rules to tool output (each rule's own switch is on the Rules page)";
-pub const AUTO_INDEX_LABEL: &str = "Index a git repository the first time the agent works in it";
+pub const SHORTEN_LABEL: &str = "Apply the rules to tool output";
+pub const AUTO_INDEX_LABEL: &str = "Index a repository on first use";
 /// Label of the budget row, verbatim.
-pub const BUDGET_LABEL: &str =
-    "Tokens of graph context in one request at most (every pack is re-sent on every later request):";
+pub const BUDGET_LABEL: &str = "Tokens of graph context in one request";
+/// What the number costs.
+const BUDGET_HELP: &str = "What was added is sent again with every later request of the conversation.";
 /// The row of the compaction limit, and what a compaction is. The daemon's sentence follows.
 const LIMIT_LABEL: &str = "Codex compacts at";
 const LIMIT_HELP: &str = "At this length Codex goes on from a summary of the conversation.";
@@ -205,10 +206,10 @@ pub fn limit_patch(tokens: i64) -> SettingsPatch {
     }
 }
 
-/// What a compaction is, and the limit that counts now in the daemon's words.
-pub fn limit_hint(compaction: Option<&Compaction>) -> String {
-    let now = compaction.map(|c| c.text.replace('`', "")).unwrap_or_default();
-    format!("{LIMIT_HELP} {now}").trim_end().to_string()
+/// The limit that counts now, in the daemon's words; `None` before it has said so.
+pub fn limit_hint(compaction: Option<&Compaction>) -> Option<String> {
+    let now = compaction.map(|c| c.text.replace('`', ""))?;
+    Some(now.trim().to_string()).filter(|now| !now.is_empty())
 }
 
 /// The two lines the page shows in "Connect Codex", for a daemon at `base`.
@@ -1468,11 +1469,7 @@ impl SettingsView {
         let login_busy = matches!(self.busy, Some(Busy::Install | Busy::Uninstall));
         body.push(setting_row(
             "Start Argus when you log in",
-            Some(
-                "A LaunchAgent starts the proxy at login and starts it again if it stops. Off: the proxy runs only \
-                 when you start it."
-                    .into(),
-            ),
+            None,
             Switch::new("proxy-login-item")
                 .checked(installed)
                 .disabled(d.is_none() || any_busy || login_busy)
@@ -1758,9 +1755,7 @@ impl SettingsView {
                 ("Add this to ".into(), false),
                 ("~/.codex/config.toml".into(), true),
                 (
-                    ". One line: model requests go through this proxy, your ChatGPT or API-key login stays as it is, \
-                     and the CLI and the desktop app both read this file. Remove the line to stop."
-                        .into(),
+                    ". Your ChatGPT or API-key login stays as it is. Remove the line to stop.".into(),
                     false,
                 ),
             ],
@@ -1835,7 +1830,7 @@ impl SettingsView {
         let limit = settings.compact_limit.map(|limit| {
             let hint = limit_hint(self.status.as_ref().and_then(|s| s.compaction.as_ref()));
             let select = self.limit_select(Pending::shown(&self.limit, limit), cx);
-            setting_row(LIMIT_LABEL, Some(hint.into()), select, &p)
+            explained_row(LIMIT_LABEL, LIMIT_HELP, hint.map(Into::into), select, &p)
         });
         let tests = Button::new("settings-tests")
             .label("Open Savings")
@@ -1850,23 +1845,22 @@ impl SettingsView {
             .on_click(cx.listener(|this, ix: &usize, window, cx| this.choose(&ROUTER, *ix, window, cx)));
         let mut body = vec![
             setting_row(INJECT_LABEL, None, inject, &p),
-            setting_row(ENHANCE_LABEL, Some(ENHANCE_HELP.into()), enhance, &p),
+            explained_row(ENHANCE_LABEL, ENHANCE_HELP, None, enhance, &p),
             setting_row(SHORTEN_LABEL, None, shorten, &p),
             setting_row(AUTO_INDEX_LABEL, None, auto, &p),
-            setting_row(BUDGET_LABEL, None, budget, &p),
+            explained_row(BUDGET_LABEL, BUDGET_HELP, None, budget, &p),
         ];
         body.extend(limit);
         body.extend([
-            setting_row(TESTS_LABEL, Some(TESTS_HELP.into()), tests, &p),
+            explained_row(TESTS_LABEL, TESTS_HELP, None, tests, &p),
             v_flex()
                 .gap(theme::SM)
-                .child(div().child(ROUTER_LABEL))
+                .child(h_flex().gap(theme::ICON_GAP).child(ROUTER_LABEL).child(parts::about(
+                    "about-router",
+                    ROUTER_HELP,
+                    &p,
+                )))
                 .child(div().pl(px(4.)).child(router_select))
-                .into_any_element(),
-            div()
-                .text_size(theme::LABEL)
-                .text_color(p.dim)
-                .child(ROUTER_HELP)
                 .into_any_element(),
         ]);
         group(None, body, &p)
@@ -1921,13 +1915,11 @@ impl SettingsView {
             None => (DotState::Unknown, "Not checked yet".to_string()),
         };
         let how = match method.as_str() {
-            "download" => Some(
-                "Update now downloads the release, checks its SHA-256, installs it next to the old one and restarts \
-                 the proxy; if the new version does not answer, the old one comes back."
-                    .to_string(),
-            ),
+            "download" => {
+                Some("The proxy restarts. If the new version does not answer, the old one comes back.".to_string())
+            }
             "source" => Some(format!(
-                "Update now checks out the release in {} and runs scripts/install-macos.sh, then restarts the proxy.",
+                "Checks out the release in {} and runs scripts/install-macos.sh. The proxy restarts.",
                 check
                     .as_ref()
                     .and_then(|c| c.source_dir.clone())
@@ -2034,16 +2026,7 @@ impl SettingsView {
             .on_click(|_, _, cx| crate::ui::setup::open(cx));
         group(
             None,
-            vec![setting_row(
-                "Set up Argus",
-                Some(
-                    "Shows the first steps again: install the engine, connect Codex, shorten what commands print, \
-                     connect your AI."
-                        .into(),
-                ),
-                open.into_any_element(),
-                &p,
-            )],
+            vec![setting_row("Set up Argus", None, open.into_any_element(), &p)],
             &p,
         )
     }
@@ -2064,11 +2047,7 @@ impl SettingsView {
                 }
             },
         );
-        group(
-            Some("Look"),
-            vec![setting_row("Colours", Some("System follows macOS.".into()), choice, &p)],
-            &p,
-        )
+        group(Some("Look"), vec![setting_row("Colours", None, choice, &p)], &p)
     }
 
     fn app_group(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2082,9 +2061,9 @@ impl SettingsView {
             )
         };
         let address_hint: SharedString = if from_env {
-            format!("Used from the next start of Argus.app. Now {base}, set by ARGUS_DAEMON, which wins.").into()
+            format!("Now {base}, set by ARGUS_DAEMON, which wins").into()
         } else {
-            format!("Used from the next start of Argus.app. Now {base}.").into()
+            format!("Now {base}. A change counts from the next start.").into()
         };
         let address = h_flex()
             .gap(theme::SM)
@@ -2129,14 +2108,7 @@ impl SettingsView {
                     tool,
                     &p,
                 ),
-                setting_row(
-                    "Clicking the menu-bar icon opens",
-                    Some(
-                        "The panel shows the proxy, today's savings and your projects; the menu lists commands.".into(),
-                    ),
-                    panel_choice,
-                    &p,
-                ),
+                setting_row("Clicking the menu-bar icon opens", None, panel_choice, &p),
             ],
             &p,
         )
@@ -2166,9 +2138,32 @@ pub(crate) fn group(title: Option<&'static str>, body: Vec<AnyElement>, p: &Pale
         .into_any_element()
 }
 
-/// Label (and dim hint) on the left, the control on the right.
+/// Label (and a dim line with what holds now) on the left, the control on the right.
 pub(crate) fn setting_row(
     label: impl Into<SharedString>,
+    hint: Option<SharedString>,
+    control: AnyElement,
+    p: &Palette,
+) -> AnyElement {
+    row(label.into(), None, hint, control, p)
+}
+
+/// [`setting_row`] with [`parts::about`] behind the label, for the few whose label is not enough.
+pub(crate) fn explained_row(
+    label: impl Into<SharedString>,
+    about: &str,
+    hint: Option<SharedString>,
+    control: AnyElement,
+    p: &Palette,
+) -> AnyElement {
+    let label = label.into();
+    let about = parts::about(SharedString::from(format!("about-{label}")), about, p);
+    row(label, Some(about), hint, control, p)
+}
+
+fn row(
+    label: SharedString,
+    about: Option<AnyElement>,
     hint: Option<SharedString>,
     control: AnyElement,
     p: &Palette,
@@ -2182,7 +2177,7 @@ pub(crate) fn setting_row(
                 .flex_1()
                 .min_w_0()
                 .gap(px(2.))
-                .child(div().child(label.into()))
+                .child(h_flex().gap(theme::ICON_GAP).child(label).children(about))
                 .children(hint.map(|h| div().text_size(theme::CAPTION).text_color(p.dim).child(h))),
         )
         .child(div().flex_none().child(control))
@@ -2214,23 +2209,6 @@ fn cli_banner(error: &CliError, p: &Palette) -> AnyElement {
                 .child(error.to_string()),
         )
         .into_any_element()
-}
-
-/// What a page is for, under its title.
-fn page_text(page: SettingsPage) -> &'static str {
-    match page {
-        SettingsPage::Providers => "The models Argus can use, and which one does the work.",
-        SettingsPage::Board => "The statuses of a project's board.",
-        SettingsPage::Team => {
-            "The link from this computer to your teammates' computers. It is off until you turn it on."
-        }
-        SettingsPage::Proxy => "The program between Codex and OpenAI.",
-        SettingsPage::Codex => "Whether Codex's requests and commands go through Argus.",
-        SettingsPage::Review => "The limit of a review, and GitHub.",
-        SettingsPage::Tokens => "What Argus may change in a request to save tokens.",
-        SettingsPage::Appearance => "How Argus looks and opens.",
-        SettingsPage::Updates => "The installed version and the newest one.",
-    }
 }
 
 /// The icon of a page in the sidebar.
@@ -2271,13 +2249,7 @@ impl Render for SettingsView {
             .text_size(theme::BODY)
             // The header every full page has: it moves the window, and leaves room for the
             // window's buttons while the sidebar is hidden.
-            .child(parts::page_header(
-                page.label(),
-                page_text(page),
-                Vec::new(),
-                parts::PAGE_INSET,
-                &p,
-            ))
+            .child(parts::page_header(page.label(), "", Vec::new(), parts::PAGE_INSET, &p))
             .child(
                 div()
                     .id(SharedString::from(format!("settings-scroll-{page:?}")))
@@ -2290,7 +2262,7 @@ impl Render for SettingsView {
                             .w_full()
                             .max_w(theme::READING_WIDTH + parts::PAGE_INSET * 2.)
                             .px(parts::PAGE_INSET)
-                            .pb(theme::XXL)
+                            .py(theme::XXL)
                             .gap(theme::LG)
                             .children(groups),
                     ),
@@ -2406,9 +2378,9 @@ mod tests {
         };
         assert_eq!(
             limit_hint(Some(&compaction)),
-            format!("{LIMIT_HELP} ~/.codex/config.toml says 120,000 tokens, and that wins.")
+            Some("~/.codex/config.toml says 120,000 tokens, and that wins.".to_string())
         );
-        assert_eq!(limit_hint(None), LIMIT_HELP);
+        assert_eq!(limit_hint(None), None);
         // Codex took the limit over: the page draws the new sentence.
         let status = |state: &str| {
             let compaction = Compaction {

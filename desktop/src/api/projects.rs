@@ -85,8 +85,15 @@ wire! {
         /// The services of a monorepo: folders inside the root. Empty: a plain project, and
         /// every project of an engine before 0.6.0.
         pub services: Vec<Service>,
-        /// The user made it from a folder; only such a project can be removed from Argus.
+        /// The user made it from a folder.
         pub made: bool,
+        /// The user works with it: it is in the list of the sidebar. `false`: Codex worked in its
+        /// folder and nobody opened it in Argus, or it was removed there. Not told by an engine
+        /// before 0.10.5, whose projects are all listed.
+        pub opened: Option<bool>,
+        /// An open project: its own id, then those of the repositories and folders in it that
+        /// Argus knows.
+        pub holds: Vec<String>,
     }
 
     /// A service of a project.
@@ -115,6 +122,29 @@ wire! {
     pub struct ProjectGraph {
         pub files: i64,
         pub symbols: i64,
+    }
+
+    /// `GET projects/look?root=<folder>`: what the folder would be as a project.
+    pub struct FolderLook {
+        pub root: String,
+        pub name: String,
+        /// It is a git repository itself.
+        pub git: bool,
+        /// The folder that was asked for lies in a repository: `root` is the folder of that one.
+        pub around: bool,
+        /// It holds other things than one project, as the home folder does.
+        pub wide: bool,
+        /// The repositories in it.
+        pub inside: Vec<RepositoryInside>,
+        pub services: Vec<Service>,
+        /// The open project that has this folder already.
+        pub opened: Option<String>,
+    }
+
+    /// A repository in a folder: its path in it, and the branch that is checked out.
+    pub struct RepositoryInside {
+        pub name: String,
+        pub on: String,
     }
 
     /// `GET projects/<id>`.
@@ -460,6 +490,17 @@ impl Project {
         ProjectState::parse(&self.state)
     }
 
+    /// The user works with it. An engine before 0.10.5 does not say which ones those are: all.
+    pub fn is_open(&self) -> bool {
+        self.opened != Some(false)
+    }
+
+    /// It is a git repository: it has branches, worktrees and changes. An engine that names no
+    /// kind is one that lists repositories only.
+    pub fn is_repository(&self) -> bool {
+        self.key_kind != "folder"
+    }
+
     /// It has services: a monorepo.
     pub fn has_services(&self) -> bool {
         !self.services.is_empty()
@@ -498,8 +539,20 @@ pub fn services_body(services: Option<&[Service]>) -> Value {
     json!({ "services": services })
 }
 
-/// `projects/<id>`, for the `POST` that changes a project and the `DELETE` that removes one the
-/// user made.
+/// Body of `POST projects/<id>` that gives a project another folder. Its name, its issues and
+/// its chats stay with it.
+pub fn folder_body(root: &str) -> Value {
+    json!({ "root": root })
+}
+
+/// `projects/look?root=<folder>`: what the folder would be as a project. An engine before 0.10.5
+/// has no such endpoint.
+pub fn look_path(root: &str) -> String {
+    format!("projects/look?root={}", encode_component(root))
+}
+
+/// `projects/<id>`, for the `POST` that changes a project and the `DELETE` that takes one out of
+/// the user's list.
 pub fn project_change_path(id: &str) -> String {
     project_path(id, false)
 }

@@ -18,5 +18,6 @@
   "takes": "",
   "set_up": false,
   "branch": "",
-  "from": ""
+  "from": "",
+  "alone": false
 }

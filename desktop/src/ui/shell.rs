@@ -2,29 +2,31 @@
 //! column of the page, and what is read or done (DESIGN.md section 2).
 //!
 //! ```text
-//! ┌───┬────────────────┬──────────────────────┬──────────────────────────────┐
-//! │●●●│  ▯ ‹ ›         │ Chats│Sessions│Live  │ Projects / Sessions          │
-//! │ ▥ │ shop-mono      ├──────────────────────┤ ⌂ Codex  shop-mono  ⑂ main   │
-//! │ ⑂ │ ▥ Board      9 │ shop-mono          ⟳ │ Fix the flaky test           │
-//! │ ▦ │ ▭ Conversat…   │ 128 sessions         │ gpt-5.5 · 12 turns · 1.8M in │
-//! │   │ ⑂ Reviews    1 │ Today ────────────── ├──────────────────────────────┤
-//! │   │ ⌄ Projects     │ Fix the flaky …      │                              │
-//! │ ⌕ │   ▦ All proj…  │ Add a retry          │ the conversation             │
-//! │ ⚙ │   ▢ shop-mono  │ Yesterday ────────── │                              │
-//! │ • │ ● status       │ …                    │                              │
-//! └───┴────────────────┴──────────────────────┴──────────────────────────────┘
-//!  52   224 px (⌘B)      336 px (⌘\ hides)      the rest
+//! ┌────────┬───────────────┬────────────────────────────────────────────────────┐
+//! │  ● ● ● │ ▯ ‹ ›         │ shop / web                          Invite   ···   │
+//! │   ▦    │ Projects      │ Issues 9  Chats  Reviews   Changes  Branches …     │
+//! │Dashbo… │ ▦ All proj… 14├──────────────────────┬─────────────────────────────┤
+//! │   ▥    │ ▢ shop       9│ Chats│Sessions│Live  │ ⌂ Codex   ⑂ main            │
+//! │Projects│    ⑂ api     3│ 128 sessions       ⟳ │ Fix the flaky test          │
+//! │   ⚇    │    ⑂ web     4│ Today                │ gpt-5.5 · 12 turns          │
+//! │  Team  │ ▢ site       1│  Fix the flaky test  ├─────────────────────────────┤
+//! │        │ + Open a pr…  │  Add a retry         │                             │
+//! │ ☾ ⌕ ⚙  │               │ Yesterday            │ the conversation            │
+//! │   •    │ ● status      │  …                   │                             │
+//! └────────┴───────────────┴──────────────────────┴─────────────────────────────┘
+//!  80 px    240 px (⌘B)     320 px (⌘\ hides)      the rest
 //! ```
 //!
-//! A light line divides the columns. Only two places have a list column
-//! ([`Place::has_list`](crate::state::Place::has_list)): Projects > Conversations, where a control
+//! A light line divides the columns. Over the list and the page of a project stands its head
+//! (`projects/head.rs`): its name, and the tabs that pick what of it is shown. Only two of them
+//! have a list column ([`Place::has_list`](crate::state::Place::has_list)): Chats, where a control
 //! at its top picks the kind (chats, sessions, live) and the list of that kind stands under it,
-//! and Projects > Reviews. The board, an issue, every view of the repository, the Dashboard and
+//! and Reviews. The board, an issue, every page of a repository, the Dashboard, Team and
 //! Settings use the whole width. In a window narrower than 1,200 px the list gives way by itself
 //! once something is open beside it (`AppState::shows_list`), and ⌘\ brings it back. The rail
-//! is always there. The window's buttons (hide the sidebar, back, forward) are drawn here, once,
-//! after the traffic lights: over the sidebar's title strip, and over the first column while the
-//! sidebar is hidden, whose header leaves room for them. The app name is never drawn.
+//! is always there. The button that hides the sidebar is the first thing in the top row of the
+//! content, before the words that say where one is; back and forward are ⌘[ and ⌘]. The app name
+//! is never drawn.
 //!
 //! Views are created the first time they are shown and kept (see `ui/mod.rs`): one per
 //! [`Section`], and under Projects one per part (`work.rs`). The content of a place fades in
@@ -43,12 +45,13 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{Sizable as _, h_flex, v_flex};
 
 use crate::state::{AppState, ConvKind, Rail, Section};
-use crate::theme;
+use crate::theme::{self, Palette};
 use crate::ui::board::BoardData;
 use crate::ui::chats::{ChatData, ChatListView};
 use crate::ui::live::{LiveData, LiveListView};
 use crate::ui::projects::data::ProjectData;
-use crate::ui::projects::{ProjectView, SessionListView};
+use crate::ui::projects::head::ProjectHead;
+use crate::ui::projects::{ProjectView, SessionListView, manage};
 use crate::ui::rail::IconRail;
 use crate::ui::reviewer::{ReviewData, ReviewListView};
 use crate::ui::search::SearchPanel;
@@ -70,6 +73,7 @@ pub struct Shell {
     team: Entity<TeamData>,
     rail: Entity<IconRail>,
     sidebar: Entity<Sidebar>,
+    head: Entity<ProjectHead>,
     session_list: Entity<SessionListView>,
     live_list: Entity<LiveListView>,
     review_list: Entity<ReviewListView>,
@@ -104,7 +108,8 @@ impl Shell {
                 cx,
             )
         });
-        let sidebar = cx.new(|cx| Sidebar::new(state.clone(), board.clone(), reviews.clone(), team.clone(), cx));
+        let sidebar = cx.new(|cx| Sidebar::new(state.clone(), board.clone(), team.clone(), cx));
+        let head = cx.new(|cx| ProjectHead::new(state.clone(), board.clone(), team.clone(), cx));
         let session_list = cx.new(|cx| SessionListView::new(state.clone(), project.clone(), cx));
         let live_list = cx.new(|cx| LiveListView::new(state.clone(), live.clone(), cx));
         let review_list = cx.new(|cx| ReviewListView::new(state.clone(), reviews.clone(), cx));
@@ -150,6 +155,7 @@ impl Shell {
             team,
             rail,
             sidebar,
+            head,
             session_list,
             live_list,
             review_list,
@@ -182,7 +188,7 @@ impl Shell {
                 let live = self.live.clone();
                 cx.new(|cx| overview::OverviewView::new(state, live, cx)).into()
             }
-            // The board, the conversations and the reviews of the chosen project.
+            // The issues, the chats and the reviews of the chosen project.
             Section::Projects => {
                 let data = WorkData {
                     project: self.project.clone(),
@@ -194,7 +200,7 @@ impl Shell {
                 };
                 cx.new(|cx| WorkView::new(state, data, cx)).into()
             }
-            // Its repository.
+            // A repository of it.
             Section::Repository => {
                 let data = self.project.clone();
                 cx.new(|cx| ProjectView::new(state, data, window, cx)).into()
@@ -220,6 +226,31 @@ impl Shell {
         };
         self.views.insert(section, view.clone());
         view
+    }
+
+    /// The page that opens a project, in place of one that would be empty for want of it: no
+    /// folder is open at all, or the one that is shown is not. Chats and sessions are there
+    /// without a project, and so are the reviews of before.
+    fn opens_project(&self, p: &Palette, cx: &Context<Self>) -> Option<AnyElement> {
+        let state = self.state.read(cx);
+        let place = &state.place;
+        let issues = self.board.read(cx).issues();
+        let needs_one = place.is_board()
+            || place.repo().is_some()
+            || place.is_reviews() && self.reviews.read(cx).reviews().is_empty();
+        if state.projects.is_none() || !needs_one {
+            return None;
+        }
+        match state.current_project() {
+            None => {
+                (state.open_projects().is_empty() && issues.is_empty()).then(|| manage::first_page(&self.state, p, cx))
+            }
+            Some(guest) => {
+                let scope = state.scope();
+                let empty = place.is_board() && !issues.iter().any(|issue| scope.shows(issue));
+                (empty && !guest.is_open() && !guest.missing).then(|| manage::guest_page(&self.state, guest, p))
+            }
+        }
     }
 
     /// The list column of the page, if it has one: the reviews, or the conversations of the
@@ -344,20 +375,6 @@ impl Shell {
     }
 }
 
-/// What a page of the Dashboard is for, under its title.
-fn page_text(section: Section) -> &'static str {
-    match section {
-        Section::Sessions => "What each Codex session sent, and what Argus removed and added",
-        Section::Savings => "Measured against held-out sessions, and what the prompt cache gave back",
-        Section::Rules => "How tool output is shortened, rule by rule",
-        Section::Cache => "The part of every request that stays the same",
-        Section::Folders => "The repositories Argus has read into its graph",
-        Section::Replay => "What the rules would have removed from your past sessions",
-        Section::Prompts => "Your messages next to what Codex sent on",
-        Section::Overview | Section::Projects | Section::Repository | Section::Workspaces | Section::Settings => "",
-    }
-}
-
 /// A page of the Dashboard under its header. Its first page brings its own, and so does every
 /// page that is not of the Dashboard (Settings too: its header names the page that is shown).
 fn page(section: Section, body: AnyView, state: &Entity<AppState>, cx: &Context<Shell>) -> AnyElement {
@@ -369,7 +386,7 @@ fn page(section: Section, body: AnyView, state: &Entity<AppState>, cx: &Context<
         .size_full()
         .child(parts::page_header(
             section.label(),
-            page_text(section),
+            "",
             vec![parts::refresh_button("page-refresh", false, move |_, _, cx| {
                 state.update(cx, |s, cx| s.refresh(cx))
             })],
@@ -383,14 +400,26 @@ fn page(section: Section, body: AnyView, state: &Entity<AppState>, cx: &Context<
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::palette(cx);
-        let (section, key) = {
+        let (section, key, headed) = {
             let place = &self.state.read(cx).place;
-            (place.section, SharedString::from(place.enter_key()))
+            // The tab Team of a project shows its workspace, as Team does.
+            let section = if place.is_team() {
+                Section::Workspaces
+            } else {
+                place.section
+            };
+            (section, SharedString::from(place.enter_key()), place.has_project_head())
         };
-        let view = self.section_view(section, window, cx);
+        let opens = self.opens_project(&p, cx);
+        let nothing = opens.is_some();
+        let body = match opens {
+            Some(opens) => opens,
+            None => page(section, self.section_view(section, window, cx), &self.state, cx),
+        };
         // Named by the place, so it fades in on arrival and never when a poll answers.
-        let body = theme::enter(key, div().size_full().child(page(section, view, &self.state, cx)));
-        let list = self.list(cx);
+        let body = theme::enter(key, div().size_full().child(body));
+        let list = if nothing { None } else { self.list(cx) };
+        let head = (headed || nothing).then(|| self.head.clone());
         let message = self.message(cx);
         let sidebar_hidden = self.state.read(cx).prefs.sidebar_hidden;
         // The library's notices stand where the card of a message stands: in the middle under
@@ -426,18 +455,18 @@ impl Render for Shell {
             })
             .child(self.rail.clone())
             .when(!sidebar_hidden, |s| s.child(self.sidebar.clone()))
-            .children(list)
             .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(div().flex_1().min_h_0().child(body))
-                    .children(message),
+                v_flex().flex_1().min_w_0().h_full().children(head).child(
+                    h_flex().flex_1().min_h_0().w_full().items_start().children(list).child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(div().flex_1().min_h_0().child(body))
+                            .children(message),
+                    ),
+                ),
             )
-            // After the traffic lights: in the title strip over the sidebar, or over the first
-            // column while the sidebar is hidden.
-            .child(div().absolute().top_0().left_0().child(parts::WindowControls))
             .children(setup::opened(cx).map(|page| div().absolute().inset_0().occlude().child(page)))
     }
 }

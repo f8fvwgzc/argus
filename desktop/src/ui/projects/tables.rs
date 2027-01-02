@@ -31,7 +31,7 @@ use crate::ui::sheet::{Col, Fact, facts, fit, rows_that_fit, sheet, table_box};
 use crate::ui::{cache, icons, parts, widgets};
 
 /// What the page has over a table: the header of the project, the tools and the numbers.
-const ABOVE: f32 = 420.;
+const ABOVE: f32 = 428.;
 /// Lines of a card before "Show all".
 const LINES: usize = 10;
 /// How often it asks again while the folder is being indexed or its graph is being written.
@@ -180,7 +180,7 @@ impl TablesView {
     /// Follows the project, ⌘R, and Argus that comes back.
     fn follow(&mut self, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
-        let root = state.current_project().map(|p| p.root.clone()).unwrap_or_default();
+        let root = state.current_repository().map(|p| p.root.clone()).unwrap_or_default();
         let up = state.is_up() || super::fixtures::enabled();
         let asked = state.refreshes;
         let again = std::mem::replace(&mut self.refreshes, asked) != asked || up && !self.up;
@@ -697,10 +697,6 @@ impl TablesView {
                     .overflow_hidden()
                     .child(self.diagram.clone()),
             )
-            .child(quiet(
-                "Drag to move, scroll to zoom. Click a table to see it with its neighbours.",
-                &p,
-            ))
             .into_any_element()
     }
 }

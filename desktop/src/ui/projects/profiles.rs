@@ -38,7 +38,7 @@ use crate::ui::widgets::{self, Tone};
 use crate::ui::{cache, icons, overlay, parts, prompts};
 
 /// What the page has over the list of functions.
-const ABOVE: f32 = 420.;
+const ABOVE: f32 = 428.;
 /// What the graph and the list need to stand next to each other.
 const GRAPH_WIDTH: f32 = 620.;
 const LIST_WIDTH: f32 = 400.;
@@ -136,7 +136,7 @@ impl ProfilesView {
     /// Follows the project, ⌘R, and Argus that comes back.
     fn follow(&mut self, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
-        let root = state.current_project().map(|p| p.root.clone()).unwrap_or_default();
+        let root = state.current_repository().map(|p| p.root.clone()).unwrap_or_default();
         let up = state.is_up() || super::fixtures::enabled();
         let asked = state.refreshes;
         let again = std::mem::replace(&mut self.refreshes, asked) != asked || up && !self.up;
@@ -357,10 +357,12 @@ impl ProfilesView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("No profile of this project yet"),
             )
-            .child(div().text_size(theme::MESSAGE).text_color(p.dim).child(
-                "A flame graph shows where the time of a run went. Record a run with a profiler of your language \
-                     in the folder of the project, then import the file. Argus starts no profiler itself.",
-            ))
+            .child(
+                div()
+                    .text_size(theme::MESSAGE)
+                    .text_color(p.dim)
+                    .child("Record a run in the folder of the project, then import the file."),
+            )
             .child(h_flex().pt(theme::XS).child(self.import_button(true, cx)));
         let recipes = text::RECIPES
             .iter()
@@ -576,12 +578,13 @@ impl ProfilesView {
         widgets::pane(p)
             .w_full()
             .flex_none()
-            .child(widgets::section_header("Functions with the most own time", None, p))
-            .child(table_box("functions-more", &self.functions, ROW, cx))
-            .child(div().px(theme::LG).pb(theme::MD).child(quiet(
+            .child(widgets::explained_header(
+                "Functions with the most own time",
                 "Functions of this project. Own time is that of their own lines and of the libraries they call.",
+                None,
                 p,
-            )))
+            ))
+            .child(table_box("functions-more", &self.functions, ROW, cx))
             .into_any_element()
     }
 

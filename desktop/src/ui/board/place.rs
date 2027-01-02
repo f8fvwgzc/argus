@@ -141,7 +141,7 @@ fn repository(place: &WorkPlace, view: &Entity<IssueView>, p: &Palette, cx: &App
         let (folder, view) = (folder.to_string(), view.clone());
         let hint = [SharedString::from(match ground::for_all(place) {
             true => "All issues of this project go to the folder you choose.",
-            false => "This issue goes to the project of the folder you choose.",
+            false => "If the folder is not in this project, the issue goes to the project of that folder.",
         })];
         let p = *p;
         more("issue-repository").dropdown_menu(move |menu, _, _| {

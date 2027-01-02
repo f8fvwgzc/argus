@@ -17,7 +17,7 @@ use std::sync::Arc;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Div, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, StyledText,
-    Subscription, TextRun, Window, div, prelude::FluentBuilder as _, px,
+    Subscription, TextRun, Window, div, prelude::FluentBuilder as _,
 };
 use gpui_component::clipboard::Clipboard;
 use gpui_component::table::{Column, TableDelegate, TableState};
@@ -48,12 +48,8 @@ pub fn empty_text(on: bool) -> &'static str {
 }
 /// The daemon keeps this many rewrites.
 const KEPT: usize = 100;
-/// What the page has over and under its table: the header, the numbers, the head of the card and
-/// its three notes, next to each other or under each other.
-const ABOVE_TABLE: f32 = 426.;
-const ABOVE_TABLE_NARROW: f32 = 516.;
-/// The three notes stand next to each other from this content width on.
-const THREE_NOTES: f32 = 860.;
+/// What the page has over and under its table: the header, the numbers, the head of the card.
+const ABOVE_TABLE: f32 = 272.;
 /// A tooltip shows at most this many characters of a prompt; the sheet has all of it.
 const TIP_CHARS: usize = 400;
 
@@ -100,6 +96,15 @@ pub fn notes(dir: &str, on: bool) -> [(&'static str, Segments); 3] {
             ],
         ),
     ]
+}
+
+/// The same as one text, behind the name of the table.
+fn said(dir: &str, on: bool) -> String {
+    let parts = notes(dir, on).map(|(title, text)| {
+        let text: String = text.into_iter().map(|(text, _)| text).collect();
+        format!("{title}: {text}")
+    });
+    parts.join("\n")
 }
 
 /// One number over the table: its label, the number, and a quiet note.
@@ -531,30 +536,6 @@ impl PromptsView {
         }
         cx.notify();
     }
-
-    /// The notes over the table, next to each other when there is room.
-    fn notes(&self, dir: &str, on: bool, wide: bool, p: &Palette, cx: &App) -> AnyElement {
-        let notes = notes(dir, on).map(|(title, text)| {
-            v_flex()
-                .when(wide, |el| el.flex_1().flex_basis(px(0.)))
-                .when(!wide, |el| el.w_full())
-                .min_w_0()
-                .gap(px(2.))
-                .child(div().font_weight(FontWeight::MEDIUM).child(title))
-                .child(div().w_full().child(rich_text(&text, p.dim, cx)))
-        });
-        div()
-            .w_full()
-            .flex_none()
-            .flex()
-            .when(wide, |el| el.items_start().gap(theme::XXL))
-            .when(!wide, |el| el.flex_col().gap(theme::SM))
-            .px(theme::LG)
-            .pb(theme::MD)
-            .text_size(theme::CAPTION)
-            .children(notes)
-            .into_any_element()
-    }
 }
 
 impl Render for PromptsView {
@@ -569,9 +550,7 @@ impl Render for PromptsView {
             );
         };
         let page = content_width(window, cx);
-        let wide = page >= THREE_NOTES;
-        let taken = if wide { ABOVE_TABLE } else { ABOVE_TABLE_NARROW };
-        let most = sheet::rows_that_fit(window, ROW, taken);
+        let most = sheet::rows_that_fit(window, ROW, ABOVE_TABLE);
         sheet::fit(&self.table, page, most, cx);
         let hint = (!status.prompts.recent.is_empty()).then(|| {
             div()
@@ -590,8 +569,12 @@ impl Render for PromptsView {
         let card = widgets::pane(&p)
             .w_full()
             .flex_none()
-            .child(widgets::section_header("Prompts as sent", hint, &p))
-            .child(self.notes(&status.prompts.dir, status.settings.enhancer_on(), wide, &p, cx))
+            .child(widgets::explained_header(
+                "Prompts as sent",
+                said(&status.prompts.dir, status.settings.enhancer_on()),
+                hint,
+                &p,
+            ))
             .child(sheet::table_box("prompts-all", &self.table, ROW, cx));
         sheet::sheet("prompts-page", [sheet::facts(facts, &p), card.into_any_element()])
     }

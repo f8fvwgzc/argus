@@ -237,16 +237,18 @@ impl AskView {
 
     fn folder_to_ask(&self, opened: bool, cx: &App) -> Option<SharedString> {
         let state = self.state.read(cx);
-        // The chosen project, on the pages that are about it.
-        let here = match state.place.section.rail() {
-            Rail::Projects | Rail::Repository => state.chosen_project(),
-            Rail::Dashboard | Rail::Workspaces | Rail::Settings => None,
-        };
-        let here = here.filter(|_| opened).and_then(|id| state.project(id));
+        // The chosen repository, else the project and what lies in its folder, on the pages that
+        // are about them.
+        let about = opened && state.place.section.rail() == Rail::Projects;
+        let here = state.current_project().filter(|_| about).map(|project| {
+            let held = state.known().inside(project);
+            let chosen = state.asked_project().into_iter().chain([project]).chain(held);
+            chosen.map(|p| p.root.as_str()).collect::<Vec<_>>()
+        });
         let active = state.projects_sorted().into_iter().map(|p| p.root.as_str());
         let wanted: Vec<&str> = here
-            .map(|p| p.root.as_str())
             .into_iter()
+            .flatten()
             .chain(self.repo.as_deref())
             .chain(active)
             .collect();
@@ -750,9 +752,6 @@ fn intro(p: &Palette) -> AnyElement {
         .pb(theme::SM)
         .gap(theme::XS)
         .child(div().text_size(theme::BODY).text_color(p.ink).child("What you can ask"))
-        .child(div().text_size(theme::CAPTION).text_color(p.dim).child(
-            "Choose a question and put your own name in. The answer comes from the code graph, not from a model.",
-        ))
         .into_any_element()
 }
 

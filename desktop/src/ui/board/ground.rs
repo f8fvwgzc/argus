@@ -149,7 +149,7 @@ pub(super) fn needs(place: &WorkPlace) -> Option<Needs> {
         "folder" if !place.inside.is_empty() => Needs {
             title: "Which repository is this issue for?",
             text: format!(
-                "{} holds {}. The issue goes to the project of the one you choose.",
+                "{} holds {}. The work is done in the one you choose.",
                 root.unwrap_or_default(),
                 match place.inside.len() {
                     1 => "a repository".to_string(),
@@ -172,6 +172,16 @@ pub(super) fn needs(place: &WorkPlace) -> Option<Needs> {
             format!("The work is done on a branch of its own, and a branch starts from a commit.{why_not}"),
             set_up("Make the first commit"),
         ),
+        "gone" if place.alone => Needs {
+            title: "The repository of this issue is gone",
+            text: match place.inside.is_empty() {
+                true => "Its folder is not there any more. Choose where it is now.",
+                false => "Its folder is not there any more. If it has another name now, choose it here.",
+            }
+            .into(),
+            inside: place.inside.clone(),
+            set_up: None,
+        },
         "gone" => needs(
             "The folder of this project is gone",
             match root {
@@ -199,6 +209,7 @@ pub(super) fn tells(place: &WorkPlace, has_worktree: bool) -> bool {
 /// only for this one: its own has no repository that could be the right one for the others.
 pub(super) fn for_all(place: &WorkPlace) -> bool {
     match place.state.as_str() {
+        _ if place.alone => false,
         "ready" => false,
         "folder" => place.inside.len() < 2,
         _ => true,
@@ -349,11 +360,11 @@ impl IssueView {
     fn other_place(&self, issue: &Issue, for_all: bool, busy: bool, cx: &mut Context<Self>) -> AnyElement {
         let (label, head) = match for_all {
             true => ("Choose a repository", "All issues of this project go to"),
-            false => ("Another repository", "This issue goes to"),
+            false => ("Another repository", "Work on this issue in"),
         };
         let projects = self.state.read(cx).projects_sorted().into_iter();
         let projects: Vec<(String, String)> = projects
-            .filter(|p| !p.missing && p.key_kind == "git" && p.id != issue.project_id)
+            .filter(|p| !p.missing && p.key_kind == "git" && p.id != issue.works_in())
             .map(|p| (p.name.clone(), p.root.clone()))
             .collect();
         let view = cx.entity();
@@ -520,6 +531,31 @@ mod tests {
         assert!(for_all(&place("folder", &["shop"], "shop")));
         assert!(!for_all(&place("folder", &["api", "web"], "")));
         assert!(!for_all(&place("ready", &[], "")));
+    }
+
+    #[test]
+    fn a_repository_with_another_name_can_be_chosen_again() {
+        let lost = WorkPlace {
+            root: None,
+            alone: true,
+            ..place("gone", &["server", "web"], "")
+        };
+        assert!(tells(&lost, true) && !for_all(&lost));
+        let card = needs(&lost).unwrap();
+        assert_eq!(card.title, "The repository of this issue is gone");
+        assert!(
+            card.text.ends_with("If it has another name now, choose it here."),
+            "{}",
+            card.text
+        );
+        assert_eq!((card.inside.len(), card.set_up), (2, None));
+        assert_eq!(folder(&lost), None);
+        let nowhere = needs(&WorkPlace {
+            inside: Vec::new(),
+            ..lost
+        })
+        .unwrap();
+        assert!(nowhere.text.ends_with("Choose where it is now."), "{}", nowhere.text);
     }
 
     #[test]

@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::channel::oneshot;
-use gpui::{AppContext as _, Context, Entity, EventEmitter, SharedString, Subscription, Task};
+use gpui::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Subscription, Task};
 use serde_json::{Value, json};
 
 use super::after::{AfterFacts, Ask};
@@ -44,6 +44,7 @@ use crate::api::board::{
 };
 use crate::api::providers::Use;
 use crate::api::{ApiError, Client};
+use crate::scope::Scope;
 use crate::state::{AppState, RepoTab};
 use crate::ui::composer::Unsent;
 use crate::ui::projects::data::{Fetch, delete, fetch, fetch_slow, post, post_slow};
@@ -81,8 +82,8 @@ fn columns_at_once(chosen: Option<&str>, asked: Option<&str>, kept: bool) -> boo
 }
 
 /// The project whose columns the poll asks for. On Settings > Board it is the project picked on
-/// that page, which need not be the chosen one; else the chosen project, else the project of
-/// the issue whose page is open.
+/// that page, which need not be the chosen one; else the project of the issue whose page is open,
+/// else the chosen project.
 fn columns_project(
     settings: bool,
     picked: Option<&str>,
@@ -90,7 +91,7 @@ fn columns_project(
     of_issue: impl FnOnce() -> Option<String>,
 ) -> Option<String> {
     let picked = picked.filter(|_| settings).map(str::to_string);
-    picked.or_else(|| chosen.map(str::to_string)).or_else(of_issue)
+    picked.or_else(of_issue).or_else(|| chosen.map(str::to_string))
 }
 
 /// Whether what is known of an issue's work after its run is kept: the issue is there and has
@@ -491,14 +492,6 @@ impl BoardData {
         refine.is_some_and(|(of, refine)| out_of_date(&of.tasks, refine, self.asked.get(issue)))
     }
 
-    /// Open issues of a project.
-    pub fn open_count(&self, project: &str) -> usize {
-        self.issues()
-            .iter()
-            .filter(|i| i.project_id == project && i.is_open())
-            .count()
-    }
-
     /// A model works on an issue.
     pub fn any_running(&self) -> bool {
         self.issues().iter().any(Issue::is_running)
@@ -630,8 +623,8 @@ impl BoardData {
         }
     }
 
-    /// The project whose columns are shown, when it is time to ask for them: the chosen one, or
-    /// the one of the issue whose page is open. With the hash of the answer that is known.
+    /// The project whose columns are shown, when it is time to ask for them: the one of the issue
+    /// whose page is open, or the chosen one. With the hash of the answer that is known.
     fn columns_wanted(&self, cx: &Context<Self>) -> Option<(String, u64)> {
         let state = self.state.read(cx);
         if !Self::shown(state) {
@@ -764,7 +757,7 @@ impl BoardData {
     fn ask_place(&mut self, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
         let open = state.shows_issue().and_then(|id| self.issue(id));
-        let wanted = |i: &&Issue| !i.has_worktree() || state.project(&i.project_id).is_none_or(|p| p.missing);
+        let wanted = |i: &&Issue| !i.has_worktree() || state.project(i.works_in()).is_none_or(|p| p.missing);
         let Some(issue) = open.filter(wanted).map(|i| i.id.clone()) else {
             return;
         };
@@ -1021,6 +1014,14 @@ impl BoardData {
         );
     }
 
+    /// Gives cards their new places behind one that is put in front of them.
+    fn make_room(&mut self, behind: Vec<(String, f64)>, cx: &mut Context<Self>) {
+        for (id, position) in behind {
+            let place = json!({ "position": position });
+            self.edit_issue(&id, place, |issue| issue.position = position, cx);
+        }
+    }
+
     /// Puts an issue into a column of its project's board (by the column's id), in front of
     /// `before` or at its end. The issue takes the kind of the column as its status.
     pub fn move_to_column(&mut self, id: &str, column: &str, before: Option<&str>, cx: &mut Context<Self>) {
@@ -1029,7 +1030,7 @@ impl BoardData {
         let Some(at) = columns.iter().position(|c| c.id == column) else {
             return;
         };
-        let there = cards(self.issues(), &columns, at, Some(&issue.project_id));
+        let there = cards(self.issues(), &columns, at, &self.board_of(issue, cx));
         let stays = before.is_none() && there.last().is_some_and(|last| last.id == id);
         if before == Some(id) || stays {
             return;
@@ -1039,8 +1040,9 @@ impl BoardData {
             .filter(|i| i.id != id)
             .map(|i| (i.id.as_str(), i.position))
             .collect();
-        let position = position_before(&others, before);
+        let (position, behind) = place_before(&others, before);
         let column = columns[at].clone();
+        self.make_room(behind, cx);
         self.edit_issue(
             id,
             board::with(board::column_fields(&column), json!({ "position": position })),
@@ -1059,16 +1061,18 @@ impl BoardData {
     pub fn move_to_kind(&mut self, id: &str, kind: &str, before: Option<&str>, cx: &mut Context<Self>) {
         let Some(issue) = self.issue(id) else { return };
         let stays = issue.status == kind;
-        if before == Some(id) || (stays && before.is_none() && self.is_last(issue)) {
+        let there = sorted(self.issues(), kind, &self.board_of(issue, cx));
+        let is_last = there.last().is_some_and(|last| last.id == id);
+        if before == Some(id) || (stays && before.is_none() && is_last) {
             return;
         }
-        let project = issue.project_id.clone();
-        let column: Vec<(&str, f64)> = sorted(self.issues(), kind, Some(&project))
+        let column: Vec<(&str, f64)> = there
             .into_iter()
             .filter(|i| i.id != id)
             .map(|i| (i.id.as_str(), i.position))
             .collect();
-        let position = position_before(&column, before);
+        let (position, behind) = place_before(&column, before);
+        self.make_room(behind, cx);
         let place = json!({ "position": position });
         let kind = kind.to_string();
         self.edit_issue(
@@ -1244,10 +1248,11 @@ impl BoardData {
         told
     }
 
-    fn is_last(&self, issue: &Issue) -> bool {
-        sorted(self.issues(), &issue.status, Some(&issue.project_id))
-            .last()
-            .is_some_and(|last| last.id == issue.id)
+    /// The whole board an issue stands on: that of the open project which is or holds its own.
+    fn board_of(&self, issue: &Issue, cx: &App) -> Scope {
+        let known = self.state.read(cx).known();
+        let holder = known.holder(&issue.project_id);
+        known.scope(Some(holder.map_or(&issue.project_id, |holder| &holder.id)), None, None)
     }
 
     /// Deletes an issue; its worktree and branch stay.
@@ -1408,40 +1413,49 @@ pub fn shown_by_kind(columns: &[Column], kind: &str) -> usize {
     columns.iter().position(|c| c.kind == kind).unwrap_or(0)
 }
 
-/// The issues shown in the column at `at` of `columns`, in their order: those of one project on
-/// its own board, or (`None`) those of every project by their kind.
-pub fn cards<'a>(issues: &'a [Issue], columns: &[Column], at: usize, project: Option<&str>) -> Vec<&'a Issue> {
-    let here = |issue: &&Issue| match project {
-        Some(project) => issue.project_id == project && shown_in(columns, issue) == at,
-        None => shown_by_kind(columns, &issue.status) == at,
+/// The issues shown in the column at `at` of `columns`, in their order. On the board of a project
+/// its own issues stand in the columns they hold. One of a repository in its folder has the
+/// columns of another board, as all have on the board of all projects: those stand by their kind.
+pub fn cards<'a>(issues: &'a [Issue], columns: &[Column], at: usize, scope: &Scope) -> Vec<&'a Issue> {
+    let place = |issue: &Issue| match !scope.is_all() && scope.owns(&issue.project_id) {
+        true => shown_in(columns, issue),
+        false => shown_by_kind(columns, &issue.status),
     };
+    let here = |issue: &&Issue| scope.shows(issue) && place(issue) == at;
     let mut column: Vec<&Issue> = issues.iter().filter(here).collect();
     column.sort_by(|a, b| a.position.total_cmp(&b.position).then(a.number.cmp(&b.number)));
     column
 }
 
-/// The issues of a kind in their order, of one project or of all.
-pub fn sorted<'a>(issues: &'a [Issue], status: &str, project: Option<&str>) -> Vec<&'a Issue> {
-    let mut column: Vec<&Issue> = issues
-        .iter()
-        .filter(|i| i.status == status && project.is_none_or(|p| i.project_id == p))
-        .collect();
+/// The issues of a kind in their order, of what is looked at.
+pub fn sorted<'a>(issues: &'a [Issue], status: &str, scope: &Scope) -> Vec<&'a Issue> {
+    let here = |issue: &&Issue| issue.status == status && scope.shows(issue);
+    let mut column: Vec<&Issue> = issues.iter().filter(here).collect();
     column.sort_by(|a, b| a.position.total_cmp(&b.position).then(a.number.cmp(&b.number)));
     column
 }
 
-/// A position in front of `before` (or after the last card) among `column`'s cards.
-fn position_before(column: &[(&str, f64)], before: Option<&str>) -> f64 {
+/// Where a card goes in front of `before` (or after the last card) among `column`'s cards, and
+/// the new places of cards behind it. Issues of two projects can stand at the same place, with
+/// nothing between them: then those from `before` on make room.
+fn place_before(column: &[(&str, f64)], before: Option<&str>) -> (f64, Vec<(String, f64)>) {
     let at = before
         .and_then(|id| column.iter().position(|(other, _)| *other == id))
         .unwrap_or(column.len());
     let after = column.get(at).map(|(_, p)| *p);
-    match (at.checked_sub(1).map(|i| column[i].1), after) {
-        (Some(previous), Some(next)) => (previous + next) / 2.,
-        (Some(previous), None) => previous + 1.,
-        (None, Some(next)) => next - 1.,
-        (None, None) => 1.,
-    }
+    let previous = match (at.checked_sub(1).map(|i| column[i].1), after) {
+        (Some(previous), Some(next)) if previous < next => return ((previous + next) / 2., Vec::new()),
+        (Some(previous), Some(_)) => previous,
+        (Some(previous), None) => return (previous + 1., Vec::new()),
+        (None, Some(next)) => return (next - 1., Vec::new()),
+        (None, None) => return (1., Vec::new()),
+    };
+    let same = column[at..].iter().take_while(|(_, p)| *p <= previous).count();
+    let end = column.get(at + same).map_or(previous + 1., |(_, p)| *p);
+    let step = (end - previous) / (same + 2) as f64;
+    let behind = column[at..at + same].iter().enumerate();
+    let behind = behind.map(|(i, (id, _))| (id.to_string(), previous + step * (i + 2) as f64));
+    (previous + step, behind.collect())
 }
 
 #[cfg(test)]
@@ -1528,17 +1542,18 @@ mod tests {
             placed("d", "p", "done", "", 1.),
             placed("e", "q", "in_progress", "review", 0.),
         ];
-        let ids = |at, project| {
-            cards(&issues, &columns, at, project)
+        let of_p = Scope::of("p");
+        let ids = |at| {
+            cards(&issues, &columns, at, &of_p)
                 .iter()
                 .map(|i| i.id.clone())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(ids(2, Some("p")), ["c", "a"]);
-        assert_eq!(ids(1, Some("p")), ["b"]);
-        assert_eq!(ids(0, Some("p")), ["d"], "no column of its kind: the first one");
+        assert_eq!(ids(2), ["c", "a"]);
+        assert_eq!(ids(1), ["b"]);
+        assert_eq!(ids(0), ["d"], "no column of its kind: the first one");
         // Every issue of the project is in exactly one column.
-        let all: usize = (0..columns.len()).map(|at| ids(at, Some("p")).len()).sum();
+        let all: usize = (0..columns.len()).map(|at| ids(at).len()).sum();
         assert_eq!(all, 4);
 
         // All projects together: by kind alone. A column id of one project that happens to be
@@ -1548,7 +1563,7 @@ mod tests {
         odd.number = 9;
         let issues = [issues.to_vec(), vec![odd]].concat();
         let ids = |at| {
-            cards(&issues, &six, at, None)
+            cards(&issues, &six, at, &Scope::default())
                 .iter()
                 .map(|i| i.id.clone())
                 .collect::<Vec<_>>()
@@ -1597,6 +1612,11 @@ mod tests {
             Some("c".into())
         );
         assert_eq!(columns_project(true, None, Some("a"), none), Some("a".into()));
+        // An issue of a repository in the chosen folder has the columns of its own board.
+        assert_eq!(
+            columns_project(false, None, Some("a"), || Some("c".into())),
+            Some("c".into())
+        );
     }
 
     #[test]
@@ -1911,12 +1931,26 @@ mod tests {
     #[test]
     fn a_card_lands_between_its_new_neighbours() {
         let column = [("a", 1.), ("b", 2.), ("c", 5.)];
-        assert_eq!(position_before(&column, Some("a")), 0.);
-        assert_eq!(position_before(&column, Some("b")), 1.5);
-        assert_eq!(position_before(&column, Some("c")), 3.5);
-        assert_eq!(position_before(&column, None), 6.);
-        assert_eq!(position_before(&column, Some("gone")), 6.);
-        assert_eq!(position_before(&[], None), 1.);
+        let alone = |position| (position, Vec::new());
+        assert_eq!(place_before(&column, Some("a")), alone(0.));
+        assert_eq!(place_before(&column, Some("b")), alone(1.5));
+        assert_eq!(place_before(&column, Some("c")), alone(3.5));
+        assert_eq!(place_before(&column, None), alone(6.));
+        assert_eq!(place_before(&column, Some("gone")), alone(6.));
+        assert_eq!(place_before(&[], None), alone(1.));
+    }
+
+    #[test]
+    fn a_card_lands_between_two_that_stand_at_one_place() {
+        // Two projects on one board, and each has counted from 1.
+        let column = [("a", 1.), ("b", 2.), ("c", 2.), ("d", 2.), ("e", 3.)];
+        let to = |id: &str, position: f64| (id.to_string(), position);
+        assert_eq!(
+            place_before(&column, Some("c")),
+            (2.25, vec![to("c", 2.5), to("d", 2.75)])
+        );
+        assert_eq!(place_before(&column[..3], Some("c")).1, vec![to("c", 2. + 2. / 3.)]);
+        assert_eq!(place_before(&column, Some("b")), (1.5, Vec::new()));
     }
 
     #[test]
@@ -1934,13 +1968,13 @@ mod tests {
             issue("c", "q", "todo", 0.),
             issue("d", "p", "done", 0.),
         ];
-        let ids = |project| {
-            sorted(&issues, "todo", project)
+        let ids = |scope: &Scope| {
+            sorted(&issues, "todo", scope)
                 .iter()
                 .map(|i| i.id.clone())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(ids(Some("p")), ["b", "a"]);
-        assert_eq!(ids(None), ["c", "b", "a"]);
+        assert_eq!(ids(&Scope::of("p")), ["b", "a"]);
+        assert_eq!(ids(&Scope::default()), ["c", "b", "a"]);
     }
 }

@@ -38,8 +38,8 @@ use super::form_parts::{
     self, Folder, address_field, choose_folder, core_switch, folders, link_first, tick_folders, who_you_are,
 };
 use super::{calls, core_words};
+use crate::api::projects::Project;
 use crate::api::team::TeamLink;
-use crate::state::WorkspacePart;
 use crate::theme;
 use crate::ui::overlay::{self, Width};
 
@@ -91,6 +91,8 @@ struct NewForm {
     your_name: Entity<InputState>,
     /// The projects whose repositories the workspace begins with.
     ticked: Vec<SharedString>,
+    /// Those of the project the form was opened from: they stand first in the list.
+    of_project: Vec<SharedString>,
     /// Agents of members may work on this computer.
     open: bool,
     /// Where the link listens once it is turned on.
@@ -100,19 +102,23 @@ struct NewForm {
     dialog: Option<DialogId>,
 }
 
-/// Opens the form, with the repository of `project` ticked when it can be chosen.
+/// Opens the form, with the repositories of `project` ticked that can be chosen.
 pub fn open(data: &Entity<TeamData>, project: Option<SharedString>, window: &mut Window, cx: &mut App) {
     let link = data.read(cx).link.clone().unwrap_or_default();
     let state = data.read(cx).app_state().clone();
     let choices = folders(&state.read(cx).projects_sorted(), data.read(cx).rows());
-    let first = project.and_then(|id| choices.into_iter().find(|folder| folder.project == id && !folder.off));
+    let (ticked, called) = {
+        let state = state.read(cx);
+        let project = project.as_deref().and_then(|id| state.project(id));
+        ticked_for(project, &choices)
+    };
     let me = first_name(&link);
     let data = data.clone();
     let form = cx.new(|cx| {
         let name = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("The name your teammates see")
-                .default_value(first.as_ref().map(|folder| folder.name.clone()).unwrap_or_default())
+                .default_value(called)
         });
         let your_name = cx.new(|cx| {
             InputState::new(window, cx)
@@ -138,7 +144,8 @@ pub fn open(data: &Entity<TeamData>, project: Option<SharedString>, window: &mut
             data,
             name,
             your_name,
-            ticked: first.map(|folder| folder.project).into_iter().collect(),
+            of_project: ticked.clone(),
+            ticked,
             open: true,
             address: form_parts::first_address(&link),
             sent: false,
@@ -151,6 +158,35 @@ pub fn open(data: &Entity<TeamData>, project: Option<SharedString>, window: &mut
         form.dialog = Some(dialog);
         form.name.update(cx, |input, cx| input.focus(window, cx));
     });
+}
+
+/// The repositories of a project that can be chosen, and the name its workspace begins with.
+fn ticked_for(project: Option<&Project>, choices: &[Folder]) -> (Vec<SharedString>, String) {
+    let Some(project) = project else {
+        return Default::default();
+    };
+    let of_it = |folder: &&Folder| {
+        let id = folder.project.as_ref();
+        !folder.off && (id == project.id || project.holds.iter().any(|held| held == id))
+    };
+    let ticked: Vec<_> = choices
+        .iter()
+        .filter(of_it)
+        .map(|folder| folder.project.clone())
+        .collect();
+    let called = if ticked.is_empty() {
+        String::new()
+    } else {
+        project.name.clone()
+    };
+    (ticked, called)
+}
+
+/// The repositories to choose from, those of one project before the others. The order does not
+/// change while they are ticked.
+fn these_first(mut folders: Vec<Folder>, of_project: &[SharedString]) -> Vec<Folder> {
+    folders.sort_by_key(|folder| !of_project.contains(&folder.project));
+    folders
 }
 
 /// The name a form suggests for this person: the one the system has for them, else that of the
@@ -167,7 +203,8 @@ pub(super) fn first_name(link: &TeamLink) -> String {
 impl NewForm {
     fn folders(&self, cx: &App) -> Vec<Folder> {
         let data = self.data.read(cx);
-        folders(&data.app_state().read(cx).projects_sorted(), data.rows())
+        let folders = folders(&data.app_state().read(cx).projects_sorted(), data.rows());
+        these_first(folders, &self.of_project)
     }
 
     fn typed(&self, cx: &App) -> (String, String) {
@@ -241,7 +278,7 @@ impl NewForm {
                 data.update(cx, |data, cx| data.took_workspace(workspace, cx));
                 let state = data.read(cx).app_state().clone();
                 if !id.is_empty() {
-                    state.update(cx, |state, cx| state.open_workspace(id, WorkspacePart::Chat, cx));
+                    state.update(cx, |state, cx| state.made_workspace(id, cx));
                 }
             },
             |this: &mut Self, refused, window, cx| {
@@ -426,5 +463,22 @@ mod tests {
         assert_eq!(first_name(&link(Some("Bat"))), "Bat");
         assert_eq!(first_name(&link(Some(" "))), "Mac of Bat");
         assert_eq!(first_name(&link(None)), "Mac of Bat");
+    }
+
+    #[test]
+    fn a_workspace_made_from_a_project_begins_with_its_repositories() {
+        let all = crate::scope::tests::projects();
+        let projects: Vec<&Project> = all.iter().filter(|one| !one.missing).collect();
+        let choices = folders(&projects, &[]);
+        let work = projects.iter().copied().find(|one| one.id == "work");
+        let (ticked, called) = ticked_for(work, &choices);
+        assert_eq!((ticked.len(), called.as_str()), (2, "Work"));
+        let listed = these_first(choices.clone(), &ticked);
+        let first: Vec<&str> = listed.iter().take(2).map(|folder| folder.project.as_ref()).collect();
+        assert_eq!(first, ["api", "web"]);
+        assert_eq!(listed.len(), choices.len());
+        // From nowhere: nothing is ticked, and the list stays as it is.
+        assert_eq!(ticked_for(None, &choices), (Vec::new(), String::new()));
+        assert_eq!(these_first(choices.clone(), &[]), choices);
     }
 }

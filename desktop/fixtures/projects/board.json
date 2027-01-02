@@ -97,7 +97,8 @@
    },
    "column": "",
    "service": "",
-   "tasks": []
+   "tasks": [],
+   "repository": ""
   },
   {
    "id": "iss11a1b2",
@@ -162,7 +163,8 @@
    },
    "column": "",
    "service": "",
-   "tasks": []
+   "tasks": [],
+   "repository": ""
   },
   {
    "id": "iss10a1b2",
@@ -227,7 +229,8 @@
    },
    "column": "",
    "service": "",
-   "tasks": []
+   "tasks": [],
+   "repository": ""
   },
   {
    "id": "iss09a1b2",
@@ -294,7 +297,8 @@
    },
    "column": "",
    "service": "",
-   "tasks": []
+   "tasks": [],
+   "repository": ""
   },
   {
    "id": "iss08a1b2",
@@ -349,7 +353,8 @@
    },
    "column": "",
    "service": "",
-   "tasks": []
+   "tasks": [],
+   "repository": ""
   },
   {
    "id": "iss07a1b2",
@@ -412,7 +417,8 @@
    },
    "column": "",
    "service": "",
-   "tasks": []
+   "tasks": [],
+   "repository": ""
   },
   {
    "id": "iss06a1b2",
@@ -475,7 +481,8 @@
    },
    "column": "",
    "service": "",
-   "tasks": []
+   "tasks": [],
+   "repository": ""
   },
   {
    "id": "iss05a1b2",
@@ -538,7 +545,8 @@
    },
    "column": "",
    "service": "",
-   "tasks": []
+   "tasks": [],
+   "repository": ""
   },
   {
    "id": "iss04a1b2",
@@ -601,7 +609,8 @@
    },
    "column": "",
    "service": "",
-   "tasks": []
+   "tasks": [],
+   "repository": ""
   },
   {
    "id": "iss03a1b2",
@@ -664,7 +673,8 @@
    },
    "column": "",
    "service": "",
-   "tasks": []
+   "tasks": [],
+   "repository": ""
   },
   {
    "id": "iss02b2c3",
@@ -727,7 +737,229 @@
    },
    "column": "",
    "service": "",
-   "tasks": []
+   "tasks": [],
+   "repository": ""
+  },
+  {
+   "id": "iss03paym",
+   "project_id": "293a4b5c6d7e8f90",
+   "number": 3,
+   "title": "Send each refund only once",
+   "body": "A customer got the same refund twice after a timeout.",
+   "status": "in_progress",
+   "position": 1,
+   "contexts": [],
+   "branch": "argus/3-send-each-refund-only-once",
+   "worktree": "/Users/dev/.argus/worktrees/payments-api-3",
+   "session_id": "c1b7e0d4-52f8-4a1e-9b36-0e8d5f7a2c64",
+   "plan": "### Goal\nA refund is sent once, also after a timeout.\n\n## Tasks\n1. Keep the key of a refund\n   Files: src/refunds/key.ts\n2. Ask for the refund before it is sent again\n   Files: src/refunds/send.ts\n3. Tests for a timeout\n   Files: test/refunds.test.ts",
+   "created_at": 1797300000,
+   "updated_at": 1797479400,
+   "run": {
+    "state": "running",
+    "mode": "work",
+    "started_at": 1797479300,
+    "error": null,
+    "last": "Running the tests of the refunds",
+    "use": {
+     "provider": "codex",
+     "model": "gpt-6-luna",
+     "effort": "high"
+    }
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    },
+    "plan": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "xhigh"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · xhigh",
+     "why": "The default",
+     "error": null
+    },
+    "work": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    }
+   },
+   "column": "",
+   "service": "",
+   "tasks": [
+    {
+     "title": "Keep the key of a refund",
+     "files": [
+      "src/refunds/key.ts"
+     ],
+     "done": true,
+     "detail": "Keep one key for each refund.\nCheck: the same refund has the same key."
+    },
+    {
+     "title": "Ask for the refund before it is sent again",
+     "files": [
+      "src/refunds/send.ts"
+     ],
+     "done": true,
+     "detail": "Look for the refund by its key first.\nCheck: one that is there is not sent again."
+    },
+    {
+     "title": "Tests for a timeout",
+     "files": [
+      "test/refunds.test.ts"
+     ],
+     "done": false,
+     "detail": "A test with an answer that never comes.\nCheck: one refund, not two."
+    }
+   ],
+   "repository": "b2c3d4e5f6071829"
+  },
+  {
+   "id": "iss02paym",
+   "project_id": "293a4b5c6d7e8f90",
+   "number": 2,
+   "title": "Say in the docs how long a refund takes",
+   "body": "",
+   "status": "backlog",
+   "position": 1,
+   "contexts": [],
+   "branch": null,
+   "worktree": null,
+   "session_id": null,
+   "plan": "",
+   "created_at": 1797300000,
+   "updated_at": 1797460000,
+   "run": {
+    "state": "idle",
+    "mode": null,
+    "started_at": 0,
+    "error": null,
+    "last": null,
+    "use": null
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    },
+    "plan": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "xhigh"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · xhigh",
+     "why": "The default",
+     "error": null
+    },
+    "work": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    }
+   },
+   "column": "",
+   "service": "docs-site",
+   "tasks": [],
+   "repository": ""
+  },
+  {
+   "id": "iss01paym",
+   "project_id": "293a4b5c6d7e8f90",
+   "number": 1,
+   "title": "Plan the move to the new card provider",
+   "body": "Both the service and its docs change.",
+   "status": "todo",
+   "position": 2,
+   "contexts": [],
+   "branch": null,
+   "worktree": null,
+   "session_id": null,
+   "plan": "",
+   "created_at": 1797300000,
+   "updated_at": 1797450000,
+   "run": {
+    "state": "idle",
+    "mode": null,
+    "started_at": 0,
+    "error": null,
+    "last": null,
+    "use": null
+   },
+   "use": null,
+   "routes": {
+    "discuss": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    },
+    "plan": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "xhigh"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · xhigh",
+     "why": "The default",
+     "error": null
+    },
+    "work": {
+     "use": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "effort": "high"
+     },
+     "provider": "Codex",
+     "label": "GPT-6-Luna · high",
+     "why": "The default",
+     "error": null
+    }
+   },
+   "column": "",
+   "service": "",
+   "tasks": [],
+   "repository": ""
   },
   {
    "id": "iss09shop",
@@ -820,7 +1052,8 @@
     "state": "stopped",
     "at": 1,
     "why": "Argus was restarted while this task ran. Continue to go on with it."
-   }
+   },
+   "repository": ""
   },
   {
    "id": "iss08shop",
@@ -909,7 +1142,8 @@
      "done": false,
      "detail": "Cover a caller under the limit, one over it, and the minute after.\nCheck: the tests of the API are green."
     }
-   ]
+   ],
+   "repository": ""
   },
   {
    "id": "iss07shop",
@@ -1042,7 +1276,8 @@
     "state": "on",
     "at": 3,
     "why": ""
-   }
+   },
+   "repository": ""
   },
   {
    "id": "iss06shop",
@@ -1145,7 +1380,8 @@
     "state": "failed",
     "at": 3,
     "why": "The tests of the account page failed twice. The model stopped after the second try."
-   }
+   },
+   "repository": ""
   },
   {
    "id": "iss05shop",
@@ -1234,7 +1470,8 @@
      "done": true,
      "detail": "Cover the wait and the giving up with tests that need no real clock.\nCheck: the tests of the worker are green."
     }
-   ]
+   ],
+   "repository": ""
   },
   {
    "id": "iss04shop",
@@ -1297,7 +1534,8 @@
    },
    "column": "3f9a1c0e5b7d2a41",
    "service": "apps/api",
-   "tasks": []
+   "tasks": [],
+   "repository": ""
   },
   {
    "id": "iss03shop",
@@ -1364,7 +1602,8 @@
    },
    "column": "backlog",
    "service": "apps/web",
-   "tasks": []
+   "tasks": [],
+   "repository": ""
   },
   {
    "id": "iss02shop",
@@ -1444,7 +1683,8 @@
      "done": true,
      "detail": "Replace the styles of the buttons in the web app with the shared file.\nCheck: the pages look as before."
     }
-   ]
+   ],
+   "repository": ""
   },
   {
    "id": "iss01shop",
@@ -1547,7 +1787,8 @@
      "detail": "Add one line to the README that leads to the page.\nCheck: the link opens the page.",
      "skip": true
     }
-   ]
+   ],
+   "repository": ""
   }
  ]
 }

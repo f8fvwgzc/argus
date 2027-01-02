@@ -96,12 +96,7 @@ impl ProvidersPage {
             anchor: Anchor::TopRight,
         }
         .build(p, move |pick, _, cx| data.update(cx, |d, cx| d.set_default(pick, cx)));
-        let mut rows = vec![setting_row(
-            "Default",
-            Some("For work that no rule names.".into()),
-            default,
-            p,
-        )];
+        let mut rows = vec![setting_row("Default", None, default, p)];
         rows.extend((0..all.rules.len()).map(|ix| self.rule(all, ix, p, cx)));
 
         let new = usable(&all.providers, all.default.as_ref(), Some("plan"));

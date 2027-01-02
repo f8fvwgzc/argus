@@ -1,13 +1,17 @@
-//! The board: a head (its name once, how many issues are open, "Statuses" and "New issue"), a row
-//! of filters, and the columns. The contexts come first, then the statuses of the project's
-//! board, or the six kinds for all projects together. A column is a flat pale box with a light
-//! line around it: a head with a line of its own (a dot, its name, its count in a box that has
-//! the soft tint of its colour), its cards, and "New issue" at its foot as a link, which adds one
-//! right there. A column is as high as its cards; a card is dragged to another column or to
-//! another place in its own.
+//! The board: one row (what narrows it on the left, "Statuses" and "New issue" on the right) and
+//! the columns. Which project it is, and how many of its issues are open, stands in the head of the
+//! project over it. The contexts come first, then the statuses of the project's board, or the
+//! six kinds for all projects together. A column is a flat pale box with a light line around it: a
+//! head with a line of its own (a dot, its name, its count in a box that has the soft tint of its
+//! colour), its cards, and "New issue" at its foot as a link, which adds one right there. A
+//! column is as high as its cards; a card is dragged to another column or to another place in its
+//! own.
+//!
+//! The issues are those of what the sidebar has chosen ([`Scope`]): a project with everything in its
+//! folder, or a part of it. A new issue is about the part that is chosen.
 //!
 //! - `card.rs`: what a card says and how it looks.
-//! - `filter.rs`: what the row of filters hides.
+//! - `filter.rs`: what the fields of that row hide.
 //! - `statuses.rs`: the page the statuses are set on (Settings > Board), which "Statuses" opens.
 
 use std::collections::HashMap;
@@ -32,31 +36,32 @@ use super::context;
 use super::data::cards;
 use super::filter::{self, Fact, Filter};
 use crate::api::board::{BoardContext, Column, Issue};
+use crate::scope::Scope;
 use crate::state::{AppState, SettingsPage};
 use crate::theme::{self, Palette, StatusColor, StatusTone};
+use crate::ui::projects::head;
 use crate::ui::{icons, parts, rules, widgets};
 
-/// Narrowest column: five of them show in the window as it first opens, and three and a half in
-/// the smallest one. A wider window shares its room between them; a narrower one scrolls sideways.
-const COLUMN_MIN: f32 = 188.;
+/// Narrowest column: three of them show in the window as it first opens, and two in the smallest
+/// one. A wider window shares its room between them; a narrower one scrolls sideways.
+const COLUMN_MIN: f32 = 288.;
 /// Widest column: a board of two statuses does not stretch over a wide window.
-const COLUMN_MAX: f32 = 320.;
+const COLUMN_MAX: f32 = 480.;
 /// Between two columns.
 const GAP: f32 = 12.;
 /// Inside a column, around its cards.
 const PADDING: f32 = 12.;
 /// Between two cards of a column.
-const CARD_GAP: f32 = 10.;
+const CARD_GAP: f32 = 8.;
 /// Cards drawn in a column before "Show more".
 const CARDS: usize = 60;
-/// The row with the board's name, and the row of filters under it.
-const HEAD: f32 = 56.;
-const FILTERS: f32 = 40.;
+/// The row over the columns.
+const BAR: f32 = 48.;
 /// The width of the field that filters by words.
 const SEARCH: f32 = 180.;
 /// The head of a column, which ends on a line, and its foot.
-const COLUMN_HEAD: f32 = 44.;
-const COLUMN_FOOT: f32 = 40.;
+const COLUMN_HEAD: f32 = 48.;
+const COLUMN_FOOT: f32 = 48.;
 /// The box with the count of a column.
 const COUNT: f32 = 20.;
 
@@ -77,10 +82,10 @@ fn columns_seen(room: f32, columns: usize) -> f32 {
 }
 
 /// Height the cards of a column may take in a window `window` px high, before they scroll: what
-/// the strip, the head, the filters, the column's own head and foot and the page's lower margin
-/// leave.
+/// the head of the project, the row over the columns, the column's own head and foot and the page's
+/// lower margin leave.
 fn cards_room(window: f32, foot: bool) -> Pixels {
-    let around = f32::from(theme::TITLEBAR) + HEAD + FILTERS + COLUMN_HEAD + f32::from(parts::PAGE_INSET) + 2.;
+    let around = head::height() + BAR + COLUMN_HEAD + f32::from(parts::PAGE_INSET) + 2.;
     let foot = if foot { COLUMN_FOOT } else { f32::from(theme::SM) };
     px((window - around - foot).max(96.))
 }
@@ -94,8 +99,8 @@ fn first_for_new(columns: &[Column]) -> usize {
 /// Where a dropped card goes.
 #[derive(Debug, Clone, PartialEq)]
 enum Target {
-    /// Into this column of its project's board, by the column's id; the kind goes with it.
-    Column(String),
+    /// Into this column of its project's board; the kind goes with it.
+    Column(Column),
     /// Among the issues of this kind: the board of all projects, where a column of one project
     /// means nothing, and a board whose own columns the engine has not told yet.
     Kind(String),
@@ -104,7 +109,7 @@ enum Target {
 /// What a drop into `column` sends. `own`: the board is one project's and its columns are known.
 fn target(column: &Column, own: bool) -> Target {
     if own {
-        Target::Column(column.id.clone())
+        Target::Column(column.clone())
     } else {
         Target::Kind(column.kind.clone())
     }
@@ -162,8 +167,8 @@ struct Shown {
     columns: Arc<Vec<Column>>,
     /// A drop names a column of the project's own.
     own: bool,
-    /// The service the board is narrowed to.
-    service: Option<String>,
+    /// What of the project the sidebar has chosen.
+    scope: Scope,
     width: Pixels,
     window: f32,
 }
@@ -226,12 +231,6 @@ impl ColumnsView {
         self.state.read(cx).chosen_project().cloned()
     }
 
-    /// The service the board is narrowed to: only one project's board has one.
-    fn service(&self, cx: &Context<Self>) -> Option<String> {
-        let state = self.state.read(cx);
-        state.chosen_project().and(state.place.service.clone())
-    }
-
     fn add(&mut self, to: Adding, window: &mut Window, cx: &mut Context<Self>) {
         self.adding = Some(to);
         self.new_title.update(cx, |input, cx| {
@@ -255,7 +254,7 @@ impl ColumnsView {
     }
 
     /// Enter: the issue is created and the field stays for the next one. It goes into the column
-    /// the field stands in, and is about the service the board is narrowed to.
+    /// the field stands in, and is about the part of the project that is chosen.
     fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(adding), Some(project)) = (self.adding.clone(), self.project(cx)) else {
             return;
@@ -264,7 +263,7 @@ impl ColumnsView {
         if title.is_empty() {
             return self.cancel(cx);
         }
-        let service = self.service(cx);
+        let service = self.state.read(cx).scope().about();
         let (columns, known) = {
             let data = self.data.read(cx);
             (data.columns(Some(&project)), data.columns_known(&project))
@@ -281,51 +280,51 @@ impl ColumnsView {
     }
 
     fn dropped(&mut self, dragged: &DraggedIssue, target: &Target, before: Option<&str>, cx: &mut Context<Self>) {
+        // An issue of a repository in the folder has the columns of its own board, where the
+        // one it was dropped into is not: it takes the kind.
+        let project = self
+            .data
+            .read(cx)
+            .issue(&dragged.id)
+            .map(|issue| issue.project_id.clone());
+        let own = project.is_some_and(|id| self.state.read(cx).scope().owns(&id));
         self.data.update(cx, |data, cx| match target {
-            Target::Column(column) => data.move_to_column(&dragged.id, column, before, cx),
-            Target::Kind(kind) => data.move_to_kind(&dragged.id, kind, before, cx),
+            Target::Column(column) if own => data.move_to_column(&dragged.id, &column.id, before, cx),
+            Target::Column(Column { kind, .. }) | Target::Kind(kind) => {
+                data.move_to_kind(&dragged.id, kind, before, cx)
+            }
         });
     }
 
-    /// Takes every filter away, the service too.
+    /// Takes every filter away.
     fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter = Filter::default();
         self.search.update(cx, |input, cx| input.set_value("", window, cx));
-        if self.state.read(cx).place.service.is_some() {
-            self.state.update(cx, |s, cx| s.set_service(None, cx));
-        }
         cx.notify();
     }
 
-    // ---------------------------------------------------------------- head and filters
+    // ---------------------------------------------------------------- the row over the columns
 
-    /// The row under the strip: the name of the board once, the open issues, the two buttons.
-    fn head(&self, project: Option<&SharedString>, open: Option<usize>, p: &Palette, cx: &mut Context<Self>) -> Div {
+    /// What narrows the board, how many of the cards in the columns that shows (`showing`:
+    /// shown and all; `None` while there are no columns to count in), and the two buttons.
+    fn bar(
+        &self,
+        project: Option<&SharedString>,
+        showing: Option<(usize, usize)>,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let state = self.state.read(cx);
-        let name: SharedString = match project {
-            Some(id) => state
-                .project(id)
-                .map_or_else(|| "Board".into(), |p| p.name.clone().into()),
-            None => "All projects".into(),
-        };
-        let mut count = open.map(|open| widgets::counted(open, "open issue"));
-        if project.is_none()
-            && let Some(count) = &mut count
-        {
-            count.push_str(" · choose a project to add contexts");
-        }
         let statuses = project.is_some().then(|| {
             let state = self.state.clone();
-            parts::head_button("board-statuses")
-                .label("Statuses")
-                .icon(parts::head_icon(icons::sliders()))
-                .tooltip("Set the statuses of this board")
-                .on_click(move |_, _, cx| {
+            parts::icon_button("board-statuses", icons::sliders(), "Statuses of this board").on_click(
+                move |_, _, cx| {
                     // Settings is a place of this window; the page there shows the chosen project.
                     state.update(cx, |s, cx| {
                         s.go(|place| place.show_settings(Some(SettingsPage::Board)), cx)
                     });
-                })
+                },
+            )
         });
         let add = parts::head_button("board-add")
             .label("New issue")
@@ -337,10 +336,8 @@ impl ColumnsView {
                 .into_any_element(),
             // All projects together: an issue belongs to one of them.
             None => {
-                let projects: Vec<(SharedString, SharedString)> = state
-                    .projects_sorted()
-                    .into_iter()
-                    .filter(|project| !project.missing)
+                let open = state.open_projects().into_iter().filter(|project| !project.missing);
+                let projects: Vec<(SharedString, SharedString)> = open
                     .map(|project| (project.id.clone().into(), project.name.clone().into()))
                     .collect();
                 let view = cx.entity();
@@ -358,91 +355,6 @@ impl ColumnsView {
                 .into_any_element()
             }
         };
-        h_flex()
-            .w_full()
-            .flex_none()
-            .h(px(HEAD))
-            .px(parts::PAGE_INSET)
-            .gap(theme::SM)
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_baseline()
-                    .gap(theme::MD)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(theme::TITLE)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.ink)
-                            .child(name),
-                    )
-                    .children(count.map(|count| {
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(theme::CAPTION)
-                            .text_color(p.dim)
-                            .font_features(theme::tabular())
-                            .child(count)
-                    })),
-            )
-            .children(statuses)
-            .child(add)
-    }
-
-    /// The row of filters, and at its end how many of the cards in the columns they show
-    /// (`showing`: shown and all; `None` while there are no columns to count in).
-    fn filters(
-        &self,
-        project: Option<&SharedString>,
-        service: Option<&str>,
-        showing: Option<(usize, usize)>,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let state = self.state.read(cx);
-        let services = project
-            .and_then(|id| state.project(id))
-            .map(|project| project.services.clone())
-            .unwrap_or_default();
-        let picker = (!services.is_empty() || service.is_some()).then(|| {
-            let chosen = service.map(|path| {
-                let named = services.iter().find(|s| s.path == path);
-                named.map_or(path, |s| s.name.as_str()).to_string()
-            });
-            let label = chosen.map_or_else(|| "Service".to_string(), |name| format!("Service: {name}"));
-            let (state, at) = (self.state.clone(), service.map(str::to_string));
-            Button::new("board-service")
-                .label(label)
-                .dropdown_caret(true)
-                .small()
-                .rounded(theme::RADIUS_BUTTON)
-                .when(service.is_none(), |button| button.ghost())
-                .dropdown_menu(move |menu, _, _| {
-                    let all = {
-                        let state = state.clone();
-                        PopupMenuItem::new("All services")
-                            .checked(at.is_none())
-                            .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_service(None, cx)))
-                    };
-                    services.iter().fold(menu.item(all).separator(), |menu, service| {
-                        let (state, path) = (state.clone(), service.path.clone());
-                        menu.item(
-                            PopupMenuItem::new(service.name.clone())
-                                .checked(at.as_deref() == Some(service.path.as_str()))
-                                .on_click(move |_, _, cx| {
-                                    let path = path.clone();
-                                    state.update(cx, |s, cx| s.set_service(Some(path), cx));
-                                }),
-                        )
-                    })
-                })
-                .into_any_element()
-        });
         let facts = Fact::ALL.map(|fact| {
             chip(("board-filter", fact as usize), fact.label(), self.filter.is(fact), p).on_click(cx.listener(
                 move |this, _, _, cx| {
@@ -451,18 +363,16 @@ impl ColumnsView {
                 },
             ))
         });
-        let on = self.filter.is_on(service);
         let accent = p.accent;
         h_flex()
             .w_full()
             .flex_none()
-            .h(px(FILTERS))
-            .pb(theme::LG)
+            .h(px(BAR))
             .px(parts::PAGE_INSET)
             .gap(theme::SM)
             .child(
-                // A fixed width: the filters beside it do not move when the line at the right
-                // comes and goes, so a second click hits the filter that was clicked.
+                // A fixed width: the filters beside it do not move when the words after them
+                // come and go, so a second click hits the filter that was clicked.
                 div().flex_none().w(px(SEARCH)).child(
                     Input::new(&self.search)
                         .small()
@@ -470,13 +380,12 @@ impl ColumnsView {
                         .prefix(icons::dense::search().size(px(12.)).text_color(p.dim)),
                 ),
             )
-            .children(picker)
             .children(facts)
-            .child(div().flex_1().min_w_0())
-            .when(on, |row| {
+            .when(self.filter.is_on(), |row| {
                 row.children(showing.map(|showing| {
                     div()
                         .min_w_0()
+                        .pl(theme::SM)
                         .truncate()
                         .text_size(theme::LABEL)
                         .text_color(p.dim)
@@ -496,6 +405,9 @@ impl ColumnsView {
                         .on_click(cx.listener(|this, _, window, cx| this.clear(window, cx))),
                 )
             })
+            .child(div().flex_1().min_w_0())
+            .children(statuses)
+            .child(add)
     }
 
     // ---------------------------------------------------------------- columns
@@ -507,11 +419,10 @@ impl ColumnsView {
         let contexts: Vec<BoardContext> = data
             .contexts()
             .iter()
-            .filter(|c| project.is_none_or(|id| c.project_id == id))
+            .filter(|c| shown.scope.has(&c.project_id))
             .cloned()
             .collect();
         let count = contexts.len();
-        let empty = contexts.is_empty();
         let cards = contexts.into_iter().map(|c| {
             let data = self.data.clone();
             let used = self
@@ -554,17 +465,7 @@ impl ColumnsView {
                 .on_click(move |_, window, cx| context::open(&data, &c.project_id, Some(&c), window, cx))
                 .into_any_element()
         });
-        let mut cards: Vec<AnyElement> = cards.collect();
-        if empty {
-            cards.push(
-                div()
-                    .px(theme::XS)
-                    .text_size(theme::LABEL)
-                    .text_color(p.dim)
-                    .child("Requirements, decisions and transcripts. Link them to issues and the model reads them.")
-                    .into_any_element(),
-            );
-        }
+        let cards: Vec<AnyElement> = cards.collect();
         let foot = project.map(|project| {
             let (project, data) = (project.to_string(), self.data.clone());
             foot("add-context", "New context", p)
@@ -597,10 +498,9 @@ impl ColumnsView {
     fn issues(&self, at: usize, shown: &Shown, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let column = &shown.columns[at];
         let project = shown.project.as_deref();
-        let service = shown.service.as_deref();
-        let issues: Vec<Issue> = cards(self.data.read(cx).issues(), &shown.columns, at, project)
+        let issues: Vec<Issue> = cards(self.data.read(cx).issues(), &shown.columns, at, &shown.scope)
             .into_iter()
-            .filter(|issue| self.filter.shows(issue, service))
+            .filter(|issue| self.filter.shows(issue))
             .cloned()
             .collect();
         let count = issues.len();
@@ -708,9 +608,13 @@ impl ColumnsView {
             width: shown.width - px(2. * PADDING + 2.),
         };
         let look = {
-            let project = self.state.read(cx).project(&issue.project_id);
+            let state = self.state.read(cx);
+            let known = state.known();
+            // Together with others, a card names the project it belongs to.
+            let of = known.holder(&issue.project_id).or_else(|| known.get(&issue.project_id));
+            let of = of.filter(|_| shown.scope.is_all()).map(|project| project.name.as_str());
             let after = self.data.read(cx).after(&issue.id).map(|after| after.as_ref());
-            Look::of(issue, tone.dot, project, after, shown.project.is_none()).in_tone(tone)
+            Look::of(issue, tone.dot, known.about(issue).as_deref(), of, after).in_tone(tone)
         };
         let accent = p.accent;
         let (state, open_id, target) = (self.state.clone(), id.clone(), target.clone());
@@ -759,8 +663,8 @@ impl ColumnsView {
     }
 }
 
-/// The visible box of a column: flat and pale, with a light line around it; as high as what is
-/// in it, and no higher than the page.
+/// The visible box of a column: a pale ground that grows brighter towards its foot, with a light
+/// line around it; as high as what is in it, and no higher than the page.
 fn column_box(p: &Palette) -> Div {
     v_flex()
         .w_full()
@@ -768,7 +672,7 @@ fn column_box(p: &Palette) -> Div {
         .rounded(theme::RADIUS_COLUMN)
         .border_1()
         .border_color(p.hairline)
-        .bg(p.column)
+        .bg(theme::gradient(180., p.board_grad))
 }
 
 /// The head of a column, which ends on a line of its own: a mark, its name, and how many cards
@@ -852,7 +756,7 @@ fn foot(id: impl Into<gpui::ElementId>, words: &'static str, p: &Palette) -> Sta
 /// there is nothing to pick: it says where one is made.
 fn menu_head(projects: usize) -> &'static str {
     match projects {
-        0 => "No project yet. Make one with New project in the sidebar.",
+        0 => "No project yet. Open one with Open a project in the sidebar.",
         _ => "In which project?",
     }
 }
@@ -894,23 +798,17 @@ impl Render for ColumnsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::palette(cx);
         let project = self.project(cx);
-        let service = self.service(cx);
+        let scope = self.state.read(cx).scope();
         let data = self.data.read(cx);
         let loaded = data.board.is_some();
-        let own: Vec<&Issue> = data
-            .issues()
-            .iter()
-            .filter(|i| project.as_deref().is_none_or(|id| i.project_id == id))
-            .collect();
-        let open = loaded.then(|| own.iter().filter(|i| i.is_open()).count());
         // The board of a project is drawn with the columns of that project: until the engine
         // has said which they are, the six kinds would show for a moment and then change.
         let waits = loaded && project.as_deref().is_some_and(|id| !data.columns_answered(id));
         // Counted over the cards the columns hold: the line and the columns say the same.
         let showing = (loaded && !waits).then(|| {
             let columns = data.columns(project.as_deref());
-            let held = (0..columns.len()).flat_map(|at| cards(data.issues(), &columns, at, project.as_deref()));
-            self.filter.shown_of(held, service.as_deref())
+            let held = (0..columns.len()).flat_map(|at| cards(data.issues(), &columns, at, &scope));
+            self.filter.shown_of(held)
         });
         let body = if waits {
             self.skeleton(&p)
@@ -921,7 +819,7 @@ impl Render for ColumnsView {
                 width: column_width(rules::content_width(window, cx), columns.len() + 1),
                 window: window.viewport_size().height.as_f32(),
                 project: project.clone(),
-                service: service.clone(),
+                scope,
                 columns,
             };
             let contexts = self.contexts(&shown, &p, cx);
@@ -952,10 +850,7 @@ impl Render for ColumnsView {
         };
         v_flex()
             .size_full()
-            // The strip names the place; the head under it names the board, once.
-            .child(parts::page_strip("Board", parts::PAGE_INSET, &p))
-            .child(self.head(project.as_ref(), open, &p, cx))
-            .child(self.filters(project.as_ref(), service.as_deref(), showing, &p, cx))
+            .child(self.bar(project.as_ref(), showing, &p, cx))
             .child(div().flex_1().min_h_0().child(body))
     }
 }
@@ -969,7 +864,7 @@ mod tests {
     fn the_menu_of_a_new_issue_says_when_there_is_no_project() {
         assert_eq!(menu_head(2), "In which project?");
         assert!(menu_head(0).starts_with("No project yet."));
-        assert!(menu_head(0).contains("New project"));
+        assert!(menu_head(0).contains("Open a project"));
     }
 
     fn column(id: &str, kind: &str) -> Column {
@@ -987,28 +882,28 @@ mod tests {
     }
 
     #[test]
-    fn five_columns_show_in_the_first_window_and_three_and_a_half_in_the_smallest() {
+    fn three_columns_show_in_the_first_window_and_two_in_the_smallest() {
         // A board with five statuses of its own, and the six kinds: the contexts are one more.
         for columns in [6, 7] {
             let first = columns_seen(room(theme::WINDOW_DEFAULT.0), columns);
-            assert!((5. ..6.).contains(&first), "{columns} columns: {first} are seen");
+            assert!((3. ..4.).contains(&first), "{columns} columns: {first} are seen");
             let smallest = columns_seen(room(theme::WINDOW_MIN.0), columns);
-            assert!(smallest >= 3.5, "{columns} columns: {smallest} are seen");
+            assert!(smallest >= 2., "{columns} columns: {smallest} are seen");
             assert_eq!(column_width(room(theme::WINDOW_DEFAULT.0), columns), px(COLUMN_MIN));
         }
-        // Five whole ones, not four and a part.
-        let whole = 5. * COLUMN_MIN + 4. * GAP;
+        // Three whole ones, not two and a part.
+        let whole = 3. * COLUMN_MIN + 2. * GAP;
         assert!(whole <= room(theme::WINDOW_DEFAULT.0));
     }
 
     #[test]
     fn the_columns_share_a_wide_window_up_to_a_widest_and_run_past_a_narrow_one() {
         assert_eq!(column_width(500., 7), px(COLUMN_MIN), "they scroll sideways");
-        // A window of 1,800 px: six columns have room and share it.
-        let wide = column_width(room(1800.), 6);
+        // A window of 1,920 px: five columns have room and share it.
+        let wide = column_width(room(1920.), 5);
         assert!(wide > px(COLUMN_MIN) && wide < px(COLUMN_MAX));
-        assert!(f32::from(wide) * 6. + GAP * 5. <= room(1800.));
-        assert_eq!(columns_seen(room(1800.), 6), 6.);
+        assert!(f32::from(wide) * 5. + GAP * 4. <= room(1920.));
+        assert_eq!(columns_seen(room(1920.), 5), 5.);
         // Two columns do not stretch over it.
         assert_eq!(column_width(room(1800.), 2), px(COLUMN_MAX));
         assert_eq!(column_width(room(1800.), 0), px(COLUMN_MAX), "never divided by nothing");
@@ -1025,7 +920,7 @@ mod tests {
         assert!(with_foot >= px(3. * 100.), "{with_foot:?}");
         // Head, cards and foot of a column end above the lower margin of the page.
         let column = COLUMN_HEAD + f32::from(with_foot) + COLUMN_FOOT + 2.;
-        let page = theme::WINDOW_MIN.1 - f32::from(theme::TITLEBAR) - HEAD - FILTERS - f32::from(parts::PAGE_INSET);
+        let page = theme::WINDOW_MIN.1 - head::height() - BAR - f32::from(parts::PAGE_INSET);
         assert!(column <= page, "{column} in {page}");
         assert_eq!(cards_room(100., true), px(96.), "never nothing");
     }
@@ -1040,7 +935,7 @@ mod tests {
         };
         // One project, columns known: the column, and the engine gets the kind beside it.
         let own = target(&review, true);
-        assert_eq!(own, Target::Column("b7d2a4183f9a1c0e".into()));
+        assert_eq!(own, Target::Column(review.clone()));
         assert_eq!(
             board::column_fields(&review),
             serde_json::json!({ "column": "b7d2a4183f9a1c0e", "status": "in_progress" })

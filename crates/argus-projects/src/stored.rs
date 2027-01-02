@@ -6,11 +6,14 @@
 //! [`Shelf`] with each call. A record is a made project (`made`), or only a
 //! name and services for a project the list has anyway.
 //!
-//! `POST projects` makes a project over a folder, `PATCH projects/<id>` (or
-//! `POST` to the same path) sets its name and services, `DELETE
-//! projects/<id>` forgets the record. None of them writes into the folder,
-//! indexes it or removes anything but the record. After each the project list
-//! is built again, so the answer and the next `GET projects` are right.
+//! `POST projects` opens the project over a folder, and makes it when there is none. `PATCH
+//! projects/<id>` (or `POST` to the same path) sets its name, its services and its folder,
+//! `DELETE projects/<id>` takes it out of the open ones. None of them writes into a folder,
+//! indexes it or removes anything of it. After each the project list is built again, so the
+//! answer and the next `GET projects` are right.
+//!
+//! The open projects are the ones a person works with ([`entries`]); the list has the others as
+//! well, for what Codex did in their folders.
 
 use crate::projects::{self, Project};
 use crate::services::{self, Service, SERVICES_MAX};
@@ -20,7 +23,7 @@ use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Characters a project's name may have.
 pub const NAME_MAX: usize = 80;
@@ -41,6 +44,54 @@ pub struct Stored {
     pub services: Option<Vec<Service>>,
     /// The user made this project: it is listed whatever Codex did there.
     pub made: bool,
+    /// Whether it is one of the open projects, where somebody said so: they opened it, or
+    /// removed it. `None`, as in every record before 0.10.5: see [`entries`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listed: Option<bool>,
+}
+
+impl Stored {
+    /// Whether the record says by itself that a person works with the project.
+    fn is_used(&self) -> bool {
+        match self.listed {
+            Some(listed) => listed,
+            None => self.made || !self.name.is_empty() || self.services.is_some(),
+        }
+    }
+}
+
+/// The open projects of `all`: the ones a person opened, and, where nobody said anything, the
+/// ones they made, named or noted work for. Such a one is not open by itself when it lies in
+/// the folder of an open project: it belongs to that one. `home` is the user's own folder:
+/// nothing belongs to a project over that one.
+pub(crate) fn entries<'a>(all: &'a [Stored], home: Option<&Path>) -> Vec<&'a Stored> {
+    let mut used: Vec<(PathBuf, &Stored)> = all
+        .iter()
+        .filter(|s| s.is_used() && !s.root.is_empty())
+        .map(|s| (canonical(Path::new(&s.root)), s))
+        .collect();
+    // A folder comes before what lies in it.
+    used.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.id.cmp(&b.1.id)));
+    let mut open: Vec<(PathBuf, &Stored)> = Vec::new();
+    for (root, s) in used {
+        if s.listed == Some(true) || !open.iter().any(|(around, _)| lies_in(&root, around, home)) {
+            open.push((root, s));
+        }
+    }
+    open.into_iter().map(|(_, s)| s).collect()
+}
+
+/// Whether the project in `folder` belongs to an open one in `around`. One whose folder is gone
+/// belongs to none: it stands for itself, so that it can be given another folder.
+fn lies_in(folder: &Path, around: &Path, home: Option<&Path>) -> bool {
+    setup::is_part(folder, around, home) && folder.is_dir()
+}
+
+/// Whether the folder `root` lies in the one of an open project.
+fn belongs(all: &[Stored], root: &Path) -> bool {
+    let (root, home) = (canonical(root), std::env::home_dir());
+    let around = |s: &&Stored| lies_in(&root, &canonical(Path::new(&s.root)), home.as_deref());
+    entries(all, home.as_deref()).iter().any(around)
 }
 
 /// Where the daemon keeps the [`Stored`] projects.
@@ -124,6 +175,9 @@ fn services_in(list: &Value, root: Option<&Path>) -> Result<Option<Vec<Service>>
             if !folder.is_ok_and(|f| f.is_dir() && f.starts_with(root)) {
                 bail!("service {n}: there is no folder {path} in the project");
             }
+            if services::is_apart(root, &path) {
+                bail!("service {n}: {path} is a repository of its own, it is listed beside the services");
+            }
         }
         let chars = name.chars().count();
         if chars > SERVICE_NAME_MAX {
@@ -195,25 +249,46 @@ impl Projects {
         self.forget_lists();
     }
 
-    /// Keep the project `id` as the user's own when its folder is outside git: work was noted
-    /// for it, and without a record it would be another project once the folder is a repository.
+    /// Keep the project `id` as the user's own: work was noted for it. It is an open one from
+    /// now on, unless it belongs to one or somebody took it out of them. One outside git would
+    /// be another project once its folder is a repository, if nothing were stored of it.
     pub fn keep(&self, ctx: &Context, id: &str) -> Result<()> {
+        self.note(ctx, id, false)
+    }
+
+    /// [`Projects::keep`] for work that somebody notes now: one they had removed is open again,
+    /// or nobody would find the work.
+    pub fn reopen(&self, ctx: &Context, id: &str) -> Result<()> {
+        self.note(ctx, id, true)
+    }
+
+    fn note(&self, ctx: &Context, id: &str, now: bool) -> Result<()> {
         let _one = lock(&self.changing);
-        let Some(p) = self.present(ctx, id) else {
+        let Some(p) = self.present(ctx, id).filter(|p| !p.missing) else {
             return Ok(());
         };
-        if p.key_kind != "folder" || p.missing || p.made {
+        let all = ctx.stored.all()?;
+        let before = all.iter().find(|s| s.id == id).cloned();
+        let removed = before.as_ref().is_some_and(|s| s.listed == Some(false));
+        let as_it_is = match removed {
+            true => !now,
+            false => p.made,
+        };
+        if as_it_is {
             return Ok(());
         }
         // Git does not open it at the moment: this is not the id it has.
-        if setup::git_near(Path::new(&p.root)) {
+        if p.key_kind == "folder" && setup::git_near(Path::new(&p.root)) {
             return Ok(());
         }
-        let before = ctx.stored.all()?.into_iter().find(|s| s.id == id);
+        if (removed || p.key_kind != "folder") && belongs(&all, Path::new(&p.root)) {
+            return Ok(());
+        }
         ctx.stored.put(&Stored {
             id: id.to_string(),
             root: p.root,
             made: true,
+            listed: before.as_ref().and_then(|s| s.listed).filter(|listed| *listed),
             ..before.unwrap_or_default()
         })?;
         self.forget_lists();
@@ -221,19 +296,22 @@ impl Projects {
     }
 
     /// The project over the folder `root`, made when there is none. `name` is the one it gets
-    /// then: one that is listed already stays what it is, with its id and its name.
+    /// then: one that is listed already stays what it is, with its id and its name. It is open
+    /// afterwards, by itself or as a part of an open one.
     pub fn over(&self, ctx: &Context, root: &Path, name: &str) -> Result<ProjectInfo> {
         let id = {
             let _one = lock(&self.changing);
-            if let Some((_, _, top, _)) = projects::identity(projects::resolve(&root.to_string_lossy())) {
-                if let Some(found) = self.listed_over(ctx, &canonical(Path::new(&top))) {
-                    return Ok(project_info(&found));
+            let known = projects::identity(projects::resolve(&root.to_string_lossy()));
+            let known = known.and_then(|(_, _, top, _)| self.listed_over(ctx, &canonical(Path::new(&top))));
+            if let Some(found) = &known {
+                if found.opened || belongs(&ctx.stored.all()?, Path::new(&found.root)) {
+                    return Ok(project_info(found));
                 }
             }
             let made = self.make(ctx, &json!({ "root": root.to_string_lossy() }))?;
             let id = made["project"]["id"].as_str().unwrap_or_default().to_string();
             let record = ctx.stored.all()?.into_iter().find(|s| s.id == id);
-            if let Some(record) = record.filter(|s| s.name.is_empty() && !name.is_empty()) {
+            if let Some(record) = record.filter(|s| known.is_none() && s.name.is_empty() && !name.is_empty()) {
                 let name = name.to_string();
                 ctx.stored.put(&Stored { name, ..record })?;
             }
@@ -269,6 +347,13 @@ impl Projects {
         Some(project_json(&snap.projects[at], &rows[at]))
     }
 
+    /// The project `id` and those that belong to it, as the list has them.
+    pub fn held(&self, ctx: &Context, id: &str) -> Vec<String> {
+        let held = self.present(ctx, id).map(|p| p.holds).unwrap_or_default();
+        let own = std::iter::once(id.to_string()).filter(|id| !held.contains(id));
+        own.chain(held.iter().cloned()).collect()
+    }
+
     /// The project `id` of the list as it is now.
     fn present(&self, ctx: &Context, id: &str) -> Option<Project> {
         let home = crate::home_of(ctx);
@@ -292,24 +377,8 @@ impl Projects {
         let Some(body) = body.as_object() else {
             bail!("the request needs a JSON object with `root`, the folder of the project");
         };
-        let root = match body.get("root") {
-            Some(Value::String(root)) if !root.trim().is_empty() => root.trim(),
-            None | Some(Value::Null | Value::String(_)) => {
-                bail!("`root` is required: the folder of the project, as an absolute path")
-            }
-            Some(_) => bail!("`root` must be a text"),
-        };
+        let Folder { typed, key, root } = folder_in(body.get("root"))?;
         let name = name_in(body)?;
-        if !Path::new(root).is_absolute() {
-            bail!("`root` must be an absolute path, got {root}");
-        }
-        if !Path::new(root).exists() {
-            bail!("{root} does not exist");
-        }
-        let typed = canonical(Path::new(root));
-        let Some((key, _, root, _)) = projects::identity(projects::resolve(root)) else {
-            bail!("{root} is not a folder");
-        };
         let all = ctx.stored.all()?;
         // A made project that has this folder already keeps its id, whatever
         // the folder would give now.
@@ -334,26 +403,62 @@ impl Projects {
             id: id.clone(),
             root,
             made: true,
+            listed: Some(true),
         };
         ctx.stored.put(&project)?;
         let listed = self.listed(ctx, &id);
         Ok(json!({ "project": listed.ok_or_else(|| anyhow!("no such project: {id}"))? }))
     }
 
-    /// `PATCH projects/<id> {"name"?, "services"?}`.
+    /// `GET projects/look?root=`: what the folder would be as a project, before it is one.
+    /// Nothing is kept of it.
+    pub(crate) fn look(&self, ctx: &Context, root: Option<String>) -> Result<Value> {
+        let Folder { typed, root, .. } = folder_in(root.map(Value::from).as_ref())?;
+        let here = canonical(Path::new(&root));
+        let own = std::env::home_dir();
+        let git = setup::git_near(&here);
+        let inside = setup::inside(&here, own.as_deref());
+        let inside: Vec<Value> = inside
+            .iter()
+            .filter(|one| !git || one.root.join(".git").is_dir())
+            .map(|one| json!({ "name": one.name, "on": one.on }))
+            .collect();
+        let known = self.listed_over(ctx, &here);
+        let open = known.as_ref().filter(|p| p.opened);
+        Ok(json!({
+            "root": root, "name": crate::util::base_name(&root), "git": git, "around": typed != here,
+            "wide": setup::is_wide(&here, own.as_deref()), "inside": inside,
+            "services": services::find(&here), "opened": open.map(|p| p.id.clone()),
+        }))
+    }
+
+    /// `PATCH projects/<id> {"name"?, "services"?, "root"?}`.
     fn set(&self, ctx: &Context, id: &str, body: &Value) -> Result<Value> {
         let Some(body) = body.as_object() else {
-            bail!("the request needs a JSON object with `name` or `services`");
+            bail!("the request needs a JSON object with `name`, `services` or `root`");
         };
-        if !body.contains_key("name") && !body.contains_key("services") {
-            bail!("give `name` or `services`: nothing else of a project can be set");
+        if !["name", "services", "root"].iter().any(|key| body.contains_key(*key)) {
+            bail!("give `name`, `services` or `root`: nothing else of a project can be set");
         }
         self.forget_lists();
         let project = self.present(ctx, id).ok_or_else(|| anyhow!("no such project: {id}"))?;
         let name = name_in(body)?;
-        let root = (!project.missing).then(|| Path::new(&project.root));
+        let all = ctx.stored.all()?;
+        let moved = body.get("root").map(|root| folder_in(Some(root))).transpose()?;
+        if let Some(moved) = &moved {
+            let here = canonical(Path::new(&moved.root));
+            let over = |s: &&&Stored| s.id != id && canonical(Path::new(&s.root)) == here;
+            if let Some(other) = entries(&all, std::env::home_dir().as_deref()).iter().find(over) {
+                let name = Some(other.name.clone()).filter(|name| !name.is_empty());
+                let name = name.unwrap_or_else(|| crate::util::base_name(&other.root));
+                bail!("the project {name} has this folder already");
+            }
+        }
+        let root = moved.as_ref().map(|moved| moved.root.as_str());
+        let root = root.or_else(|| (!project.missing).then_some(project.root.as_str()));
+        let root = root.map(Path::new);
         let services = body.get("services").map(|list| services_in(list, root)).transpose()?;
-        let before = ctx.stored.all()?.into_iter().find(|s| s.id == id);
+        let before = all.into_iter().find(|s| s.id == id);
         let mut record = before.clone().unwrap_or_else(|| Stored {
             id: id.to_string(),
             root: project.root.clone(),
@@ -365,8 +470,16 @@ impl Projects {
         if let Some(services) = services {
             record.services = services;
         }
+        if let Some(moved) = moved {
+            // Its services are found anew there, unless they came with it.
+            if !body.contains_key("services") && canonical(Path::new(&record.root)) != canonical(Path::new(&moved.root))
+            {
+                record.services = None;
+            }
+            (record.root, record.made, record.listed) = (moved.root, true, Some(true));
+        }
         // A project the list has anyway needs no record that says nothing.
-        if !record.made && record.name.is_empty() && record.services.is_none() {
+        if !record.made && record.name.is_empty() && record.services.is_none() && record.listed.is_none() {
             if before.is_some() {
                 ctx.stored.forget(id)?;
             }
@@ -377,21 +490,88 @@ impl Projects {
         Ok(json!({ "project": listed.ok_or_else(|| anyhow!("no such project: {id}"))? }))
     }
 
-    /// `DELETE projects/<id>`.
+    /// `DELETE projects/<id>`: it is no open project any more. What was noted for it, its name
+    /// and its services stay and are there again when its folder is opened.
     fn forget(&self, ctx: &Context, id: &str) -> Result<Value> {
-        if !ctx.stored.all()?.iter().any(|s| s.id == id) {
-            self.forget_lists();
-            if self.present(ctx, id).is_none() {
-                bail!("no such project: {id}");
-            }
-            bail!(
-                "nothing is stored of this project: it is listed because Codex worked in its folder or Argus has a \
-                 graph of it"
-            );
+        let all = ctx.stored.all()?;
+        self.forget_lists();
+        // What belongs to it. Nothing may be stored of one: then the work that is noted for it
+        // would make it an open project of its own later.
+        let held = self.present(ctx, id).map(|p| p.holds).unwrap_or_default();
+        let bare = |id: &str| {
+            Some(Stored {
+                id: id.to_string(),
+                root: self.present(ctx, id)?.root,
+                ..Stored::default()
+            })
+        };
+        let known = |id: &str| all.iter().find(|s| s.id == id).cloned();
+        let parts: Vec<Stored> = held
+            .iter()
+            .filter(|part| *part != id)
+            .filter_map(|part| known(part).or_else(|| bare(part)))
+            .collect();
+        let record = known(id).or_else(|| bare(id));
+        let Some(record) = record else {
+            bail!("no such project: {id}");
+        };
+        let (root, home) = (canonical(Path::new(&record.root)), std::env::home_dir());
+        ctx.stored.put(&Stored {
+            listed: Some(false),
+            ..record
+        })?;
+        // What belonged to it does not take its place in the list.
+        let used = all.iter().filter(|s| s.id != id && s.is_used());
+        let used = used.filter(|s| lies_in(&canonical(Path::new(&s.root)), &root, home.as_deref()));
+        for part in parts.into_iter().chain(used.cloned()).filter(|s| s.listed.is_none()) {
+            ctx.stored.put(&Stored {
+                listed: Some(false),
+                ..part
+            })?;
         }
-        ctx.stored.forget(id)?;
-        let listed = self.listed(ctx, id).is_some();
-        Ok(json!({ "removed": true, "listed": listed }))
+        Ok(json!({ "removed": true, "listed": false }))
+    }
+
+    /// The projects somebody removed, without those that an open one holds by now: nothing that
+    /// was noted for them is shown while nobody opens them again.
+    pub fn removed(&self, ctx: &Context) -> Vec<String> {
+        let all = ctx.stored.all().unwrap_or_default();
+        let gone = all.iter().filter(|s| s.listed == Some(false));
+        gone.filter(|s| !belongs(&all, Path::new(&s.root)))
+            .map(|s| s.id.clone())
+            .collect()
+    }
+}
+
+/// A folder that came with a request.
+struct Folder {
+    /// As it was given, links resolved.
+    typed: PathBuf,
+    /// What its project is known by.
+    key: String,
+    /// The folder of its project: itself, or the repository it lies in.
+    root: String,
+}
+
+/// The folder of a request: an absolute path to one that exists.
+fn folder_in(root: Option<&Value>) -> Result<Folder> {
+    let root = match root {
+        Some(Value::String(root)) if !root.trim().is_empty() => root.trim(),
+        None | Some(Value::Null | Value::String(_)) => {
+            bail!("`root` is required: the folder of the project, as an absolute path")
+        }
+        Some(_) => bail!("`root` must be a text"),
+    };
+    if !Path::new(root).is_absolute() {
+        bail!("`root` must be an absolute path, got {root}");
+    }
+    if !Path::new(root).exists() {
+        bail!("{root} does not exist");
+    }
+    let typed = canonical(Path::new(root));
+    match projects::identity(projects::resolve(root)) {
+        Some((key, _, root, _)) => Ok(Folder { typed, key, root }),
+        None => bail!("{root} is not a folder"),
     }
 }
 
@@ -483,6 +663,45 @@ mod tests {
                 "service 1: there is no folder out in the project"
             );
         }
+    }
+
+    /// A project over the home folder comes from a chat there that became an issue. The projects
+    /// in that folder are not parts of it: all of them would go out of the list.
+    #[test]
+    fn nothing_belongs_to_a_project_over_the_home_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let of = |id: &str, path: &str, listed: Option<bool>| {
+            let root = home.join(path);
+            if !path.contains("gone") {
+                std::fs::create_dir_all(&root).unwrap();
+            }
+            Stored {
+                id: id.to_string(),
+                root: root.to_string_lossy().trim_end_matches('/').to_string(),
+                made: true,
+                listed,
+                ..Stored::default()
+            }
+        };
+        let all = [
+            of("home", "", None),
+            of("papers", "Documents", None),
+            of("shop", "Documents/shop", None),
+            of("api", "Documents/shop/api", None),
+            of("tool", "Documents/shop/.cache/tool", None),
+            of("gone", "Documents/shop/gone", None),
+            of("closed", "Documents/closed", Some(false)),
+            of("web", "Documents/shop/web", Some(true)),
+        ];
+        let open = |home: Option<&Path>| -> Vec<String> { entries(&all, home).iter().map(|s| s.id.clone()).collect() };
+        let mut now = open(Some(&home));
+        now.sort();
+        assert_eq!(now, ["gone", "home", "papers", "shop", "tool", "web"]);
+        // Without a home folder that is known, a folder is one like every other.
+        let mut now = open(None);
+        now.sort();
+        assert_eq!(now, ["gone", "home", "tool", "web"]);
     }
 
     #[test]

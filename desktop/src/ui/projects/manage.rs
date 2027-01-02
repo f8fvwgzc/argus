@@ -1,12 +1,15 @@
-//! What the user does to a project as a whole, from the sidebar (DESIGN.md section 4): make one
-//! of a folder, give it a name, set its services, remove it from Argus.
+//! What the user does to a project as a whole, from the sidebar and from its head (DESIGN.md
+//! section 4): open a folder as one, give it a name, another folder or services, remove it from
+//! Argus. And the page while no project is open ([`first_page`]).
 //!
 //! ```text
-//!  New project            Rename project        Services of shop-mono          Remove … from Argus?
-//!  Folder [________] Choose   Name [______]     apps/api      [api   ] ×       (asks once)
-//!  Name   [________]          Cancel  Save      apps/web      [web   ] ×
-//!  one quiet line                               [folder to add     ] Add
-//!  Cancel  Make project                         Find again     Cancel  Save
+//!  Open a project                     Rename project      Services of shop-mono     Remove … from Argus?
+//!  Folder [___________] Choose        Name [______]       apps/api   [api   ] ×     (asks once)
+//!  A folder with 2 repositories …     Cancel  Save        apps/web   [web   ] ×
+//!  Name   [___________]                                   [folder to add  ] Add
+//!  Folders Codex worked in            Change the folder   Find again  Cancel  Save
+//!   shop-api   ~/src/shop-api         Folder [___] Choose
+//!  Cancel  Open                       Cancel  Change
 //! ```
 //!
 //! Each is a dialog of the main window over the page that is shown. Nothing is checked here that
@@ -16,29 +19,37 @@
 //! list is asked for again ([`AppState::refresh`]). Paths and names are never logged.
 
 use std::path::Path;
+use std::time::Duration;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::dialog::DialogId;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{Disableable as _, WindowExt as _, h_flex, v_flex};
 
-use super::data;
-use crate::api::projects::{Project, Service};
+use super::{data, style};
+use crate::api::projects::{FolderLook, Project, Service};
 use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::ui::overlay::{self, Width};
 use crate::ui::widgets::{self, Tone};
 use crate::ui::{icons, parts};
 
-/// What the sheet for a new project says about folders.
-pub const NEW_NOTE: &str = "A git repository is one project, also with many services. A plain folder becomes a project \
-                            of its own. Argus writes nothing into the folder unless you ask it to.";
+/// What the page without a project says about folders.
+pub const NEW_NOTE: &str = "A project is a folder. Argus finds the repositories in it.";
+/// What the sheet that gives a project another folder says.
+pub const MOVE_NOTE: &str = "The name, the issues and the chats stay with the project.";
 /// What the question before a removal says.
-pub const REMOVE_NOTE: &str = "The folder, its issues and its chats stay. A project that Codex worked in stays listed.";
+pub const REMOVE_NOTE: &str = "It only leaves the list in Argus. The folder, your chats in Codex and the issues stay. \
+                               Open the folder again, and they are back.";
+/// How many folders are offered: the ones that were worked in last.
+const OFFERED: usize = 12;
+/// A typed folder is looked at when the typing has stopped for this long.
+const LOOK_AFTER: Duration = Duration::from_millis(300);
 
 // ------------------------------------------------------------------------------------------
 // What is sent and what is said
@@ -116,6 +127,34 @@ fn made_words(typed: &str, project: &Project) -> Option<String> {
             project.name
         )
     })
+}
+
+/// What a folder would be as a project, in one sentence under the field.
+fn look_words(look: &FolderLook, open: Option<&str>) -> String {
+    if let Some(name) = open {
+        return format!("This folder is open already: {name}.");
+    }
+    let names = |names: Vec<&str>| match names.len() {
+        0..=4 => names.join(", "),
+        n => format!("{} and {} more", names[..3].join(", "), n - 3),
+    };
+    let services = || names(look.services.iter().map(|service| service.name.as_str()).collect());
+    let inside = || names(look.inside.iter().map(|one| one.name.as_str()).collect());
+    if look.around {
+        let name = &look.name;
+        return format!("A folder in the git repository {name}. The whole repository becomes the project.");
+    }
+    match (look.git, look.inside.len(), look.services.len()) {
+        (true, _, 0) => "A git repository.".into(),
+        (true, _, 1) => format!("A git repository with 1 service: {}.", services()),
+        (true, _, n) => format!("A git repository with {n} services: {}.", services()),
+        (false, 0, _) if look.wide => {
+            "This folder holds more than one project. Choose the folder of the project in it.".into()
+        }
+        (false, 0, _) => "A plain folder without a git repository: issues and chats work, branches do not.".into(),
+        (false, 1, _) => format!("A folder with 1 repository: {}.", inside()),
+        (false, n, _) => format!("A folder with {n} repositories: {}.", inside()),
+    }
 }
 
 /// What is said after a removal. `listed`: the project is still in the list.
@@ -197,35 +236,202 @@ fn listed(state: &Entity<AppState>, id: &str, cx: &App) -> Option<Project> {
 }
 
 // ------------------------------------------------------------------------------------------
-// New project
+// Open a project, and another folder for one
 // ------------------------------------------------------------------------------------------
 
-/// The sheet that makes a project of a folder.
+/// The sheet that opens a folder as a project, or gives a project another folder.
 struct NewForm {
     state: Entity<AppState>,
+    /// The project that gets another folder; `None`: a folder is opened.
+    project: Option<String>,
     folder: Entity<InputState>,
     name: Entity<InputState>,
-    /// "Make project" was pressed. It stays so while the dialog closes; only a refusal ends it.
+    /// What the folder in the field is, once the engine looked at it.
+    look: Option<FolderLook>,
+    /// The folder that was looked at last, and the look that is on its way.
+    looked: String,
+    looking: Option<Task<()>>,
+    /// The button was pressed. It stays so while the dialog closes; only a refusal ends it.
     sent: bool,
     /// Why the last try was refused, in the engine's words.
     refusal: Option<SharedString>,
     dialog: Option<DialogId>,
 }
 
-/// Opens the sheet for a new project. The system's folder dialog is not opened by this.
+/// Opens the sheet that opens a project. The system's folder dialog is not opened by this.
 pub fn open_new(state: &Entity<AppState>, window: &mut Window, cx: &mut App) {
+    open_form(state, None, "Open a project".into(), window, cx);
+}
+
+/// Opens the sheet that gives the project `id` another folder.
+pub fn open_folder(state: &Entity<AppState>, id: &str, window: &mut Window, cx: &mut App) {
+    let Some(project) = listed(state, id, cx) else { return };
+    let title = format!("Change the folder of {}", project.name);
+    open_form(state, Some(project.id), title, window, cx);
+}
+
+fn open_form(state: &Entity<AppState>, project: Option<String>, title: String, window: &mut Window, cx: &mut App) {
     let state = state.clone();
-    let form = cx.new(|cx| NewForm::new(state, window, cx));
-    let dialog = overlay::open("New project", Width::Form, &form, window, cx);
+    let form = cx.new(|cx| NewForm::new(state, project, window, cx));
+    let dialog = overlay::open(title, Width::Form, &form, window, cx);
     form.update(cx, |form, cx| {
         form.dialog = Some(dialog);
         form.folder.update(cx, |input, cx| input.focus(window, cx));
     });
 }
 
+/// Opens a folder that Argus knows already as a project, with one click.
+pub fn open_at(state: &Entity<AppState>, root: String, cx: &mut App) {
+    let app = state.clone();
+    let task = state
+        .read(cx)
+        .call(cx, move |client| data::make_project(client, &root, None));
+    cx.spawn(async move |cx| {
+        let answer = task.await;
+        app.update(cx, |s, cx| match answer {
+            Ok(project) => {
+                s.select_project(project.id, cx);
+                s.refresh(cx);
+            }
+            Err(error) => s.say(error.to_string(), Tone::Bad, cx),
+        });
+    })
+    .detach();
+}
+
+/// A folder that can be opened: its name, and where it is.
+fn offer(at: usize, project: &Project, p: &Palette) -> gpui::Stateful<gpui::Div> {
+    let hover = p.list_hover;
+    h_flex()
+        .id(("folder-offer", at))
+        .w_full()
+        .flex_none()
+        .h(px(36.))
+        .px(theme::SM)
+        .gap(theme::SM)
+        .rounded(theme::RADIUS_ROW)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .child(
+            match project.is_repository() {
+                true => icons::git_branch(),
+                false => icons::folder(),
+            }
+            .size(theme::LG)
+            .flex_none()
+            .text_color(p.icon),
+        )
+        .child(
+            div()
+                .flex_none()
+                .max_w(px(200.))
+                .truncate()
+                .text_size(theme::MESSAGE)
+                .child(project.name.clone()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis_start()
+                .text_size(theme::CAPTION)
+                .text_color(p.dim)
+                .child(style::tilde(&project.root)),
+        )
+}
+
+/// The page while no project is open: what one is, the button that opens one, and the folders
+/// Codex worked in, each one click away.
+pub fn first_page(state: &Entity<AppState>, p: &Palette, cx: &App) -> AnyElement {
+    let offers = state.read(cx).known().to_open().into_iter().take(OFFERED);
+    let offers: Vec<AnyElement> = offers
+        .enumerate()
+        .map(|(at, project)| {
+            let (app, root) = (state.clone(), project.root.clone());
+            offer(at, project, p)
+                .on_click(move |_, _, cx| open_at(&app, root.clone(), cx))
+                .into_any_element()
+        })
+        .collect();
+    let app = state.clone();
+    let list = (!offers.is_empty()).then(|| {
+        v_flex()
+            .w_full()
+            .pt(theme::XXL)
+            .gap(theme::XS)
+            .child(
+                div()
+                    .px(theme::SM)
+                    .pb(theme::XS)
+                    .text_size(theme::CAPTION)
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(p.dim)
+                    .child("Folders Codex worked in"),
+            )
+            .children(offers)
+    });
+    v_flex()
+        .id("first-project")
+        .size_full()
+        .overflow_y_scroll()
+        .items_center()
+        .child(
+            v_flex()
+                .w(px(480.))
+                .flex_none()
+                .py(px(72.))
+                .items_center()
+                .gap(theme::SM)
+                .child(icons::folder().size(px(32.)).text_color(p.icon))
+                .child(
+                    div()
+                        .pt(theme::SM)
+                        .text_size(theme::HEADING)
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child("Open your first project"),
+                )
+                .child(
+                    div()
+                        .text_center()
+                        .text_size(theme::MESSAGE)
+                        .text_color(p.dim)
+                        .child(NEW_NOTE),
+                )
+                .child(
+                    div().pt(theme::SM).child(
+                        button("first-project-open", "Choose a folder")
+                            .primary()
+                            .on_click(move |_, window, cx| open_new(&app, window, cx)),
+                    ),
+                )
+                .children(list),
+        )
+        .into_any_element()
+}
+
+/// In place of the issues of a folder that is shown and is none of the user's projects, such as
+/// one that a session led to: an empty board would not say why it is empty.
+pub fn guest_page(state: &Entity<AppState>, project: &Project, p: &Palette) -> AnyElement {
+    let (app, root) = (state.clone(), project.root.clone());
+    let open = button("guest-project-open", "Open as a project")
+        .primary()
+        .on_click(move |_, _, cx| open_at(&app, root.clone(), cx))
+        .into_any_element();
+    parts::empty_card(
+        icons::folder(),
+        format!("{} is not in your projects", project.name),
+        "Open it as a project to plan work for it. What was noted for it before is there again.",
+        Some(open),
+        p,
+    )
+}
+
 impl NewForm {
-    fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(state: Entity<AppState>, project: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let folder = cx.new(|cx| InputState::new(window, cx).placeholder("/Users/you/src/shop"));
+        cx.observe(&folder, |this, _, cx| this.look(cx)).detach();
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Optional. Without one, the folder's name."));
         for input in [&folder, &name] {
             cx.observe(input, |_, _, cx| cx.notify()).detach();
@@ -238,8 +444,12 @@ impl NewForm {
         }
         Self {
             state,
+            project,
             folder,
             name,
+            look: None,
+            looked: String::new(),
+            looking: None,
             sent: false,
             refusal: None,
             dialog: None,
@@ -249,6 +459,41 @@ impl NewForm {
     /// The folder as it would be sent.
     fn root(&self, cx: &App) -> String {
         folder_of(&self.folder.read(cx).value(), crate::cli::home_dir().as_deref())
+    }
+
+    /// Asks the engine what the folder in the field is, once the typing has stopped. What it
+    /// refuses it says when the button is pressed: a folder that is half typed is no mistake.
+    fn look(&mut self, cx: &mut Context<Self>) {
+        let root = self.root(cx);
+        if root == self.looked {
+            return;
+        }
+        (self.look, self.looking) = (None, None);
+        self.looked = root.clone();
+        cx.notify();
+        if folder_refusal(&root).is_some() {
+            return;
+        }
+        self.looking = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LOOK_AFTER).await;
+            let asked = this.update(cx, |this, cx| {
+                this.state.read(cx).call(cx, move |client| data::look_at(client, &root))
+            });
+            let Ok(asked) = asked else { return };
+            let look = asked.await.ok();
+            this.update(cx, |this, cx| {
+                this.look = look.filter(|look| !look.root.is_empty());
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Puts a folder into the field.
+    fn take(&mut self, folder: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.refusal = None;
+        self.folder.update(cx, |input, cx| input.set_value(folder, window, cx));
+        cx.notify();
     }
 
     /// The system's dialog for a folder; its answer goes into the field.
@@ -264,10 +509,7 @@ impl NewForm {
             this.update_in(cx, |this, window, cx| match answer {
                 Ok(Ok(Some(folders))) => {
                     if let Some(folder) = folders.into_iter().next() {
-                        let folder = folder.to_string_lossy().to_string();
-                        this.refusal = None;
-                        this.folder.update(cx, |input, cx| input.set_value(folder, window, cx));
-                        cx.notify();
+                        this.take(folder.to_string_lossy().to_string(), window, cx);
                     }
                 }
                 Ok(Err(error)) => {
@@ -294,10 +536,11 @@ impl NewForm {
         let name = self.name.read(cx).value().trim().to_string();
         (self.sent, self.refusal) = (true, None);
         cx.notify();
-        let (state, typed) = (self.state.clone(), root.clone());
-        let task = state
-            .read(cx)
-            .call(cx, move |client| data::make_project(client, &root, Some(&name)));
+        let (state, typed, moved) = (self.state.clone(), root.clone(), self.project.clone());
+        let task = state.read(cx).call(cx, move |client| match moved {
+            Some(id) => data::move_project(client, &id, &root),
+            None => data::make_project(client, &root, Some(&name)),
+        });
         cx.spawn_in(window, async move |this, cx| {
             let made = task.await.map_err(|error| error.to_string());
             if let Ok(project) = &made {
@@ -354,15 +597,55 @@ impl Render for NewForm {
                     .disabled(self.sent)
                     .on_click(cx.listener(|this, _, window, cx| this.choose(window, cx))),
             );
-        let body = v_flex()
-            .gap(theme::MD)
+        let moves = self.project.is_some();
+        // What the folder is stands right under its field.
+        let open = self.look.as_ref().and_then(|look| look.opened.as_deref());
+        let open = open
+            .filter(|id| self.project.as_deref() != Some(*id))
+            .and_then(|id| self.state.read(cx).project(id))
+            .map(|project| project.name.clone());
+        let note = match &self.look {
+            Some(look) => Some(look_words(look, open.as_deref())),
+            None => moves.then(|| MOVE_NOTE.into()),
+        };
+        let under = v_flex()
+            .gap(theme::SM)
             .child(field("Folder", folder, refusal(Field::Folder), &p))
-            .child(field("Name", Input::new(&self.name), refusal(Field::Name), &p))
-            .child(quiet(NEW_NOTE, &p));
+            .children(note.map(|note| quiet(note, &p)));
+        // The folders Codex worked in, while none is in the field yet.
+        let offers: Vec<AnyElement> = match moves || !empty {
+            true => Vec::new(),
+            false => {
+                let known = self.state.read(cx).known();
+                let offered: Vec<Project> = known.to_open().into_iter().take(OFFERED).cloned().collect();
+                let row = |(at, project): (usize, Project)| {
+                    let root = project.root.clone();
+                    offer(at, &project, &p)
+                        .on_click(cx.listener(move |this, _, window, cx| this.take(root.clone(), window, cx)))
+                        .into_any_element()
+                };
+                offered.into_iter().enumerate().map(row).collect()
+            }
+        };
+        let body = v_flex()
+            .gap(theme::LG)
+            .child(under)
+            .when(!moves, |s| {
+                s.child(field("Name", Input::new(&self.name), refusal(Field::Name), &p))
+            })
+            .when(!offers.is_empty(), |s| {
+                let list = v_flex()
+                    .id("folder-offers")
+                    .w_full()
+                    .max_h(px(180.))
+                    .overflow_y_scroll()
+                    .children(offers);
+                s.child(field("Folders Codex worked in", list, None, &p))
+            });
         let foot = overlay::foot()
             .child(overlay::cancel("project-new-cancel", self.sent).on_click(|_, window, cx| window.close_dialog(cx)))
             .child(
-                button("project-make", "Make project")
+                button("project-make", if moves { "Change folder" } else { "Open project" })
                     .primary()
                     .loading(self.sent)
                     .disabled(empty || self.sent)
@@ -504,9 +787,8 @@ fn remove(state: &Entity<AppState>, id: String, name: String, cx: &mut App) {
         let answer = task.await;
         app.update(cx, |s, cx| match answer {
             Ok(removed) => {
-                // What was open belonged to a project that is gone from the list.
-                if !removed.listed && s.place.project.as_deref() == Some(id.as_str()) {
-                    s.choose_project(None, cx);
+                if !removed.listed {
+                    s.left_project(&id, cx);
                 }
                 s.refresh(cx);
                 s.say(removed_words(&name, removed.listed), Tone::Ok, cx);
@@ -743,10 +1025,6 @@ impl Render for ServicesForm {
         };
         let body = v_flex()
             .gap(theme::MD)
-            .child(quiet(
-                "Folders inside the project. The board and the conversations can be narrowed to one of them.",
-                &p,
-            ))
             .child(self.rows(&p, cx))
             .child(
                 h_flex()
@@ -799,6 +1077,60 @@ mod tests {
         assert_eq!(of("src/shop"), "src/shop");
         assert_eq!(folder_of("~/src", None), "~/src", "nobody knows the home folder");
         assert_eq!(folder_of("~/src", Some(Path::new("/Users/dev/"))), "/Users/dev/src");
+    }
+
+    #[test]
+    fn a_folder_is_described_before_it_is_opened() {
+        let service = |name: &str| Service {
+            name: name.into(),
+            path: format!("apps/{name}"),
+        };
+        let inside = |name: &str| crate::api::projects::RepositoryInside {
+            name: name.into(),
+            on: "main".into(),
+        };
+        let folder = FolderLook::default();
+        let git = FolderLook {
+            git: true,
+            ..Default::default()
+        };
+        assert_eq!(look_words(&git, None), "A git repository.");
+        let many = FolderLook {
+            services: ["api", "web", "worker", "docs", "admin"].map(service).into(),
+            ..git.clone()
+        };
+        assert_eq!(
+            look_words(&many, None),
+            "A git repository with 5 services: api, web, worker and 2 more."
+        );
+        let holds = |names: &[&str]| FolderLook {
+            inside: names.iter().map(|name| inside(name)).collect(),
+            ..folder.clone()
+        };
+        assert_eq!(look_words(&holds(&["api"]), None), "A folder with 1 repository: api.");
+        assert_eq!(
+            look_words(&holds(&["api", "web"]), None),
+            "A folder with 2 repositories: api, web."
+        );
+        assert!(look_words(&folder, None).starts_with("A plain folder without a git repository"));
+        let wide = FolderLook {
+            wide: true,
+            ..folder.clone()
+        };
+        assert!(look_words(&wide, None).starts_with("This folder holds more than one project."));
+        let part = FolderLook {
+            around: true,
+            name: "shop".into(),
+            ..many.clone()
+        };
+        assert_eq!(
+            look_words(&part, None),
+            "A folder in the git repository shop. The whole repository becomes the project."
+        );
+        assert_eq!(
+            look_words(&holds(&["api"]), Some("Work")),
+            "This folder is open already: Work."
+        );
     }
 
     #[test]

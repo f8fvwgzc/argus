@@ -855,6 +855,9 @@ fn one_run_per_issue_and_four_at_once() {
     assert!(error.contains("already works on this issue"), "{error}");
     let error = b.refused("DELETE", &path(0, ""), Value::Null);
     assert!(error.contains("stop the run first"), "{error}");
+    // Its project is not taken out of Argus either while the model works.
+    let works_for = |id: &str| b.board.works_for(&*b.host, &["p0".into(), id.into()]).unwrap();
+    assert!(works_for("p1") && !works_for("p2"));
     for id in &ids[1..4] {
         b.run(id, talk.clone());
     }

@@ -45,14 +45,6 @@ use crate::ui::{icons, items, parts, widgets};
 /// How often a running issue is asked for news.
 const EVERY: Duration = Duration::from_millis(800);
 
-/// What is said in a conversation that has not begun.
-const HOW: &str =
-    "Ask questions first, let it make a plan, then start the work. It stays one conversation, whichever model answers.";
-
-/// What is said in the empty conversation of an issue that is done or canceled: nothing invites
-/// to a first step there.
-const HOW_FINISHED: &str = "Nothing was said in its conversation. You can still ask about it.";
-
 /// What stands in place of a conversation that has not begun.
 fn opening(issue: &Issue) -> String {
     let running = issue.is_running();
@@ -69,15 +61,6 @@ fn opening(issue: &Issue) -> String {
         (false, _) if issue.status == "canceled" => "This issue is canceled".into(),
         (false, "") => "Talk this issue through".into(),
         (false, who) => format!("Talk this issue through with {who}"),
-    }
-}
-
-/// The line under [`opening`]: how a conversation goes, or what is true of a finished issue.
-fn how(issue: &Issue) -> &'static str {
-    if issue.is_open() || issue.is_running() {
-        HOW
-    } else {
-        HOW_FINISHED
     }
 }
 
@@ -524,7 +507,7 @@ impl Render for TalkView {
             (Some(error), false) => ("The conversation did not load".to_string(), error.clone()),
             (None, false) => return div().into_any_element(),
             _ if thread => return self.transcript.clone().into_any_element(),
-            _ => (opening(issue), how(issue).into()),
+            _ => (opening(issue), SharedString::default()),
         };
         h_flex()
             .size_full()
@@ -1028,20 +1011,13 @@ mod tests {
     fn a_finished_issue_shows_no_first_use_text() {
         let mut issue = Issue::default();
         issue.routes.discuss.provider = "Codex".into();
-        assert_eq!(
-            (opening(&issue).as_str(), how(&issue)),
-            ("Talk this issue through with Codex", HOW)
-        );
+        assert_eq!(opening(&issue), "Talk this issue through with Codex");
         for (status, title) in [("done", "This issue is done"), ("canceled", "This issue is canceled")] {
             issue.status = status.into();
-            assert_eq!((opening(&issue).as_str(), how(&issue)), (title, HOW_FINISHED));
-            assert!(!how(&issue).contains("start the work"));
+            assert_eq!(opening(&issue), title);
         }
         // A model that answers in it now is named as in any other issue.
         issue.run.state = "running".into();
-        assert_eq!(
-            (opening(&issue).as_str(), how(&issue)),
-            ("Codex is reading the issue", HOW)
-        );
+        assert_eq!(opening(&issue), "Codex is reading the issue");
     }
 }

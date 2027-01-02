@@ -362,7 +362,7 @@ impl Job {
         }
         let issue = Rows(host.store()).issue(&self.task.issue)?;
         let episode = Episode {
-            project_id: issue.project_id,
+            project_id: issue.works_in().to_string(),
             of: issue.id,
             title: issue.title,
             work: self.task.mode.name().to_string(),

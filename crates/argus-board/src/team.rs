@@ -146,7 +146,7 @@ pub(crate) fn branch_of(issue: &Issue) -> String {
 /// one task it does, from 0.
 pub(crate) fn run_of(issue: &Issue, provider: ProviderId, mode: Mode, task: Option<usize>) -> TeamRun {
     TeamRun {
-        project_id: issue.project_id.clone(),
+        project_id: issue.works_in().to_string(),
         issue_number: issue.number,
         branch: branch_of(issue),
         agent: TeamAgent::of(provider, mode),
@@ -162,7 +162,7 @@ pub(crate) fn run_of(issue: &Issue, provider: ProviderId, mode: Mode, task: Opti
 /// it than a turn takes, is none.
 pub(crate) fn block(host: &dyn Host, issue: &Issue, talk: &Talk) -> Option<TeamBlock> {
     let ask = TeamAsk {
-        project_id: issue.project_id.clone(),
+        project_id: issue.works_in().to_string(),
         issue_id: issue.id.clone(),
         issue_number: issue.number,
         branch: branch_of(issue),

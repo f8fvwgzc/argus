@@ -450,14 +450,6 @@ impl ReviewView {
                     .font_features(theme::tabular())
                     .child(facts.join(" · ")),
             )
-            .when(review.snapshot.as_ref().is_some_and(|s| !s.is_empty()), |s| {
-                s.child(
-                    div()
-                        .text_size(theme::LABEL)
-                        .text_color(p.dim)
-                        .child("Uncommitted work is compared as a snapshot; the agent's index is untouched."),
-                )
-            })
             .child(self.git.clone())
             .into_any_element()
     }

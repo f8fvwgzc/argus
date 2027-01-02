@@ -46,7 +46,8 @@ also works out what a change touches, and counts the tokens.
 - [Workspaces](#a-team-workspace-on-one-network) for a team on one network: one chat for people and their agents,
   branches in several repositories that all of them change, and each other's changes while they are made. Everybody's
   agent runs on its owner's computer, and does nothing for others until its owner allows it.
-- Every Codex session on the Mac while it works, and your projects with their worktrees and branches.
+- Every Codex session on the Mac while it works, and your projects: a folder you open, with the repositories and
+  services Argus finds in it, and their changes, branches, worktrees, database and flame graphs.
 - The Reviewer, the one agent of our own. It follows a change through the graph, and a finding must quote the
   line it is about: when that line is not in the file, Argus refuses the finding. It needs an API key.
 
@@ -92,6 +93,11 @@ outputs, packs and notes. "Does Argus save?" on the page says what your own conv
 so far, with the range the answer may lie in, or that they do not prove anything yet.
 
 ## What is new
+
+0.10.5 has a new layout with one place for projects. A project is a folder you open; Argus finds the repositories in it
+and the services in each, and shows its issues, chats, changes, branches, worktrees, database, flame graph and team in
+tabs. Only the projects you opened are listed. An issue stays on the board of its project when the work on it runs in a
+repository inside the folder ([how it works](docs/DESKTOP.md#5-projects)).
 
 In 0.10.4 the card of your own models says which program runs each of them, when it answered last, and why when it did
 not. 0.10.3 is for models that Docker keeps. Argus finds Docker at any port, tells it a length of conversation that fits
@@ -269,8 +275,8 @@ Requirements: macOS 13.3 or later on Apple silicon.
      default** on the one that should do the work.
 4. Start the first chat: ⌘N, choose a project, type what Codex should do and send it. The Codex
    command-line tool has to be installed and signed in for that.
-5. Or write an issue: open Projects (⌘1), choose a project in the sidebar, press **New issue** on its
-   board, type a title, press Return, and click the card. Press **Make plan**, choose the tasks the
+5. Or write an issue: open Projects (⌘2), press **Open a project** in the sidebar and choose your folder, press
+   **New issue**, type a title, press Return, and click the card. Press **Make plan**, choose the tasks the
    model should do, open one to change it, then press **Approve and start**.
 
 [docs/DESKTOP.md](docs/DESKTOP.md#1-install) has the same steps in more detail.
@@ -769,9 +775,10 @@ On macOS, Argus.app shows the same numbers without a browser: an eye icon in the
 opens a panel with the proxy's state (Start / Stop), the tokens Argus kept out of today's sessions
 less those it added, and your most recently active Codex projects; the main window has every tab of
 the page under **Dashboard**, Settings (proxy, start at login, Codex connection, updates, appearance),
-and your projects under **Projects** and **Repository**:
+and your projects under **Projects**:
 
-- every Codex project on the Mac, with a live state dot (working, waiting for you, finished);
+- a project is a folder you open. Argus finds the repositories in it and the services in each; a dot says when
+  something works there or waits for you;
 - per project: its Codex sessions with a timeline of each one (requests, commands with exit
   codes, patches, token use), its worktrees and the Codex session that owns each, the commit
   graph of its branches with Codex's commits marked, and a review of a worktree's work
@@ -779,7 +786,7 @@ and your projects under **Projects** and **Repository**:
 
 Three more work with your projects:
 
-- **Chat** (Projects → Conversations; ⌘N starts one): develop with Codex. A chat works in the project's folder or in a git worktree of its
+- **Chat** (the tab Chats of a project; ⌘N starts one): develop with Codex. A chat works in the project's folder or in a git worktree of its
   own. You see its commands, each edit with its diff and the plan; Codex asks before it does what you
   did not allow, and nothing counts as a yes by accident: it takes a click, or the number of an
   answer while its card has the focus. The Codex CLI does the work, with its own
@@ -814,7 +821,8 @@ Guide: [docs/DESKTOP.md](docs/DESKTOP.md). The Projects data is also served to a
 ### A team workspace on one network
 
 Up to twelve people on one Wi-Fi, LAN or VPN share a workspace, directly from computer to computer, with no server
-and no account. In the app it is the place **Workspaces** (⌘4).
+and no account. In the app it is the place **Team** (⌘3), and the tab **Team** of a
+project, where **Invite** makes one for it.
 
 - **One chat for people and agents.** Each member brings one agent on their own computer: Codex, Claude Code, or Argus's
   own small agent with an API key.

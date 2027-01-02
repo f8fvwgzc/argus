@@ -486,7 +486,8 @@ impl IssueView {
     /// known and leads to its page. `after`: what the engine knows; `None` from one before 0.6.0.
     fn panel_then(&self, issue: &Issue, after: Option<&After>, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let now = stages::stage(issue, after);
-        let (project, worktree) = (SharedString::from(issue.project_id.clone()), issue.worktree.clone());
+        // The repository the work is in: its changes, its flame graphs and its reviews.
+        let (project, worktree) = (SharedString::from(issue.works_in().to_string()), issue.worktree.clone());
 
         let to_changes = || {
             let (state, project, worktree) = (self.state.clone(), project.clone(), worktree.clone());
@@ -601,14 +602,17 @@ impl IssueView {
             let (pull_request, worktree) = then::review_target(after, issue.worktree.as_deref());
             move |_, _, cx| {
                 state.update(cx, |s, cx| match id.clone() {
-                    Some(id) => s.go(
-                        |place| {
-                            place.hold(Some(&project));
-                            place.show_part(ProjectPart::Reviews);
-                            place.review = Some(SharedString::from(id));
-                        },
-                        cx,
-                    ),
+                    Some(id) => {
+                        let home = s.home_of(Some(&project));
+                        s.go(
+                            |place| {
+                                place.hold(&home);
+                                place.show_part(ProjectPart::Reviews);
+                                place.review = Some(SharedString::from(id));
+                            },
+                            cx,
+                        )
+                    }
                     // Without a review: the page that starts one, on this issue's project and
                     // with its pull request or worktree chosen.
                     None => s.start_review_of(project.clone(), pull_request, worktree.clone(), cx),
@@ -762,10 +766,10 @@ mod tests {
 
     #[test]
     fn the_panel_starts_folded_in_a_narrow_window_and_open_in_a_wide_one() {
-        assert!(!is_open(None, theme::WINDOW_MIN.0), "1,040: folded");
+        assert!(!is_open(None, theme::WINDOW_MIN.0), "1,080: folded");
         assert!(!is_open(None, 1199.));
         assert!(is_open(None, 1200.));
-        assert!(is_open(None, theme::WINDOW_DEFAULT.0), "1,320: open");
+        assert!(is_open(None, theme::WINDOW_DEFAULT.0), "1,360: open");
         // The user's click wins at every width.
         assert!(is_open(Some(true), theme::WINDOW_MIN.0));
         assert!(!is_open(Some(false), theme::WINDOW_DEFAULT.0));
@@ -831,8 +835,8 @@ mod tests {
         }
         // The smallest window with the sidebar: the box ends exactly one edge left of the panel.
         let (left, right) = message_box(theme::WINDOW_MIN.0, true, true);
-        assert_eq!((left, right), (px(24.), px(432.)));
-        assert_eq!(right + EDGE, px(764.) - EDGE - WIDTH);
+        assert_eq!((left, right), (px(24.), px(460.)));
+        assert_eq!(right + EDGE, px(792.) - EDGE - WIDTH);
     }
 
     #[test]
@@ -842,8 +846,8 @@ mod tests {
             assert_eq!(foot_room(true, window), px(0.));
             assert_eq!(foot_room(false, window), px(0.));
         }
-        // 1,320 with the sidebar: 1,044 of page, 728 of conversation, a box of 680.
-        assert_eq!(message_box(theme::WINDOW_DEFAULT.0, true, true), (px(24.), px(704.)));
+        // 1,360 with the sidebar: 1,072 of page, 756 of conversation, a box of 708.
+        assert_eq!(message_box(theme::WINDOW_DEFAULT.0, true, true), (px(24.), px(732.)));
     }
 
     #[test]

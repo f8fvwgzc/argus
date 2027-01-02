@@ -8,7 +8,7 @@ use crate::route::{route, Names};
 use crate::rows::Rows;
 use crate::run::{Refused, Slot};
 use crate::talk::Ran;
-use crate::{ask, follow, lock, move_to, own, project, tasks, team, Brief, BriefAsk, Call, Host, Shared};
+use crate::{ask, follow, lock, move_to, own, tasks, team, Brief, BriefAsk, Call, Host, Shared};
 use anyhow::{bail, Result};
 use argus_projects::setup::{self, Ground};
 use argus_projects::{checkout, ProjectInfo};
@@ -391,7 +391,8 @@ impl Shared {
         only: Option<usize>,
     ) -> Result<()> {
         let rows = Rows(host.store());
-        let project = project(&**host, &issue.project_id)?;
+        let issue = &self.as_worked(&**host, issue.clone());
+        let project = crate::ground::to_work(&**host, issue)?;
         host.prepare(&project.root);
         let notes: Vec<Context> = issue
             .contexts

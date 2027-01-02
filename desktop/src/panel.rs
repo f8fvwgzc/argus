@@ -534,7 +534,7 @@ impl PanelView {
         let p = theme::palette(cx);
         let state = self.state.read(cx);
         let mut list = v_flex().gap(px(1.));
-        let projects = state.projects_sorted();
+        let projects = state.projects_at_hand();
         if projects.is_empty() {
             let note = match state.projects_supported {
                 Some(false) => "Projects need Argus 0.1 or later.",

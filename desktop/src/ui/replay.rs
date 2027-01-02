@@ -571,6 +571,7 @@ impl ReplayView {
         Button::new("replay-discover")
             .label("Replay past sessions")
             .small()
+            .tooltip(widgets::folded(NOTE))
             .loading(reading)
             .disabled(reading)
             .on_click(cx.listener(|this, _, window, cx| this.replay(window, cx)))
@@ -593,21 +594,9 @@ impl ReplayView {
             .w_full()
             .flex_none()
             .gap(theme::LG)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(theme::CAPTION)
-                    .text_color(p.dim)
-                    .child(NOTE),
-            )
+            .child(div().flex_1())
             .child(div().flex_none().child(self.button(cx).outline()));
-        let rules = card("By rule", "Tokens each rule would remove.".into(), p).child(sheet::table_box(
-            "replay-rules-all",
-            &self.rules,
-            ROW,
-            cx,
-        ));
+        let rules = card("By rule", "".into(), p).child(sheet::table_box("replay-rules-all", &self.rules, ROW, cx));
         let families = card("Command families", results.families_note.clone(), p).child(sheet::table_box(
             "replay-families-all",
             &self.families,
@@ -638,7 +627,7 @@ fn card(title: &str, words: SharedString, p: &Palette) -> gpui::Div {
         .w_full()
         .flex_none()
         .child(widgets::section_header(title, None, p))
-        .child(note(words, p))
+        .when(!words.is_empty(), |card| card.child(note(words, p)))
 }
 
 /// The page without results: what it has to say, in its middle and without a box.
@@ -660,7 +649,7 @@ impl Render for ReplayView {
             Phase::Idle => in_the_middle(parts::placeholder(
                 Icon::new(IconName::RotateCw),
                 "Nothing replayed yet",
-                format!("{NOTE} The results stay here until the next replay."),
+                "",
                 Some(self.button(cx).primary().into_any_element()),
                 &p,
             )),

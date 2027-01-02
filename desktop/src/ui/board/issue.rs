@@ -379,7 +379,7 @@ impl IssueView {
     /// is on no branch.
     pub(super) fn worktree_branch(&self, issue: &Issue, cx: &App) -> Option<String> {
         let project = self.project.read(cx);
-        if project.project_id.as_deref() != Some(issue.project_id.as_str()) {
+        if project.project_id.as_deref() != Some(issue.works_in()) {
             return None;
         }
         let folder = issue.worktree.as_deref().filter(|path| !path.is_empty())?;
@@ -433,7 +433,7 @@ impl IssueView {
         let watched = self
             .issue(cx)
             .filter(|issue| issue.is_open())
-            .map(|issue| (SharedString::from(issue.id.clone()), issue.project_id.clone()));
+            .map(|issue| (SharedString::from(issue.id.clone()), issue.works_in().to_string()));
         self.overlap.update(cx, |overlap, cx| overlap.watch(watched, cx));
         // The one box for words says what they are for.
         let for_plan = self.issue(cx).map(|issue| self.is_plan(issue));
@@ -613,18 +613,18 @@ impl IssueView {
             .into_any_element()
     }
 
-    /// The menu of the service the issue is about: the services of its project, and "None". No
-    /// menu for a project without services, unless the issue names one from before.
+    /// The menu of the part of its project the issue is about: the services, the repositories in
+    /// its folder and theirs, and "None". No menu for a project without any, unless the issue
+    /// names one from before.
     pub(super) fn service_button(&self, issue: &Issue, cx: &App) -> Option<AnyElement> {
-        let project = self.state.read(cx).project(&issue.project_id);
-        let services = project.map(|project| project.services.clone()).unwrap_or_default();
+        let known = self.state.read(cx).known();
+        let services = known.parts_for(issue);
         if services.is_empty() && issue.service.is_empty() {
             return None;
         }
-        let name = match (issue.service.as_str(), project) {
-            ("", _) => "None".to_string(),
-            (path, Some(project)) => project.service_name(path).to_string(),
-            (path, None) => path.to_string(),
+        let name = match issue.service.as_str() {
+            "" => "None".to_string(),
+            _ => known.about(issue).unwrap_or_default(),
         };
         let (data, id, now) = (self.data.clone(), issue.id.clone(), issue.service.clone());
         let button = Button::new("issue-service")
@@ -823,12 +823,12 @@ impl IssueView {
             .flex_none()
             .w_full()
             .h(theme::TITLEBAR)
-            .px(theme::LG)
+            .px(parts::PAGE_INSET)
             .gap(theme::MD)
             .bg(theme::gradient(180., p.page_grad))
             .border_b_1()
             .border_color(p.hairline)
-            .child(parts::details_corner(theme::LG))
+            .child(parts::details_corner(theme::MD))
             .child(
                 h_flex()
                     .flex_1()
@@ -856,7 +856,7 @@ impl IssueView {
         widgets::pane(p).w_full().child(
             h_flex()
                 .w_full()
-                .h(px(40.))
+                .h(theme::TITLEBAR)
                 .pl(theme::LG)
                 .pr(theme::SM)
                 .gap(theme::SM)
@@ -1002,8 +1002,8 @@ impl IssueView {
         }
         let none = match (before, issue.is_running()) {
             (true, true) => return card.into_any_element(),
-            (true, false) => "No plan yet. Let a model write one, with your words for it if you like.",
-            (false, _) => "No plan was written.",
+            (true, false) => "No plan yet",
+            (false, _) => "No plan was written",
         };
         card.child(inset(
             div()

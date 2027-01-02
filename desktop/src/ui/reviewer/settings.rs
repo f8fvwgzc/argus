@@ -113,12 +113,7 @@ impl ReviewSettings {
                     settings_button("review-settings-providers", &self.state).into_any_element(),
                     &p,
                 ),
-                setting_row(
-                    "Token limit of a review",
-                    Some("Input and output together. A review stops when it reaches this.".into()),
-                    limit,
-                    &p,
-                ),
+                setting_row("Token limit of a review", None, limit, &p),
             ],
             &p,
         )
@@ -126,22 +121,23 @@ impl ReviewSettings {
 
     fn github_group(&self, status: &ReviewerStatus, cx: &mut Context<Self>) -> AnyElement {
         let p = theme::palette(cx);
-        let (dot, word, hint): (DotState, SharedString, SharedString) = match (&status.gh.path, &status.gh.login) {
-            (Some(_), Some(login)) => (
-                DotState::Up,
-                format!("Signed in as {login}").into(),
-                "Argus lists and reads pull requests with the gh command and posts a review only when you press Post."
-                    .into(),
-            ),
+        let (dot, word, hint): (DotState, SharedString, Option<SharedString>) = match (
+            &status.gh.path,
+            &status.gh.login,
+        ) {
+            (Some(_), Some(login)) => (DotState::Up, format!("Signed in as {login}").into(), None),
             (Some(_), None) => (
                 DotState::Idle,
                 "Not signed in".into(),
-                "Run gh auth login in a terminal, then check again. Branches and commits work without it.".into(),
+                Some("Run gh auth login in a terminal, then check again. Branches and commits work without it.".into()),
             ),
             (None, _) => (
                 DotState::Idle,
                 "Not installed".into(),
-                "Install it with brew install gh to review pull requests. Branches and commits work without it.".into(),
+                Some(
+                    "Install it with brew install gh to review pull requests. Branches and commits work without it."
+                        .into(),
+                ),
             ),
         };
         let loading = self.data.read(cx).status.loading;
@@ -160,11 +156,7 @@ impl ReviewSettings {
                     .on_click(cx.listener(|this, _, _, cx| this.data.update(cx, |d, cx| d.load_status(cx)))),
             )
             .into_any_element();
-        group(
-            Some("GitHub"),
-            vec![setting_row("GitHub CLI", Some(hint), state, &p)],
-            &p,
-        )
+        group(Some("GitHub"), vec![setting_row("GitHub CLI", hint, state, &p)], &p)
     }
 }
 

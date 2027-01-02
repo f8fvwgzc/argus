@@ -1,33 +1,35 @@
-//! The repository of the chosen project: a short header (its name, its state, where it is) over one of
-//! five views, which the rows of the sidebar under the Repository icon pick: worktrees, branches, changes,
-//! tables, flame graph. The views are created lazily and kept, like the shell keeps sections. The first
-//! three share one [`ProjectData`] (the project's detail and commits); the other two ask for their own data
-//! and keep the page's margin themselves ([`RepoTab::is_wide`]). No list stands beside any of them.
+//! The pages of a repository of the open project, as the tabs of its head pick them: changes,
+//! branches, worktrees, tables, flame graph. One row over the page says which repository it is,
+//! and chooses another one where a project has several. The views are created lazily and kept, like the
+//! shell keeps sections. The first three share one [`ProjectData`] (the repository's detail and commits);
+//! the other two ask for their own data and keep the page's margin themselves ([`RepoTab::is_wide`]). No
+//! list stands beside any of them.
 //!
-//! A project the user made of a plain folder is no git repository: Worktrees, Branches and Changes then
-//! say so in one calm sentence instead of asking git, and so does every view of one whose folder is
-//! gone ([`no_repository`]).
+//! A project of a plain folder is no git repository: Worktrees, Branches and Changes then say so in one
+//! calm sentence instead of asking git, and so does every view of one whose folder is gone
+//! ([`no_repository`]).
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AnyView, App, AppContext as _, ClipboardItem, Context, Entity, IntoElement, ParentElement as _, Render,
-    Styled as _, Subscription, Task, Window, div, px,
+    AnyElement, AnyView, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    div, px,
 };
+use gpui_component::button::Button;
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_component::{h_flex, v_flex};
+use gpui_component::{Sizable as _, h_flex, v_flex};
 
 use super::data::ProjectData;
 use super::style;
 use super::{BranchesView, ProfilesView, ReviewView, TablesView, WorktreesView, selftest};
 use crate::api::OLDER_ENGINE;
-use crate::api::projects::{Project, session_status};
+use crate::api::projects::Project;
 use crate::log::info;
 use crate::state::{AppState, RepoTab};
 use crate::theme::{self, Palette};
-use crate::ui::{icons, parts, reader};
+use crate::ui::{icons, parts, widgets};
 
 /// The selected project (`Place::project`).
 pub struct ProjectView {
@@ -146,87 +148,85 @@ impl ProjectView {
         }
     }
 
-    /// The name, the state, where it is; refresh and More. What the project has in numbers is in the sidebar.
-    fn header(&self, project: &Project, tab: RepoTab, cx: &Context<Self>) -> AnyElement {
+    /// The row over the page: which repository of the project this is, where a project has
+    /// several, its folder, and the button that asks again. The name of the project, its state
+    /// and its menu are in the head over it.
+    fn bar(&self, project: &Project, cx: &Context<Self>) -> AnyElement {
         let p = theme::palette(cx);
         let data = self.data.read(cx);
-        // Where the page is, in words, as the strip of every full page says it.
-        let mut lead = vec![
-            div().flex_none().child("Repository").into_any_element(),
-            div().flex_none().child("/").into_any_element(),
-            div()
-                .flex_none()
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(p.ink)
-                .child(tab.label())
-                .into_any_element(),
-        ];
-        if project.running > 0 {
-            lead.push(style::status_word("project-running", session_status::RUNNING, &p));
-        } else if project.waiting > 0 {
-            lead.push(style::status_word("project-waiting", session_status::WAITING, &p));
-        }
-
         let refresh = cx.weak_entity();
-        let mut actions = vec![parts::refresh_button(
-            "project-refresh",
-            data.detail.loading,
-            move |_, _, cx| {
-                refresh
-                    .update(cx, |this, cx| {
-                        this.data.update(cx, |d, cx| d.reload(cx));
-                        let tab = this.state.read(cx).place.repo_tab;
-                        this.reload_wide(tab, cx);
-                        if let (RepoTab::Changes, Some(view)) = (tab, &this.review) {
-                            view.update(cx, |v, cx| v.reload(cx));
-                        }
-                    })
-                    .ok();
-            },
-        )];
-        if !project.missing {
-            let root = project.root.clone();
-            actions.push(
-                parts::icon_button("project-menu", icons::more(), "More")
-                    .dropdown_menu(move |menu, _, _| {
-                        let (open, copy) = (PathBuf::from(&root), root.clone());
-                        menu.item(PopupMenuItem::new("Show in Finder").on_click(move |_, _, cx| cx.reveal_path(&open)))
-                            .item(PopupMenuItem::new("Copy path").on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                            }))
-                    })
-                    .into_any_element(),
-            );
-        }
-
+        let refresh = parts::refresh_button("project-refresh", data.detail.loading, move |_, _, cx| {
+            refresh
+                .update(cx, |this, cx| {
+                    this.data.update(cx, |d, cx| d.reload(cx));
+                    let tab = this.state.read(cx).place.repo_tab;
+                    this.reload_wide(tab, cx);
+                    if let (RepoTab::Changes, Some(view)) = (tab, &this.review) {
+                        view.update(cx, |v, cx| v.reload(cx));
+                    }
+                })
+                .ok();
+        });
         let mut origin = vec![style::tilde(&project.root)];
         origin.extend(project.remote_url.clone().filter(|r| !r.is_empty()));
-        let mut meta = vec![reader::fact(
-            "project-origin",
-            icons::dense::folder(),
-            origin.join(" · "),
-        )];
-        if let Some(error) = &data.detail.error {
-            meta.push(
+        let origin: SharedString = origin.join(" · ").into();
+        let trouble = data.detail.error.as_ref().map(|error| {
+            div()
+                .min_w_0()
+                .truncate()
+                .text_color(p.warn)
+                .child(format!("Showing the last answer: {error}"))
+                .into_any_element()
+        });
+        parts::tab_strip(&p)
+            .text_size(theme::CAPTION)
+            .text_color(p.dim)
+            .children(self.picker(project, cx))
+            .child(
                 div()
-                    .text_color(p.warn)
+                    .id("project-origin")
+                    .min_w_0()
                     .truncate()
-                    .child(format!("Showing the last answer: {error}"))
-                    .into_any_element(),
-            );
+                    .tooltip(widgets::wide_tip(origin.clone()))
+                    .child(origin),
+            )
+            .children(project.missing.then(|| missing_banner(project, &p)))
+            .children(trouble)
+            .child(div().flex_1())
+            .child(refresh)
+            .into_any_element()
+    }
+
+    /// The repositories of the project that is open, when there are several: the one that is
+    /// shown, and the way to another one. The sidebar chooses the same.
+    fn picker(&self, shown: &Project, cx: &Context<Self>) -> Option<AnyElement> {
+        let state = self.state.read(cx);
+        let project = state.current_project()?;
+        let held = state.known().inside(project);
+        let all = std::iter::once(project).chain(held).filter(|one| one.is_repository());
+        let all: Vec<(String, String)> = all.map(|one| (one.id.clone(), one.name.clone())).collect();
+        if all.len() < 2 {
+            return None;
         }
-        if project.missing {
-            meta.push(missing_banner(project, &p));
-        }
-        parts::ReaderHeader {
-            id: "project-header",
-            lead,
-            actions,
-            title: parts::reader_title(project.name.clone()),
-            meta,
-        }
-        .build(&p)
-        .into_any_element()
+        let (app, project, now) = (self.state.clone(), project.id.clone(), shown.id.clone());
+        let button = Button::new("project-repository")
+            .label(shown.name.clone())
+            .icon(icons::dense::git_branch().size(px(12.)))
+            .dropdown_caret(true)
+            .small()
+            .rounded(theme::RADIUS_BUTTON)
+            .dropdown_menu(move |menu, _, _| {
+                all.iter().fold(menu, |menu, (id, name)| {
+                    let (app, project, id) = (app.clone(), project.clone(), id.clone());
+                    let item = PopupMenuItem::new(name.clone()).checked(id == now);
+                    menu.item(item.on_click(move |_, _, cx| {
+                        // The project itself has no repository to be narrowed to.
+                        let held = (id != project).then(|| id.clone().into());
+                        app.update(cx, |s, cx| s.choose(Some(project.clone().into()), held, None, cx));
+                    }))
+                })
+            });
+        Some(button.into_any_element())
     }
 }
 
@@ -269,7 +269,7 @@ impl Render for ProjectView {
         let (project, supported, tab, error) = {
             let state = self.state.read(cx);
             (
-                state.current_project().cloned(),
+                state.current_repository().cloned(),
                 state.projects_supported,
                 state.place.repo_tab,
                 state.projects_error.clone(),
@@ -285,14 +285,14 @@ impl Render for ProjectView {
             };
             return parts::empty_card(icons::folder(), "Pick a project", detail, None, &p);
         };
-        let header = self.header(&project, tab, cx);
+        let bar = self.bar(&project, cx);
         let body = match no_repository(&project, tab) {
             Some((title, text)) => parts::empty_card(icons::folder(), title, text, None, &p),
             None => self.tab_view(tab, window, cx).into_any_element(),
         };
         v_flex()
             .size_full()
-            .child(header)
+            .child(bar)
             .child(
                 div()
                     .flex_1()

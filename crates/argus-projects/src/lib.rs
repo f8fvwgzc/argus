@@ -235,6 +235,7 @@ fn segment(rest: &str) -> Option<String> {
 /// A route of this API.
 enum Route {
     List,
+    Look,
     Detail(String),
     Commits(String),
     Git(String),
@@ -249,6 +250,10 @@ fn route(path: &str) -> Option<Route> {
     let path = path.trim_end_matches('/');
     if path == "projects" {
         return Some(Route::List);
+    }
+    // No id looks like this.
+    if path == "projects/look" {
+        return Some(Route::Look);
     }
     if path == "live" {
         return Some(Route::Live);
@@ -297,6 +302,7 @@ impl Projects {
         let home = home_of(ctx);
         match route {
             Route::List => Ok(self.list(home, ctx)),
+            Route::Look => self.look(ctx, q("root")),
             Route::Detail(id) => {
                 let background = q("background").is_some_and(|v| v != "0" && v != "false");
                 self.detail(home, ctx, &id, background)
@@ -524,13 +530,18 @@ impl Projects {
         let index = snap.projects.iter().position(|x| x.id == id).unwrap_or(0);
         let mine: Vec<&Session> = sessions
             .iter()
-            .filter(|s| snap.project_of(s).is_some_and(|x| x.id == id))
+            .filter(|s| {
+                snap.project_of(s)
+                    .is_some_and(|x| x.id == id || p.holds.contains(&x.id))
+            })
             .filter(|s| background || s.summary.background.is_none())
             .collect();
         let session_rows: Vec<Value> = mine
             .iter()
             .map(|s| {
-                let (mut row, service) = session_json(s, p, home, now);
+                let whose = snap.project_of(s).unwrap_or(p);
+                let (mut row, service) = session_json(s, whose, home, now);
+                row["project_id"] = json!(whose.id);
                 row["service"] = json!(service);
                 row
             })
@@ -958,6 +969,9 @@ struct Rollup {
     state: &'static str,
 }
 
+/// The states of a project, the one that matters most last.
+const STATES: [&str; 4] = ["idle", "working", "finished", "needs_you"];
+
 /// Roll the sessions (not Codex's background threads) up per project:
 /// counts, last activity, and the state `needs_you` > `finished` > `working` > `idle`.
 fn rollups(snap: &Snapshot, sessions: &[Session], home: &Path, now: i64) -> Vec<Rollup> {
@@ -1002,6 +1016,21 @@ fn rollups(snap: &Snapshot, sessions: &[Session], home: &Path, now: i64) -> Vec<
             "idle"
         };
     }
+    // An open project counts what lies in its folder as well.
+    let own = rows.clone();
+    for (r, p) in rows.iter_mut().zip(&snap.projects).filter(|(_, p)| p.holds.len() > 1) {
+        let held = p.holds.iter().filter(|id| **id != p.id);
+        for held in held.filter_map(|id| Some(&own[*index.get(id.as_str())?])) {
+            r.sessions += held.sessions;
+            r.running += held.running;
+            r.waiting += held.waiting;
+            r.last_activity = r.last_activity.max(held.last_activity);
+            let rank = |state: &str| STATES.iter().position(|s| *s == state);
+            if rank(held.state) > rank(r.state) {
+                r.state = held.state;
+            }
+        }
+    }
     rows
 }
 
@@ -1039,7 +1068,7 @@ fn project_json(p: &Project, r: &Rollup) -> Value {
         "worktrees": p.worktrees.len(), "dirty_worktrees": p.worktrees.iter().filter(|w| w.dirty() > 0).count(),
         "last_activity": r.last_activity, "state": r.state,
         "graph": p.graph.as_ref().map(|g| json!({ "files": g.files, "symbols": g.symbols })),
-        "services": p.services, "made": p.made,
+        "services": p.services, "made": p.made, "opened": p.opened, "holds": p.holds,
     })
 }
 

@@ -18,6 +18,7 @@ fn ask(work: Work) -> Ask<'static> {
     Ask {
         work,
         project: "p1",
+        repository: "",
         contexts: &[],
         status: Some("todo"),
         own: None,
@@ -41,6 +42,28 @@ fn codex() -> Value {
 fn led(route: &Route) -> (&str, &str) {
     assert_eq!(route.error, None);
     (&route.pick.as_ref().unwrap().model, &route.why)
+}
+
+#[test]
+fn a_rule_for_the_repository_in_a_folder_counts_for_the_work_in_it() {
+    let uses = |model: &str| json!({ "provider": "claude", "model": model });
+    let rules = json!([
+        { "project": "p1", "use": uses("folder") },
+        { "project": "api", "use": uses("repository") },
+        { "project": "p1", "work": "plan", "use": uses("plans") },
+    ]);
+    let saved = saved(codex(), rules);
+    let routed = |repository, work| {
+        let ask = Ask {
+            repository,
+            ..ask(work)
+        };
+        led(&route(&ask, &saved, &all_ready)).0.to_string()
+    };
+    assert_eq!(routed("", Work::Work), "folder");
+    assert_eq!(routed("web", Work::Work), "folder");
+    assert_eq!(routed("api", Work::Work), "repository");
+    assert_eq!(routed("api", Work::Plan), "plans", "it says more about the work");
 }
 
 #[test]

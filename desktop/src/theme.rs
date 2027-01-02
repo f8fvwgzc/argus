@@ -1,9 +1,9 @@
 //! Palette, type scale, spacing and light/dark handling (DESIGN.md section 2, "Design system").
 //!
 //! Sizes and spacing follow Wake (<https://github.com/iAmCorey/Wake>, MIT, see
-//! `THIRD_PARTY_NOTICES.md`). The colours are Argus' own: grey and navy. White pages, a sidebar
-//! one soft step below them and a rail one step further, both close to white, a slim light line
-//! between the columns, greys of one cool hue. Navy is the main button (a light navy in the
+//! `THIRD_PARTY_NOTICES.md`). The colours are Argus' own: grey and navy. In light the
+//! rail, the sidebar and the page are white and a slim light line divides them; only what lies in
+//! a page (a column of the board, a chosen row, a quiet button) has a very light grey. Navy is the main button (a light navy in the
 //! dark), links, the running dot, the chosen tab and progress. Soft gradients ([`gradient`]) and
 //! eight named colours for the statuses of a board ([`StatusColor`]), each as a dot, as a step
 //! that is read as text and as a soft tint. The gpui-component theme is overwritten with the same
@@ -81,27 +81,29 @@ pub const DOT: Pixels = px(6.);
 
 // Widths. The numbers a `const fn` needs are kept as plain numbers next to their `Pixels`.
 
-const RAIL: f32 = 52.;
-const SIDEBAR: f32 = 224.;
+const RAIL: f32 = 48.;
+const SIDEBAR: f32 = 240.;
 const PAGE_SIDE: f32 = 24.;
 
-/// The title bar over the sidebar and the first row of a reading area.
-pub const TITLEBAR: Pixels = px(44.);
+/// The one height of every bar: the strips at the top of the window, a row of tabs, the tools
+/// over a page, the head of a list and of a column, and a foot. The rail is as wide, and its
+/// places are as high, so all of them stand on the same lines.
+pub const TITLEBAR: Pixels = px(48.);
 /// The rail of icons at the left edge of the window.
 pub const RAIL_WIDTH: Pixels = px(RAIL);
 /// The sidebar next to the rail.
 pub const SIDEBAR_WIDTH: Pixels = px(SIDEBAR);
 /// The list column.
-pub const LIST_WIDTH: Pixels = px(336.);
+pub const LIST_WIDTH: Pixels = px(320.);
 /// Widest text column.
 pub const READING_WIDTH: Pixels = px(720.);
 /// A window narrower than this has no room for the list column beside what is open: the list
 /// gives way by itself, and ⌘\ brings it back.
 pub const LIST_GIVES_WAY: f32 = 1200.;
 /// The smallest main window: width, height.
-pub const WINDOW_MIN: (f32, f32) = (1040., 640.);
+pub const WINDOW_MIN: (f32, f32) = (1080., 640.);
 /// The main window when it opens for the first time: width, height.
-pub const WINDOW_DEFAULT: (f32, f32) = (1320., 820.);
+pub const WINDOW_DEFAULT: (f32, f32) = (1360., 840.);
 
 /// Width of a full page in a window `window` wide: what the rail, the sidebar and the page's own
 /// two sides ([`XXL`] each) leave. A page next to the list column has [`LIST_WIDTH`] less.
@@ -380,11 +382,11 @@ pub struct Palette {
     pub rail: Hsla,
     /// An icon at rest: in the rail, next to a row. Not for text.
     pub icon: Hsla,
-    /// The 44 px header strip of the content, from its top to its line.
+    /// The header strip of the content, from its top to its line.
     pub page_grad: [Hsla; 2],
-    /// The flat pale ground of a column of the board.
+    /// The pale ground of a column of the board, at its head.
     pub column: Hsla,
-    /// [`Palette::column`] twice: a column was a gradient up to 0.6.0. Kept for code that reads it.
+    /// The same from its head to its foot.
     pub board_grad: [Hsla; 2],
     /// Progress bars and the mark of the chosen status; `on_accent` is read on it.
     pub navy_grad: [Hsla; 2],
@@ -422,7 +424,9 @@ const DARK_STATUS: [u32; 8] = [
     0x8b92a0, 0x8296c4, 0x4c8dff, 0x2db6c8, 0x56c789, 0xd9a741, 0xff7a70, 0xb58cf0,
 ];
 /// The ground of a column of the board.
-const LIGHT_COLUMN: u32 = 0xf6f7f9;
+const LIGHT_COLUMN: u32 = 0xf6f6f9;
+/// ... and where it ends at its foot, in light: it grows brighter on the way.
+const LIGHT_COLUMN_END: u32 = 0xfafafc;
 const DARK_COLUMN: u32 = 0x0d0f13;
 
 /// Lane colours, the same in both modes.
@@ -464,7 +468,7 @@ impl Palette {
             primary_hover: hex(0x9db5ec, 1.),
             primary_active: hex(0x7794d8, 1.),
             on_primary: hex(0x0b1020, 1.),
-            rail: hex(0x0d0f13, 1.),
+            rail: hex(0x0f1116, 1.),
             icon: hex(0x6e7583, 1.),
             page_grad: [hex(0x151922, 1.), hex(0x11141a, 1.)],
             column: hex(DARK_COLUMN, 1.),
@@ -486,30 +490,30 @@ impl Palette {
         }
     }
 
-    /// Light palette: white pages, and greys of one cool hue that stay close to them.
+    /// Light palette: everything is white, and the few greys of one cool hue stay close to it.
     pub fn light() -> Self {
-        let (accent, ink) = (0x1f3a6e, 0x0f1320);
+        let (accent, ink) = (0x1f3a6e, 0x17181b);
         Self {
             dark: false,
             window: hex(0xffffff, 1.),
             surface: hex(0xffffff, 1.),
-            sidebar: hex(0xfbfbfc, 1.),
-            sidebar_ink: hex(0x3a3f4b, 1.),
-            sidebar_line: hex(0xe8eaee, 1.),
-            sidebar_active: hex(0xeef0f4, 1.),
+            sidebar: hex(0xffffff, 1.),
+            sidebar_ink: hex(0x3c3d42, 1.),
+            sidebar_line: hex(0xe7e7eb, 1.),
+            sidebar_active: hex(0xefeff1, 1.),
             sidebar_active_ink: hex(ink, 1.),
-            list: hex(0xfafafb, 1.),
-            list_hover: hex(0xf0f1f4, 1.),
-            list_active: hex(0xe6eaf3, 1.),
-            hairline: hex(0xe9eaee, 1.),
-            line_strong: hex(0xd9dce3, 1.),
-            muted: hex(0xeff0f3, 1.),
-            hover: hex(ink, 0.035),
-            fill: hex(0xeff0f3, 1.),
-            fill_hover: hex(0xe5e7ec, 1.),
-            fill_active: hex(0xd9dce3, 1.),
+            list: hex(0xffffff, 1.),
+            list_hover: hex(0xf6f6f8, 1.),
+            list_active: hex(0xefeff1, 1.),
+            hairline: hex(0xe7e7eb, 1.),
+            line_strong: hex(0xd6d6db, 1.),
+            muted: hex(0xf2f2f5, 1.),
+            hover: hex(ink, 0.032),
+            fill: hex(0xf2f2f5, 1.),
+            fill_hover: hex(0xeaeaee, 1.),
+            fill_active: hex(0xdddde2, 1.),
             ink: hex(ink, 1.),
-            dim: hex(0x5b6170, 1.),
+            dim: hex(0x5f6067, 1.),
             accent: hex(accent, 1.),
             accent_hover: hex(0x2a4a88, 1.),
             accent_active: hex(0x172d57, 1.),
@@ -520,11 +524,11 @@ impl Palette {
             primary_hover: hex(0x2a4a88, 1.),
             primary_active: hex(0x172d57, 1.),
             on_primary: hex(0xffffff, 1.),
-            rail: hex(0xf7f8fa, 1.),
-            icon: hex(0x808591, 1.),
-            page_grad: [hex(0xffffff, 1.), hex(0xf8f9fb, 1.)],
+            rail: hex(0xffffff, 1.),
+            icon: hex(0x7b7c84, 1.),
+            page_grad: [hex(0xffffff, 1.), hex(0xffffff, 1.)],
             column: hex(LIGHT_COLUMN, 1.),
-            board_grad: [hex(LIGHT_COLUMN, 1.); 2],
+            board_grad: [hex(LIGHT_COLUMN, 1.), hex(LIGHT_COLUMN_END, 1.)],
             navy_grad: [hex(0x243760, 1.), hex(0x10151f, 1.)],
             status: LIGHT_STATUS.map(|c| hex(c, 1.)),
             status_text: [
@@ -691,6 +695,8 @@ fn apply_palette(theme: &mut Theme, p: &Palette, mono: SharedString) {
     theme.focus_ring = false;
     // A scroll bar shows while its content moves, and not at rest.
     theme.scrollbar_mode = ScrollbarMode::Scrolling;
+    // A sheet begins under the line of the page's head and does not lie on it.
+    theme.sheet.margin_top = TITLEBAR;
 
     let c = &mut theme.colors;
     c.background = p.window;
@@ -995,25 +1001,28 @@ mod tests {
     }
 
     #[test]
-    fn the_side_regions_are_close_to_the_page_one_soft_step_each() {
-        for p in [Palette::light(), Palette::dark()] {
-            // The page is the lightest, the sidebar one step below it, the rail one more.
-            let (page, sidebar, rail) = (p.window.l, p.sidebar.l, p.rail.l);
-            assert!(
-                page > sidebar && sidebar > rail,
-                "dark {}: {page} {sidebar} {rail}",
-                p.dark
-            );
-            for (a, b) in [(p.window, p.sidebar), (p.sidebar, p.rail)] {
-                let c = contrast(a, b);
-                assert!((1.01..1.06).contains(&c), "one soft step, dark {}: {c:.3}", p.dark);
-            }
+    fn the_side_regions_are_white_in_light_and_one_soft_step_from_the_page_in_the_dark() {
+        let (light, dark) = (Palette::light(), Palette::dark());
+        let white = hex(0xffffff, 1.);
+        assert_eq!([light.window, light.sidebar, light.rail, light.list], [white; 4]);
+        // The rail and the sidebar are one ground: the buttons of macOS lie over both.
+        assert_eq!(dark.rail, dark.sidebar);
+        let c = contrast(dark.window, dark.sidebar);
+        assert!(
+            dark.window.l > dark.sidebar.l && (1.01..1.06).contains(&c),
+            "one soft step: {c:.3}"
+        );
+        for p in [light, dark] {
             // The chosen row of the sidebar is filled, and softly.
             let c = contrast(p.sidebar, p.sidebar_active);
             assert!((1.05..1.25).contains(&c), "dark {}: {c:.3}", p.dark);
-            // A column of the board is flat.
-            assert_eq!(p.board_grad, [p.column; 2]);
+            // A column of the board begins with its own colour and never gets darker.
+            assert_eq!(p.board_grad[0], p.column);
+            assert!(p.board_grad[1].l >= p.column.l);
         }
+        // Its grey is seen on the white page, and is a light one.
+        let c = contrast(light.window, light.column);
+        assert!((1.03..1.08).contains(&c), "{c:.3}");
     }
 
     #[test]
@@ -1168,8 +1177,9 @@ mod tests {
         assert_eq!(px(RAIL), RAIL_WIDTH);
         assert_eq!(px(SIDEBAR), SIDEBAR_WIDTH);
         assert_eq!(px(PAGE_SIDE), XXL);
-        assert_eq!(PAGE_MIN, 716.);
-        assert_eq!(page_width(WINDOW_DEFAULT.0), 996.);
+        assert_eq!(PAGE_MIN, 744.);
+        assert_eq!(page_width(WINDOW_DEFAULT.0), 1024.);
+        assert_eq!(RAIL_WIDTH, TITLEBAR, "a place of the rail is a square");
         assert!(WINDOW_MIN.0 < WINDOW_DEFAULT.0 && WINDOW_MIN.1 < WINDOW_DEFAULT.1);
     }
 }

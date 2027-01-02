@@ -527,6 +527,18 @@ fn the_board_over_http() {
     assert_eq!(status, 400, "{answer}");
     let (status, answer) = api.try_post(&format!("{path}/run"), json!({ "mode": "plan" }));
     assert_eq!(status, 400, "{answer}");
+    // Its project stays in the list as well: the run would go on where nobody sees it.
+    let project = api.get("board")["issues"][0]["project_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        api.delete(&format!("projects/{project}")),
+        (
+            400,
+            json!({ "error": "a model works on an issue of this project, stop the run first" })
+        )
+    );
     api.post(&format!("{path}/stop"), json!({}));
     let stopped = api.ended(id);
     assert_eq!(

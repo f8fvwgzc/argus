@@ -19,6 +19,7 @@ pub mod app;
 pub mod cli;
 pub mod log;
 pub mod panel;
+pub mod scope;
 pub mod state;
 pub mod theme;
 pub mod tray;

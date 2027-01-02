@@ -41,6 +41,7 @@ pub(crate) fn route(names: &Names, issue: &Issue, mode: Mode) -> Route {
     names.host.providers().route(&Ask {
         work: mode.work(),
         project: &issue.project_id,
+        repository: &issue.repository,
         contexts: &issue.contexts,
         status: Some(issue.status.name()),
         own: issue.pick.as_ref(),

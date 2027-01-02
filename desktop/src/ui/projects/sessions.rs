@@ -21,6 +21,7 @@ use super::{service, style};
 use crate::api::OLDER_ENGINE;
 use crate::api::projects::CodexSession;
 use crate::log::info;
+use crate::scope::Known;
 use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::ui::{icons, parts, widgets};
@@ -32,12 +33,17 @@ enum Item {
     Session(Row),
 }
 
+/// Whose the sessions of the list are: of one repository (`None`), or of several, where each row
+/// says which one it is of.
+#[derive(Clone, Copy)]
+struct Of<'a>(Option<Known<'a>>);
+
 /// A session as the list shows it.
 #[derive(Debug, Clone, PartialEq)]
 struct Row {
     id: SharedString,
     title: SharedString,
-    /// The project, or the branch when the list is one project's.
+    /// The project, or the branch when the list is of one repository.
     badge: SharedString,
     client: String,
     status: String,
@@ -45,11 +51,12 @@ struct Row {
 }
 
 impl Row {
-    fn new(session: &CodexSession, in_project: bool) -> Self {
-        let badge = if in_project {
-            session.branch.clone().unwrap_or_default()
-        } else {
-            session.project.clone()
+    fn new(session: &CodexSession, of: Of) -> Self {
+        let named = || Some(of.0?.get(&session.project_id)?.name.clone());
+        let badge = match of.0 {
+            None => session.branch.clone().unwrap_or_default(),
+            Some(_) if session.project.is_empty() => named().unwrap_or_default(),
+            Some(_) => session.project.clone(),
         };
         Self {
             id: session.id.clone().into(),
@@ -80,7 +87,7 @@ fn of_service<'a>(sessions: Vec<&'a CodexSession>, only: Option<&str>) -> Vec<&'
 }
 
 /// The sessions under the day they were last active on.
-fn items(sessions: &[&CodexSession], in_project: bool, now: i64) -> Vec<Item> {
+fn items(sessions: &[&CodexSession], of: Of, now: i64) -> Vec<Item> {
     let mut items = Vec::with_capacity(sessions.len() + 6);
     let mut day = String::new();
     for session in sessions {
@@ -89,12 +96,12 @@ fn items(sessions: &[&CodexSession], in_project: bool, now: i64) -> Vec<Item> {
             items.push(Item::Day(group.clone().into()));
             day = group;
         }
-        items.push(Item::Session(Row::new(session, in_project)));
+        items.push(Item::Session(Row::new(session, of)));
     }
     items
 }
 
-/// The list column of Projects > Conversations > Sessions.
+/// The list column of Projects > Chats > Sessions.
 pub struct SessionListView {
     state: Entity<AppState>,
     data: Entity<ProjectData>,
@@ -132,9 +139,11 @@ impl SessionListView {
     fn follow(&mut self, cx: &mut Context<Self>) {
         let data = self.data.read(cx);
         let project = data.project_id.clone();
-        let (only, name) = service::chosen(self.state.read(cx)).unzip();
+        let state = self.state.read(cx);
+        let (only, name) = service::chosen(state).unzip();
+        let of = Of((!state.scope().is_one()).then(|| state.known()));
         let listed = of_service(data.listed(), only.as_deref().filter(|_| project.is_some()));
-        let items = items(&listed, project.is_some(), widgets::unix_now());
+        let items = items(&listed, of, widgets::unix_now());
         self.only = name.filter(|_| project.is_some());
         let other = project != self.project;
         if other || items != self.items {
@@ -175,25 +184,17 @@ impl SessionListView {
     }
 
     fn header(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
-        let state = self.state.read(cx);
         let data = self.data.read(cx);
         let sessions = self.items.iter().filter(|i| matches!(i, Item::Session(_))).count() as i64;
-        let (title, total, loading): (SharedString, i64, bool) = match &data.project_id {
-            Some(_) => (
-                state
-                    .current_project()
-                    .map_or_else(|| "Project".into(), |p| p.name.clone().into()),
-                sessions,
-                data.detail.loading,
-            ),
+        let (total, loading) = match &data.project_id {
+            Some(_) => (sessions, data.detail.loading),
             None => (
-                "All sessions".into(),
                 data.all.value.as_ref().map_or(0, |a| a.total.max(sessions)),
                 data.all.loading,
             ),
         };
-        let subtitle = match (total, sessions < total) {
-            (0, _) => String::new(),
+        let words = match (total, sessions < total) {
+            (0, _) => "Sessions".into(),
             (1, _) => "1 session".into(),
             (n, true) => format!("{} sessions, the newest {} shown", widgets::n(n), widgets::n(sessions)),
             (n, false) => format!("{} sessions", widgets::n(n)),
@@ -218,7 +219,7 @@ impl SessionListView {
         actions.push(parts::refresh_button("sessions-refresh", loading, move |_, _, cx| {
             refresh.update(cx, |d, cx| d.refresh(cx))
         }));
-        parts::page_header(title, subtitle, actions, parts::LIST_INSET, p).into_any_element()
+        parts::list_header(words, actions, p).into_any_element()
     }
 
     /// Instead of rows: loading, why not, or nothing yet.
@@ -341,8 +342,7 @@ impl Render for SessionListView {
             .size_full()
             .into_any_element()
         };
-        let only = service::only_line(&self.state, self.only.as_ref(), &p);
-        v_flex().size_full().child(self.header(&p, cx)).children(only).child(
+        v_flex().size_full().child(self.header(&p, cx)).child(
             div()
                 .relative()
                 .flex_1()
@@ -375,13 +375,13 @@ mod tests {
             session("b", now - 1),
             session("c", now - 40 * 86_400),
         );
-        let lines = items(&[&a, &b, &c], false, now);
+        let lines = items(&[&a, &b, &c], Of(Some(Known(&[]))), now);
         // "a" and "b" can fall on two days when the test runs at midnight.
         let days = lines.iter().filter(|i| matches!(i, Item::Day(_))).count();
         assert!((2..=3).contains(&days), "{lines:?}");
         assert_eq!(lines[0], Item::Day("Today".into()));
         assert!(matches!(&lines[1], Item::Session(row) if row.id == "a" && row.badge == "shop"));
-        let inside = items(&[&a], true, now);
+        let inside = items(&[&a], Of(None), now);
         assert!(matches!(&inside[1], Item::Session(row) if row.badge == "main"));
     }
 

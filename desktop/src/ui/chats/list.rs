@@ -97,16 +97,18 @@ impl ChatListView {
             None => div().into_any_element(),
             Some(Line::Head(name)) => parts::list_section(name.clone(), &p).into_any_element(),
             Some(Line::Chat(chat)) => {
-                let selected = self.state.read(cx).place.chat.as_deref() == Some(chat.id.as_str());
+                let place = self.state.read(cx);
+                let (selected, one) = (
+                    place.place.chat.as_deref() == Some(chat.id.as_str()),
+                    place.scope().is_one(),
+                );
                 let (state, id) = (self.state.clone(), SharedString::from(chat.id.clone()));
                 div()
                     .w_full()
                     .px(theme::SM)
-                    .child(
-                        row(chat, self.query.project.is_some(), selected, &p).on_click(move |_, _, cx| {
-                            state.update(cx, |s, cx| s.go(|place| place.chat = Some(id.clone()), cx))
-                        }),
-                    )
+                    .child(row(chat, one, selected, &p).on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.go(|place| place.chat = Some(id.clone()), cx))
+                    }))
                     .into_any_element()
             }
         }
@@ -135,14 +137,17 @@ impl ChatListView {
     fn header(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
         let state = self.state.read(cx);
         let data = self.data.read(cx);
-        let title: SharedString = match state.current_project() {
-            _ if self.query.archived => "Archive".into(),
-            Some(project) => project.name.clone().into(),
-            None => "All chats".into(),
+        let scope = state.scope();
+        let of_these = |chat: &&Thread| match &chat.project_id {
+            Some(id) => scope.takes(id),
+            None => scope.is_all(),
         };
-        let of_these = |chat: &&Thread| self.query.project.is_none() || chat.project_id == self.query.project;
         let archived = self.query.archived;
-        let subtitle = words::at_work(data.open().iter().filter(of_these)).filter(|_| !archived);
+        let words: SharedString = match words::at_work(data.open().iter().filter(of_these)) {
+            _ if archived => "Archive".into(),
+            Some(words) => words.into(),
+            None => "Latest chats".into(),
+        };
         let view = cx.entity();
         let menu =
             parts::icon_button("chats-menu", icons::more(), "What is listed").dropdown_menu(move |menu, _, _| {
@@ -165,11 +170,9 @@ impl ChatListView {
         v_flex()
             .flex_none()
             .w_full()
-            .child(parts::page_header(
-                title,
-                subtitle.unwrap_or_default(),
+            .child(parts::list_header(
+                words,
                 vec![menu.into_any_element(), new.into_any_element()],
-                parts::LIST_INSET,
                 p,
             ))
             .child(div().px(parts::LIST_INSET).pb(theme::SM).child(search))

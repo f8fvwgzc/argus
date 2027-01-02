@@ -137,8 +137,6 @@ pub struct HoldoutLines {
     pub rows: Vec<HoldoutLine>,
     /// No value of any row is known: the card has no table.
     pub unknown: bool,
-    /// The detail says what the share is, so the card's own note is not shown.
-    pub explained: bool,
     /// What the rows are, for the note over them.
     pub reading: String,
     /// The foot under the table; empty when there is nothing to say.
@@ -232,7 +230,6 @@ pub fn proof_lines(proofs: &Proofs) -> HoldoutLines {
         per: "Per conversation",
         rows,
         unknown,
-        explained: proofs.argus.verdict == "off",
         reading,
         note: note.into_iter().flatten().collect::<Vec<_>>().join(" ").into(),
     }
@@ -322,10 +319,7 @@ pub fn holdout_lines(h: &Holdout) -> HoldoutLines {
             .into(),
     ];
     if h.share == 0. {
-        waiting.push(
-            "The share is 0 now, so no conversation is held out and none is measured. Save a share above 0 to start."
-                .into(),
-        );
+        waiting.push("No conversation is held out. Save a share above 0 to start.".into());
     }
     if !note.is_empty() {
         waiting.push(note.into());
@@ -1405,7 +1399,6 @@ impl SavingsView {
             headline,
             detail,
             unknown,
-            explained,
             reading,
             note,
             ..
@@ -1413,17 +1406,22 @@ impl SavingsView {
         let pane = widgets::pane(p)
             .w_full()
             .flex_none()
-            .child(widgets::section_header("Does Argus save?", Some(right), p))
+            .child(widgets::explained_header(
+                "Does Argus save?",
+                match *unknown {
+                    true => HOLDOUT_NOTE.to_string(),
+                    false => format!("{HOLDOUT_NOTE} {reading}"),
+                },
+                Some(right),
+                p,
+            ))
             .when(!headline.is_empty(), |pane| {
                 pane.child(verdict(headline, detail, p).px(theme::LG).pb(theme::MD))
             });
         if *unknown {
-            return pane
-                .when(!explained, |pane| pane.child(cache::note(HOLDOUT_NOTE, p)))
-                .into_any_element();
+            return pane.into_any_element();
         }
-        pane.child(cache::note(format!("{HOLDOUT_NOTE} {reading}"), p))
-            .child(sheet::table_box("holdout-all", &self.arms, self.holdout_row(), cx))
+        pane.child(sheet::table_box("holdout-all", &self.arms, self.holdout_row(), cx))
             .when(!note.is_empty(), |pane| {
                 pane.child(
                     div()
@@ -1502,8 +1500,7 @@ impl SavingsView {
         let pane = widgets::pane(p)
             .w_full()
             .flex_none()
-            .child(widgets::section_header("Tests", None, p))
-            .child(cache::note(TESTS_NOTE, p))
+            .child(widgets::explained_header("Tests", TESTS_NOTE, None, p))
             .children(rows);
         Some(pane.into_any_element())
     }
@@ -1551,8 +1548,7 @@ impl SavingsView {
         widgets::pane(p)
             .w_full()
             .flex_none()
-            .child(widgets::section_header("Prompt cache breaks", None, p))
-            .child(cache::note(BREAKS_NOTE, p))
+            .child(widgets::explained_header("Prompt cache breaks", BREAKS_NOTE, None, p))
             .child(sheet::table_box("causes-all", &self.causes, ROW, cx))
             .into_any_element()
     }
@@ -1821,10 +1817,7 @@ mod tests {
         assert_eq!(lines.headline, "Not measured: no conversation is held out.");
         assert_eq!(lines.detail.len(), 1);
         assert_eq!(lines.note, "", "what cost is belongs to a table");
-        assert!(
-            lines.explained && lines.detail[0].contains("share held out"),
-            "said once, by the daemon"
-        );
+        assert!(lines.detail[0].contains("share held out"), "said once, by the daemon");
         let ideas = idea_lines(&status);
         assert_eq!(
             ideas.iter().map(|line| (line.idea, line.mode)).collect::<Vec<_>>(),
@@ -1833,7 +1826,6 @@ mod tests {
         // A proof that says nothing, from a daemon in the middle of a change.
         let empty = proof_lines(&Proofs::default());
         assert_eq!((empty.headline.as_ref(), empty.detail.len()), (NO_NUMBERS, 0));
-        assert!(!empty.explained);
     }
 
     #[test]
@@ -1857,7 +1849,6 @@ mod tests {
             lines.reading
         );
         assert!(!lines.note.contains("other price weights"), "{}", lines.note);
-        assert!(!lines.explained);
         assert!(lines.reading.contains("prove nothing"), "{}", lines.reading);
     }
 
@@ -2141,7 +2132,7 @@ mod tests {
         assert!(empty.unknown);
         assert_eq!(empty.headline, NO_NUMBERS);
         assert_eq!(empty.detail.len(), 3);
-        assert!(empty.detail[1].contains("The share is 0 now"));
+        assert!(empty.detail[1].contains("No conversation is held out"));
         assert_eq!(
             empty.detail[2],
             "Not enough sessions: each arm needs 30 sessions of the last 30 days."

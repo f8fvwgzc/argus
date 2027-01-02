@@ -94,7 +94,7 @@ impl Afters {
     /// git is asked anew. `at_work`: whether a run changes the files of a folder.
     pub(crate) fn of(&self, host: &dyn Host, id: &str, remote: bool, at_work: &dyn Fn(&Path) -> bool) -> Result<Value> {
         let issue = Rows(host.store()).issue(id)?;
-        let project = host.projects().into_iter().find(|p| p.id == issue.project_id);
+        let project = host.projects().into_iter().find(|p| p.id == issue.works_in());
         let now = host.now();
         let default = project.as_ref().and_then(|p| p.default_branch.clone());
         let worktree = issue.worktree.as_deref().map(Path::new);
@@ -117,7 +117,7 @@ impl Afters {
             None => None,
         };
         let review = host.review(&Work {
-            project_id: &issue.project_id,
+            project_id: issue.works_in(),
             pull_request: pull.as_ref().map(|(pull, _)| pull.number),
             worktree,
             branch: &issue.branch,

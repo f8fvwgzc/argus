@@ -60,6 +60,7 @@ use serde_json::{Value, json};
 
 use crate::api::ApiError;
 use crate::api::board::{KINDS, default_columns};
+use crate::scope::lies_in;
 use crate::state::content_hash;
 use crate::theme::StatusColor;
 use crate::ui::team::samples as team_samples;
@@ -205,7 +206,8 @@ fn columns_of(dir: &Path, changes: &Changes, project: &str) -> Value {
         .unwrap_or_else(|| json!(default_columns()))
 }
 
-/// The list of projects of the files with what was made, changed and removed since.
+/// The list of projects of the files with what was made, changed and removed since. An open one
+/// says what lies in its folder.
 fn projects(dir: &Path, changes: &Changes) -> Result<Value, ApiError> {
     let mut list = read(dir, "projects.json")?;
     if let Some(projects) = list["projects"].as_array_mut() {
@@ -214,15 +216,68 @@ fn projects(dir: &Path, changes: &Changes) -> Result<Value, ApiError> {
                 *project = changed.clone();
             }
         }
-        projects.retain(|project| !project.is_null());
         let new = changes
             .projects
             .iter()
             .filter(|(id, _)| !projects.iter().any(|p| p["id"] == id.as_str()));
-        let new: Vec<Value> = new.map(|(_, p)| p.clone()).filter(|p| !p.is_null()).collect();
+        let new: Vec<Value> = new.map(|(_, p)| p.clone()).collect();
         projects.extend(new);
+        let field = |project: &Value, key: &str| text(project, key).to_string();
+        let mut known: Vec<(String, String)> = projects.iter().map(|p| (field(p, "root"), field(p, "id"))).collect();
+        known.sort();
+        for project in projects.iter_mut() {
+            let (root, id) = (field(project, "root"), field(project, "id"));
+            let inside = known.iter().filter(|(of, _)| *of != root && lies_in(of, &root));
+            let holds = match project["opened"] == true {
+                true => std::iter::once(&id).chain(inside.map(|(_, id)| id)).cloned().collect(),
+                false => Vec::new(),
+            };
+            project["holds"] = json!(holds);
+        }
     }
     Ok(list)
+}
+
+/// What a folder would be as a project, as far as the samples know it. Whether it is there is not
+/// looked at: the folders are invented.
+fn look(dir: &Path, changes: &Changes, query: &str) -> Result<Value, ApiError> {
+    let root = query_param(query, "root").unwrap_or_default();
+    let root = root.trim().trim_end_matches('/');
+    if !root.starts_with('/') {
+        return Err(bad_request(&format!("`root` must be an absolute path, got {root}")));
+    }
+    let list = projects(dir, changes)?;
+    let there = |p: &&Value| p["missing"] != true;
+    let all = || list["projects"].as_array().into_iter().flatten().filter(there);
+    let git = || all().filter(|p| p["key_kind"] != "folder");
+    let around = git().find(|p| lies_in(root, text(p, "root")));
+    let at = around.map_or(root, |p| text(p, "root"));
+    let known = all().find(|p| text(p, "root") == at);
+    let inside = git().filter(|p| around.is_none() && lies_in(text(p, "root"), at));
+    let inside: Vec<Value> = inside
+        .map(|p| json!({ "name": base_name(text(p, "root")), "on": text(p, "current_branch") }))
+        .collect();
+    Ok(json!({
+        "root": at, "name": known.map_or_else(|| base_name(at), |p| text(p, "name")), "git": around.is_some(),
+        "around": at != root, "wide": false, "inside": inside,
+        "services": known.map_or_else(|| json!([]), |p| p["services"].clone()),
+        "opened": known.filter(|p| p["opened"] == true).map(|p| p["id"].clone()),
+    }))
+}
+
+/// The projects somebody removed, without those that an open one holds.
+fn removed(dir: &Path, changes: &Changes) -> Result<Vec<String>, ApiError> {
+    let list = projects(dir, changes)?;
+    let all = list["projects"].as_array().cloned().unwrap_or_default();
+    let held = |id: &str| {
+        let mut holds = all.iter().filter_map(|p| p["holds"].as_array()).flatten();
+        holds.any(|held| held == id)
+    };
+    let gone = changes
+        .projects
+        .iter()
+        .filter(|(id, p)| p["opened"] == false && !held(id));
+    Ok(gone.map(|(id, _)| id.clone()).collect())
 }
 
 /// A listed project.
@@ -581,7 +636,7 @@ fn create_issue(dir: &Path, changes: &mut Changes, body: &Value) -> Result<Value
         "title": "", "body": "", "status": "", "position": 0.0, "contexts": [], "branch": null, "worktree": null,
         "session_id": null, "plan": "", "created_at": now, "updated_at": now,
         "run": { "state": "idle", "mode": null, "use": null, "started_at": 0, "error": null, "last": "" },
-        "use": null, "routes": routes, "column": "", "service": "", "tasks": [],
+        "use": null, "routes": routes, "column": "", "service": "", "tasks": [], "repository": "",
     });
     let mut body = body.clone();
     if body.get("status").is_none() && body["column"].as_str().is_none_or(str::is_empty) {
@@ -661,27 +716,41 @@ fn make_project(dir: &Path, changes: &mut Changes, body: &Value) -> Result<Value
             "graph": null, "services": [], "made": true,
         }),
     };
-    project["made"] = Value::from(true);
+    (project["made"], project["opened"]) = (Value::from(true), Value::from(true));
     if let Some(name) = name {
         project["name"] = Value::from(name);
     }
-    changes
-        .projects
-        .insert(text(&project, "id").to_string(), project.clone());
-    Ok(json!({ "project": project }))
+    let id = text(&project, "id").to_string();
+    changes.projects.insert(id.clone(), project);
+    Ok(json!({ "project": self::project(dir, changes, &id)? }))
 }
 
-/// `POST projects/<id>`: a name, or the services.
+/// `POST projects/<id>`: a name, the services, or another folder.
 fn set_project(dir: &Path, changes: &mut Changes, id: &str, body: &Value) -> Result<Value, ApiError> {
     if !body.is_object() {
-        return Err(bad_request("the request needs a JSON object with `name` or `services`"));
-    }
-    if body.get("name").is_none() && body.get("services").is_none() {
         return Err(bad_request(
-            "give `name` or `services`: nothing else of a project can be set",
+            "the request needs a JSON object with `name`, `services` or `root`",
+        ));
+    }
+    if ["name", "services", "root"].iter().all(|key| body.get(key).is_none()) {
+        return Err(bad_request(
+            "give `name`, `services` or `root`: nothing else of a project can be set",
         ));
     }
     let mut project = project(dir, changes, id)?;
+    if body.get("root").is_some() {
+        let root = text(body, "root").trim().trim_end_matches('/');
+        if !root.starts_with('/') {
+            return Err(bad_request(&format!("`root` must be an absolute path, got {root}")));
+        }
+        let listed = projects(dir, changes)?;
+        let mut listed = listed["projects"].as_array().into_iter().flatten();
+        if let Some(other) = listed.find(|p| p["root"] == root && p["id"] != id) {
+            let name = text(other, "name");
+            return Err(bad_request(&format!("the project {name} has this folder already")));
+        }
+        (project["root"], project["missing"]) = (Value::from(root), Value::from(false));
+    }
     if let Some(name) = name_in(body, 80)? {
         project["name"] = Value::from(match name.is_empty() {
             true => found_name(dir, &project),
@@ -727,32 +796,17 @@ fn set_project(dir: &Path, changes: &mut Changes, id: &str, body: &Value) -> Res
             project["services"] = Value::from(services);
         }
     }
-    changes.projects.insert(id.to_string(), project.clone());
-    Ok(json!({ "project": project }))
+    changes.projects.insert(id.to_string(), project);
+    Ok(json!({ "project": self::project(dir, changes, id)? }))
 }
 
-/// `DELETE projects/<id>`: forgets what is stored of a project. One the user made leaves the
-/// list; another one has its found name and services again.
+/// `DELETE projects/<id>`: it is no open project any more. Its folder, its name and its issues
+/// stay as they are, and are there again when it is opened again.
 fn remove_project(dir: &Path, changes: &mut Changes, id: &str) -> Result<Value, ApiError> {
-    let project = project(dir, changes, id)?;
-    let files = read(dir, "projects.json").unwrap_or_default();
-    let file = files["projects"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|p| p["id"] == id);
-    let stays = file.filter(|p| p["made"] != true);
-    if stays.is_some() && project["made"] != true && !changes.projects.contains_key(id) {
-        return Err(bad_request(
-            "nothing is stored of this project: it is listed because Codex worked in its folder or Argus has a graph \
-             of it",
-        ));
-    }
-    match stays {
-        Some(_) => changes.projects.remove(id),
-        None => changes.projects.insert(id.to_string(), Value::Null),
-    };
-    Ok(json!({ "removed": true, "listed": stays.is_some() }))
+    let mut project = project(dir, changes, id)?;
+    project["opened"] = Value::from(false);
+    changes.projects.insert(id.to_string(), project);
+    Ok(json!({ "removed": true, "listed": false }))
 }
 
 /// What a change answers, and keeps of it in `changes`.
@@ -802,41 +856,62 @@ fn place(dir: &Path, changes: &Changes, id: &str) -> Result<Value, ApiError> {
         return Ok(place);
     }
     let projects = projects(dir, changes)?;
-    let mut listed = projects["projects"].as_array().into_iter().flatten();
-    let Some(project) = listed.find(|p| p["id"] == project) else {
+    let all = || projects["projects"].as_array().into_iter().flatten();
+    let named = |id: &str| all().find(|p| p["id"] == id);
+    let Some(project) = named(text(&issue, "repository")).or_else(|| named(project)) else {
         return Ok(json!({ "state": "gone", "root": null, "inside": [], "set_up": false }));
     };
-    let git = project["key_kind"] == "git";
+    let is_git = |p: &&Value| p["key_kind"] == "git";
+    // The repositories of a folder, and the only one of them that can be meant.
+    let root = text(project, "root");
+    let inside = || all().filter(|p| !is_git(&project) && is_git(p) && lies_in(text(p, "root"), root));
+    let about = format!("{root}/{}", text(&issue, "service"));
+    let takes = match inside().count() {
+        1 => inside().next(),
+        _ => inside().find(|p| lies_in(&about, text(p, "root"))),
+    };
+    let work = Some(project).filter(is_git).or(takes);
     let words = text(&issue, "title").to_lowercase();
     let words: Vec<&str> = words.split(|c: char| !c.is_ascii_alphanumeric()).collect();
     let words: Vec<&str> = words.into_iter().filter(|word| !word.is_empty()).take(6).collect();
     let branch = format!("argus/{}-{}", issue["number"], words.join("-"));
+    let rows = inside()
+        .map(|p| json!({ "name": base_name(text(p, "root")), "root": p["root"], "on": text(p, "current_branch") }));
     Ok(json!({
-        "state": if git { "ready" } else { "folder" },
+        "state": if is_git(&project) { "ready" } else { "folder" },
         "root": project["root"],
-        "on": if git { text(project, "current_branch") } else { "" },
-        "why": "", "inside": [], "takes": "",
-        "set_up": !git,
-        "branch": if git { branch.as_str() } else { "" },
-        "from": if git { "main" } else { "" },
+        "on": if is_git(&project) { text(project, "current_branch") } else { "" },
+        "why": "", "inside": rows.collect::<Vec<_>>(), "takes": takes.map_or("", |p| base_name(text(p, "root"))),
+        "set_up": !is_git(&project) && inside().next().is_none(),
+        "branch": if work.is_some() { branch.as_str() } else { "" },
+        "from": if work.is_some() { "main" } else { "" },
     }))
 }
 
-/// `POST board/issues/<id>/place`: the folder of the project becomes a repository, or the issue
-/// goes to the project of another folder.
+/// `POST board/issues/<id>/place`: the folder of the project becomes a repository, or the work
+/// goes to another folder: one in the folder of the project is noted with the issue, and for
+/// one elsewhere the issue goes to the project of that folder.
 fn take_place(dir: &Path, changes: &mut Changes, id: &str, body: &Value) -> Result<Value, ApiError> {
     let mut issue = issue_now(dir, changes, id)?;
+    let projects = projects(dir, changes)?;
+    let mut listed = projects["projects"].as_array().into_iter().flatten();
+    let project = listed.clone().find(|p| p["id"] == issue["project_id"]);
+    let root = text(body, "root");
     let text = if text(body, "do") == "init" {
-        let projects = projects(dir, changes)?;
-        let mut listed = projects["projects"].as_array().into_iter().flatten();
-        let project = listed.find(|p| p["id"] == issue["project_id"]);
         let mut project = project.cloned().ok_or_else(|| not_found("this project"))?;
         (project["key_kind"], project["current_branch"]) = (json!("git"), json!("main"));
         let said = format!("{} is a git repository now.", text(&project, "name"));
         changes.projects.insert(text(&project, "id").to_string(), project);
         said
+    } else if let Some(inside) = listed.find(|p| {
+        let folder = project.filter(|own| own["key_kind"] == "folder" && own["id"] != p["id"]);
+        p["root"] == root && folder.is_some_and(|own| lies_in(root, text(own, "root")))
+    }) {
+        issue["repository"] = inside["id"].clone();
+        changes.issues.insert(id.to_string(), issue.clone());
+        format!("The work on this issue is in {} now.", text(inside, "name"))
     } else {
-        let made = make_project(dir, changes, &json!({ "root": body["root"] }))?;
+        let made = make_project(dir, changes, &json!({ "root": root }))?;
         issue["project_id"] = made["project"]["id"].clone();
         changes.issues.insert(id.to_string(), issue.clone());
         format!("This issue is in {} now.", text(&made["project"], "name"))
@@ -904,7 +979,7 @@ fn chat_threads(dir: &Path, query: &str) -> Result<Value, ApiError> {
     let mut chats = answer["threads"].take().as_array().cloned().unwrap_or_default();
     chats.retain(|chat| {
         chat["archived"].as_bool().unwrap_or(false) == archived
-            && (project.is_empty() || chat["project_id"] == project.as_str())
+            && (project.is_empty() || project.split(',').any(|id| chat["project_id"] == id))
             && (says(chat, "title") || says(chat, "last"))
     });
     chats.sort_by_key(|chat| std::cmp::Reverse(chat["updated_at"].as_i64()));
@@ -991,12 +1066,31 @@ pub fn answer_in(dir: &Path, changes: &mut Changes, path: &str) -> Result<Vec<u8
     let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
     match segments.as_slice() {
         ["projects"] => encode(&projects(dir, changes)?),
+        ["projects", "look"] => encode(&look(dir, changes, query)?),
         ["projects", id] => {
             let Ok(project) = project(dir, changes, id) else {
                 return Err(not_found(&format!("project-{id}.json")));
             };
             let nothing = || json!({ "sessions": [], "worktrees": [], "branches": [] });
-            let mut detail = read(dir, &format!("project-{id}.json")).unwrap_or_else(|_| nothing());
+            let of = |id: &str| read(dir, &format!("project-{id}.json")).unwrap_or_else(|_| nothing());
+            let mut detail = of(id);
+            // An open one has the sessions of what lies in its folder as well.
+            let held = project["holds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str);
+            let mut sessions: Vec<Value> = Vec::new();
+            for of_id in std::iter::once(*id).chain(held.filter(|held| held != id)) {
+                for mut session in of(of_id)["sessions"].as_array().cloned().unwrap_or_default() {
+                    session["project_id"] = Value::from(of_id);
+                    sessions.push(session);
+                }
+            }
+            if project["holds"].as_array().is_some_and(|holds| holds.len() > 1) {
+                sessions.sort_by_key(|s| std::cmp::Reverse(s["updated_at"].as_i64()));
+            }
+            detail["sessions"] = Value::from(sessions);
             detail["project"] = project;
             if query_param(query, "background").as_deref() != Some("1")
                 && let Some(sessions) = detail.get_mut("sessions").and_then(Value::as_array_mut)
@@ -1106,11 +1200,14 @@ pub fn answer_in(dir: &Path, changes: &mut Changes, path: &str) -> Result<Vec<u8
         ["board"] => {
             let mut board = board(dir, changes)?;
             let project = query_param(query, "project").filter(|id| !id.is_empty());
-            if let Some(project) = &project {
-                for list in ["issues", "contexts"] {
-                    if let Some(list) = board[list].as_array_mut() {
-                        list.retain(|row| row["project_id"] == project.as_str());
-                    }
+            // What was noted for a project that was removed is not among that of all of them.
+            let removed = removed(dir, changes)?;
+            for list in ["issues", "contexts"] {
+                if let Some(list) = board[list].as_array_mut() {
+                    list.retain(|row| match &project {
+                        Some(project) => row["project_id"] == project.as_str(),
+                        None => !removed.iter().any(|id| row["project_id"] == id.as_str()),
+                    });
                 }
             }
             board["columns"] = match &project {
@@ -1308,7 +1405,7 @@ mod tests {
         assert_eq!(shop.services.len(), 4);
         assert!(!shop.made && shop.key_kind == "git");
         assert!(made.made && made.key_kind == "folder" && !made.has_services());
-        assert!(projects.projects.iter().filter(|p| p.made).count() == 1);
+        assert!(projects.projects.iter().filter(|p| p.made).count() == 2);
         assert!(projects.projects.iter().filter(|p| p.has_services()).count() == 1);
         // A project the user made has no file of its own: nothing of Codex is in it.
         let detail: ProjectDetail = get(&project_path(MADE, false));
@@ -1351,7 +1448,7 @@ mod tests {
             assert!(board::KINDS.contains(&issue.status.as_str()));
         }
         let shown: Vec<usize> = (0..5)
-            .map(|at| cards(&own.issues, &own.columns, at, Some(SHOP)).len())
+            .map(|at| cards(&own.issues, &own.columns, at, &crate::scope::Scope::of(SHOP)).len())
             .collect();
         assert_eq!(shown, [2, 2, 3, 1, 1]);
         let issue = |id: &str| own.issues.iter().find(|i| i.id == id).unwrap();
@@ -1386,7 +1483,109 @@ mod tests {
         assert!(!other.issues.is_empty() && other.issues.iter().all(|i| i.project_id != SHOP));
         let all: board::BoardResponse = get(board::board_path());
         assert_eq!(all.columns, board::default_columns());
-        assert_eq!(all.issues.len(), own.issues.len() + other.issues.len() + 1);
+        let folder: board::BoardResponse = get(&board::board_of_path(FOLDER));
+        assert_eq!(
+            all.issues.len(),
+            own.issues.len() + other.issues.len() + folder.issues.len() + 1
+        );
+    }
+
+    /// The project that is a folder with two repositories in it.
+    const FOLDER: &str = "293a4b5c6d7e8f90";
+    const API: &str = "b2c3d4e5f6071829";
+    const DOCS: &str = "c3d4e5f60718293a";
+
+    #[test]
+    fn a_folder_of_the_samples_has_the_repositories_in_it() {
+        use crate::api::projects::{FolderLook, look_path};
+        let projects: ProjectsResponse = get("projects");
+        let known = crate::scope::Known(&projects.projects);
+        let names = |all: Vec<&crate::api::projects::Project>| -> Vec<String> {
+            all.iter().map(|project| project.name.clone()).collect()
+        };
+        assert_eq!(
+            names(known.open()),
+            ["argus-demo", "Field notes", "Payments", "shop-mono"]
+        );
+        let folder = known.get(FOLDER).unwrap();
+        // In the order of their folders.
+        assert_eq!(folder.holds, [FOLDER, DOCS, API]);
+        assert_eq!(names(known.inside(folder)), ["docs-site", "payments-api"]);
+        // What Codex worked in and nobody opened is offered, without what is gone.
+        assert_eq!(names(known.to_open()), ["scratch", "ml-notebooks"]);
+
+        // Its sessions and chats are those of its repositories, each with the one it is of.
+        let detail: ProjectDetail = get(&project_path(FOLDER, false));
+        assert_eq!(detail.sessions.len() as i64, folder.sessions);
+        for id in [API, DOCS] {
+            let own: ProjectDetail = get(&project_path(id, false));
+            let of = detail.sessions.iter().filter(|s| s.project_id == id).count();
+            assert!(of > 0 && of == own.sessions.len(), "{id}");
+        }
+        let list: chat::ThreadsResponse = get(&format!("chat/threads?project={}", folder.holds.join(",")));
+        let of = |id: &str| {
+            list.threads
+                .iter()
+                .filter(|chat| chat.project_id.as_deref() == Some(id))
+                .count()
+        };
+        assert!(of(API) > 0 && of(DOCS) > 0 && of(API) + of(DOCS) == list.threads.len());
+
+        // What a folder is, before it is opened.
+        let look = |root: &str| -> FolderLook { get(&look_path(root)) };
+        let found = look("/Users/dev/src/payments/");
+        let inside: Vec<&str> = found.inside.iter().map(|one| one.name.as_str()).collect();
+        assert_eq!(inside, ["payments-api", "docs-site"]);
+        assert_eq!((found.git, found.opened.as_deref()), (false, Some(FOLDER)));
+        let part = look("/Users/dev/src/shop-mono/apps/web");
+        assert!(part.git && part.around && part.root == "/Users/dev/src/shop-mono");
+        assert_eq!(part.services.len(), 4);
+        let other = look("/Users/dev/scratch");
+        assert!(!other.git && !other.around && other.inside.is_empty() && other.opened.is_none());
+    }
+
+    /// An issue that is worked on in a repository of a folder is on the board of that folder, in
+    /// the column of work, whatever part of it is chosen.
+    #[test]
+    fn what_is_in_progress_is_there_with_each_part_of_its_project() {
+        use crate::ui::board::data::cards;
+        let projects: ProjectsResponse = get("projects");
+        let known = crate::scope::Known(&projects.projects);
+        let board: board::BoardResponse = get(board::board_path());
+        let shown = |project: Option<&str>, repository: Option<&str>, service: Option<&str>, kind: &str| {
+            let scope = known.scope(project, repository, service);
+            let columns = board::default_columns();
+            let at = columns.iter().position(|column| column.kind == kind).unwrap();
+            let ids = cards(&board.issues, &columns, at, &scope);
+            ids.iter().map(|issue| issue.id.clone()).collect::<Vec<_>>()
+        };
+        let works = ["iss03paym"];
+        assert_eq!(shown(Some(FOLDER), None, None, "in_progress"), works);
+        assert_eq!(shown(Some(FOLDER), Some(API), None, "in_progress"), works);
+        assert_eq!(shown(Some(FOLDER), Some(API), Some("src"), "in_progress"), works);
+        assert!(shown(Some(FOLDER), Some(DOCS), None, "in_progress").is_empty());
+        assert!(shown(None, None, None, "in_progress").contains(&works[0].to_string()));
+        // One of the repository itself, from the time when it was a project of its own, and one
+        // about the whole folder.
+        assert_eq!(shown(Some(FOLDER), None, None, "todo"), ["iss02b2c3", "iss01paym"]);
+        assert_eq!(shown(Some(FOLDER), Some(API), None, "todo"), ["iss02b2c3", "iss01paym"]);
+        assert_eq!(shown(Some(FOLDER), Some(DOCS), None, "todo"), ["iss01paym"]);
+        assert_eq!(shown(Some(FOLDER), Some(DOCS), None, "backlog"), ["iss02paym"]);
+
+        // The place of work is chosen among the repositories, and the issue stays on the board.
+        let mut changes = Changes::default();
+        let place: board::WorkPlace = get_with(&mut changes, "board/issues/iss01paym/place");
+        assert_eq!((place.state.as_str(), place.inside.len()), ("folder", 2));
+        assert!(place.takes.is_empty() && !place.set_up);
+        let place: board::WorkPlace = get_with(&mut changes, "board/issues/iss02paym/place");
+        assert_eq!(place.takes, "docs-site");
+        let body = json!({ "do": "use", "root": "/Users/dev/src/payments/docs-site" });
+        let placed: board::Placed = change(&mut changes, "POST", "board/issues/iss01paym/place", body).unwrap();
+        assert_eq!(placed.text, "The work on this issue is in docs-site now.");
+        assert_eq!(
+            (placed.issue.project_id.as_str(), placed.issue.repository.as_str()),
+            (FOLDER, DOCS)
+        );
     }
 
     #[test]
@@ -1969,67 +2168,50 @@ mod tests {
                 .len(),
             4
         );
-        // Removed: it leaves the list, its folder is nobody's business.
-        assert_eq!(
-            remove(&mut changes, &garden.id),
+        // Removed: nobody works with it any more. Its folder is nobody's business, and its issues
+        // leave those of all projects.
+        let gone = || {
             Ok(ProjectRemoved {
                 removed: true,
-                listed: false
+                listed: false,
             })
-        );
-        assert_eq!(listed(&mut changes).len(), before);
-        assert_eq!(
-            remove(&mut changes, &garden.id).unwrap_err(),
-            format!("no such project: {}", garden.id)
-        );
-        // The one of the samples that the user made goes too, and comes back under its id.
-        assert_eq!(
-            remove(&mut changes, MADE),
-            Ok(ProjectRemoved {
-                removed: true,
-                listed: false
-            })
-        );
-        assert!(listed(&mut changes).iter().all(|p| p.id != MADE));
-        assert!(answer_in(&fixture_dir(), &mut changes, &project_path(MADE, false)).is_err());
+        };
+        let open = |changes: &mut Changes, id: &str| {
+            let listed = listed(changes);
+            listed.iter().any(|project| project.id == id && project.is_open())
+        };
+        assert!(open(&mut changes, &garden.id));
+        assert_eq!(remove(&mut changes, &garden.id), gone());
+        assert!(!open(&mut changes, &garden.id));
+        let issues = |changes: &mut Changes| {
+            let board: board::BoardResponse = get_with(changes, board::board_path());
+            board.issues.iter().filter(|issue| issue.project_id == SHOP).count()
+        };
+        let noted = issues(&mut changes);
+        assert!(noted > 0 && open(&mut changes, SHOP));
+        assert_eq!(remove(&mut changes, SHOP), gone());
+        assert!(!open(&mut changes, SHOP) && issues(&mut changes) == 0);
+        // Opened again, it is the same one with all it had.
         let back = post(
             &mut changes,
             &projects_path(),
-            make_project_body("/Users/dev/notes/field-notes", None),
+            make_project_body("/Users/dev/src/shop-mono", None),
+        )
+        .unwrap();
+        assert_eq!((back.id.as_str(), back.name.as_str()), (SHOP, "shop-mono"));
+        assert!(open(&mut changes, SHOP) && issues(&mut changes) == noted);
+
+        // Another folder for a project that is there.
+        let demo = "a1b2c3d4e5f60718";
+        let moved = post(
+            &mut changes,
+            &project_change_path(demo),
+            json!({ "root": "/Users/dev/work/demo/" }),
         )
         .unwrap();
         assert_eq!(
-            (back.id.as_str(), back.name.as_str(), back.made),
-            (MADE, "Field notes", true)
-        );
-
-        // A project that Codex worked in can get a name, and only that is forgotten again.
-        let demo = "a1b2c3d4e5f60718";
-        let nothing = "nothing is stored of this project: it is listed because Codex worked in its folder or Argus has a \
-                       graph of it";
-        assert_eq!(remove(&mut changes, demo).unwrap_err(), nothing);
-        assert_eq!(
-            post(&mut changes, &project_change_path(demo), rename_body("Demo"))
-                .unwrap()
-                .name,
-            "Demo"
-        );
-        assert!(
-            listed(&mut changes)
-                .iter()
-                .any(|p| p.id == demo && p.name == "Demo" && !p.made)
-        );
-        assert_eq!(
-            remove(&mut changes, demo),
-            Ok(ProjectRemoved {
-                removed: true,
-                listed: true
-            })
-        );
-        assert!(
-            listed(&mut changes)
-                .iter()
-                .any(|p| p.id == demo && p.name == "argus-demo")
+            (moved.id.as_str(), moved.name.as_str(), moved.root.as_str()),
+            (demo, "argus-demo", "/Users/dev/work/demo")
         );
 
         // What the engine refuses, in its words.
@@ -2054,9 +2236,13 @@ mod tests {
             words(
                 &mut changes,
                 &project_change_path(demo),
-                json!({ "root": "/elsewhere" })
+                json!({ "root": "/Users/dev/src/shop-mono" })
             ),
-            "give `name` or `services`: nothing else of a project can be set"
+            "the project shop-mono has this folder already"
+        );
+        assert_eq!(
+            words(&mut changes, &project_change_path(demo), json!({ "color": "blue" })),
+            "give `name`, `services` or `root`: nothing else of a project can be set"
         );
         assert_eq!(
             words(
@@ -2301,7 +2487,7 @@ mod tests {
     /// The answers of a daemon that read an invented project, with one guessed key added by hand.
     #[test]
     fn the_samples_of_the_tables_and_of_a_profile_fit_together() {
-        let root = "/Users/dev/src/payments-api";
+        let root = "/Users/dev/src/payments/payments-api";
         let schema_of = |root: &str| format!("schema?repo={}", encode_component(root));
         let known: schema::Known = get(&schema_of(root));
         let ids: Vec<String> = known.databases.iter().map(schema::Database::id).collect();

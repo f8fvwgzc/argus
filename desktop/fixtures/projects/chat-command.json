@@ -8,7 +8,7 @@
    "id": "q-command",
    "title": "Run this command?",
    "command": "npm test -- --watch=false test/retry.test.ts",
-   "cwd": "/Users/dev/src/payments-api",
+   "cwd": "/Users/dev/src/payments/payments-api",
    "reason": "The tests need the network to load the time zone data.",
    "files": [],
    "diff": "",

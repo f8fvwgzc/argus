@@ -102,21 +102,12 @@ impl Render for ReviewListView {
         let p = theme::palette(cx);
         let state = self.state.read(cx);
         let open = state.place.review.clone();
-        let project = state.chosen_project().cloned();
+        let scope = state.scope();
         let data = self.data.read(cx);
-        let reviews: Vec<&AgentReview> = data
-            .reviews()
-            .iter()
-            .filter(|r| project.as_deref().is_none_or(|id| r.project_id == id))
-            .collect();
-        let name = project
-            .as_ref()
-            .and_then(|id| state.project(id))
-            .map(|p| p.name.clone());
-        let subtitle = match reviews.len() {
-            0 => String::new(),
-            1 => "1 review".into(),
-            n => format!("{n} reviews"),
+        let reviews: Vec<&AgentReview> = data.reviews().iter().filter(|r| scope.takes(&r.project_id)).collect();
+        let words = match reviews.len() {
+            0 => "Reviews".into(),
+            n => widgets::counted(n, "review"),
         };
         let add = {
             let state = self.state.clone();
@@ -127,9 +118,9 @@ impl Render for ReviewListView {
         let body = if !reviews.is_empty() {
             let rows = reviews
                 .iter()
-                .map(|r| self.row(r, project.is_none(), open.as_deref() == Some(r.id.as_str()), &p));
+                .map(|r| self.row(r, !scope.is_one(), open.as_deref() == Some(r.id.as_str()), &p));
             // Counted over every review, so only where all of them are listed.
-            let totals = data.reviews.as_ref().filter(|_| project.is_none());
+            let totals = data.reviews.as_ref().filter(|_| scope.is_all());
             let totals = totals.and_then(|r| claims::totals(&r.claim_totals)).map(|text| {
                 div()
                     .id("review-claims")
@@ -167,13 +158,7 @@ impl Render for ReviewListView {
         };
         v_flex()
             .size_full()
-            .child(parts::page_header(
-                name.unwrap_or_else(|| "All reviews".into()),
-                subtitle,
-                vec![add],
-                parts::LIST_INSET,
-                &p,
-            ))
+            .child(parts::list_header(words, vec![add], &p))
             .child(div().flex_1().min_h_0().child(body))
     }
 }

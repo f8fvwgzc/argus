@@ -692,6 +692,16 @@ pub fn pane(p: &Palette) -> Div {
 
 /// The head of a [`pane`]: a name, and what belongs on the right.
 pub fn section_header(title: &str, right: Option<AnyElement>, p: &Palette) -> AnyElement {
+    head(title, None, right, p)
+}
+
+/// [`section_header`] with [`parts::about`] behind the name: what the numbers of the card mean.
+pub fn explained_header(title: &str, about: impl AsRef<str>, right: Option<AnyElement>, p: &Palette) -> AnyElement {
+    let id = SharedString::from(format!("about-{title}"));
+    head(title, Some(parts::about(id, about, p)), right, p)
+}
+
+fn head(title: &str, about: Option<AnyElement>, right: Option<AnyElement>, p: &Palette) -> AnyElement {
     h_flex()
         .w_full()
         .flex_none()
@@ -700,12 +710,15 @@ pub fn section_header(title: &str, right: Option<AnyElement>, p: &Palette) -> An
         .px(theme::LG)
         .py(theme::SM)
         .child(
-            div()
+            h_flex()
                 .flex_1()
+                .min_w_0()
+                .gap(theme::ICON_GAP)
                 .text_size(theme::BODY)
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.ink)
-                .child(title.to_string()),
+                .child(title.to_string())
+                .children(about),
         )
         .children(right)
         .into_any_element()

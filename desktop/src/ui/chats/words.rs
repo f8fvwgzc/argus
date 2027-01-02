@@ -103,7 +103,7 @@ pub fn current(listed: &[Thread], open: &[Thread], query: &ThreadsQuery) -> Vec<
     let search = query.search.to_lowercase();
     let wanted = |t: &Thread| {
         t.archived == query.archived
-            && query.project.as_ref().is_none_or(|p| t.project_id.as_ref() == Some(p))
+            && query.takes(t.project_id.as_deref())
             && (search.is_empty()
                 || t.title.to_lowercase().contains(&search)
                 || t.last.to_lowercase().contains(&search))

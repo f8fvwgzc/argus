@@ -540,15 +540,18 @@ impl Here {
         let words = [
             ("In Codex, choose it with ".to_string(), false),
             ("/model".to_string(), true),
-            (
-                ". A new one is in that menu after five minutes at most; this works at once:".to_string(),
-                false,
-            ),
+            (" or:".to_string(), false),
         ];
         v_flex()
             .w_full()
             .gap(theme::SM)
-            .child(div().text_size(theme::CAPTION).child(rich_text(&words, p.ink, cx)))
+            .child(
+                h_flex()
+                    .gap(theme::ICON_GAP)
+                    .text_size(theme::CAPTION)
+                    .child(rich_text(&words, p.ink, cx))
+                    .child(crate::ui::parts::about("about-local", format!("{LATER} {HONEST}"), p)),
+            )
             .child(
                 h_flex()
                     .w_full()
@@ -560,11 +563,12 @@ impl Here {
                     .child(widgets::mono(command.clone(), cx).flex_1().min_w_0().truncate())
                     .child(copy_chip("local-command", &command)),
             )
-            .child(div().text_size(theme::CAPTION).text_color(p.dim).child(HONEST))
             .into_any_element()
     }
 }
 
+/// Codex asks for the list of models from time to time.
+const LATER: &str = "A new model is in that menu after five minutes at most; the command works at once.";
 /// What nobody should find out after an afternoon of work.
 const HONEST: &str = "Models that fit on a laptop are much weaker at coding than the large ones. They are good for \
                       questions and small changes.";
@@ -587,10 +591,7 @@ impl Render for Here {
             }));
         let mut rows = vec![setting_row(
             "Use models on this computer",
-            Some(
-                "Open-weight models that run here, without an account. Codex gets them from Argus, like all others."
-                    .into(),
-            ),
+            None,
             on.into_any_element(),
             &p,
         )];
@@ -602,7 +603,9 @@ impl Render for Here {
                 .into_any_element()
         }));
         if all.on {
-            rows.push(self.program(&all, &p, cx));
+            if !not_needed(&all) {
+                rows.push(self.program(&all, &p, cx));
+            }
             for model in &all.models {
                 rows.push(self.model(model, &all, &p, cx));
                 rows.extend(self.smaller(model.smaller.as_ref(), &all, &p, cx));
@@ -760,9 +763,46 @@ fn fetched(it: &Getting) -> String {
     }
 }
 
+/// llama.blood is installed and has nothing to do: every model of the list is served by another
+/// program. Its row would only say that no model is in memory, which reads like a fault.
+fn not_needed(all: &LocalModels) -> bool {
+    let program = &all.program;
+    let idle = !matches!(all.server.state.as_str(), "starting" | "running");
+    let elsewhere = !all.models.is_empty() && all.models.iter().all(|model| model.address.is_some());
+    program.offer.is_none() && program.problem.is_none() && idle && elsewhere
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_without_work_has_no_row() {
+        let served = LocalModel {
+            address: Some("http://127.0.0.1:12434/engines/v1".into()),
+            ..Default::default()
+        };
+        let mut all = LocalModels {
+            models: vec![served],
+            ..Default::default()
+        };
+        assert!(not_needed(&all));
+        // It runs, it has a problem, or it is not installed: then there is something to say or do.
+        all.server.state = "running".into();
+        assert!(!not_needed(&all));
+        all.server.state = "stopped".into();
+        all.program.problem = Some("It does not start.".into());
+        assert!(!not_needed(&all));
+        all.program.problem = None;
+        all.program.offer = Some(Offer::default());
+        assert!(!not_needed(&all));
+        all.program.offer = None;
+        // A file of the list needs it, and so does a list that is empty still.
+        all.models.push(LocalModel::default());
+        assert!(!not_needed(&all));
+        all.models.clear();
+        assert!(!not_needed(&all));
+    }
 
     #[test]
     fn a_model_is_told_in_few_words() {

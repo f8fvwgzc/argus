@@ -68,34 +68,36 @@
 //! | `prompts.rs` | `PromptsView` |
 //! | `settings.rs` | `SettingsView` (a place of the main window; its pages are rows of the sidebar) |
 //! | `setup.rs` | `SetupView` (over the main window, see `shell.rs`) |
-//! | `work.rs` | `WorkView` (the Projects icon: picks one of the five views below by the place) |
-//! | `board/` | `BoardView` (Projects > Board, and an open issue) |
-//! | `chats/` | `ChatListView` (list column), `ChatsView` (Projects > Conversations > Chats) |
+//! | `work.rs` | `WorkView` (issues, chats and reviews: picks one of the five views below by the place) |
+//! | `board/` | `BoardView` (Projects > Issues, and an open issue) |
+//! | `chats/` | `ChatListView` (list column), `ChatsView` (Projects > Chats > Chats) |
 //! | `projects/sessions.rs` | `SessionListView` (list column) |
-//! | `projects/page.rs` | `SessionPage` (Projects > Conversations > Sessions: one session) |
-//! | `live.rs` | `LiveListView` (list column), `LiveView` (Projects > Conversations > Live) |
+//! | `projects/page.rs` | `SessionPage` (Projects > Chats > Sessions: one session) |
+//! | `live.rs` | `LiveListView` (list column), `LiveView` (Projects > Chats > Live) |
 //! | `reviewer/` | `ReviewListView` (list column), `ReviewerView` (Projects > Reviews) |
-//! | `team/` | `TeamView` (the Workspaces icon: the frame of its four pages, each a view in a file of its own) |
+//! | `team/` | `TeamView` (Team, and the tab Team of a project: the frame of its four pages, each a view in a file of its own) |
 //! | `providers/` | `ProvidersPage` (a page of Settings), `Picker` |
-//! | `projects/project.rs` | `ProjectView` (the Repository icon: a short header over one of the five below) |
+//! | `projects/project.rs` | `ProjectView` (the pages of a repository: a short header over one of the five below) |
+//! | `projects/head.rs` | the head of a project: its name, Invite, "…" and the tabs |
 //! | `projects/worktrees.rs` | `WorktreesView` |
 //! | `projects/branches.rs` | `BranchesView` |
 //! | `projects/review.rs` | `ReviewView` (the view called Changes) |
-//! | `projects/tables.rs` | `TablesView` |
+//! | `projects/tables.rs` | `TablesView` (the tab Database) |
 //! | `projects/profiles.rs` | `ProfilesView` (Flame graph) |
 //! | `projects/lanes.rs` | `compute_graph(&[Commit]) -> Vec<GraphRow>` (algorithm, no view) |
 //!
 //! # Where the user is
 //!
-//! The rail has four places and Settings (`state::Rail`): **Projects** (work in ONE chosen
-//! project, or in all: its board, its conversations, its reviews), **Repository** (the
-//! repository of the same project), **Dashboard** (the eight pages about the proxy) and
-//! **Workspaces** (what ONE chosen workspace shares: its chat, its branches, its repositories,
-//! its people). A view never compares sections to learn whether it is on the screen: it asks
-//! `AppState` (`shows_board()`, `shows_reviews()`, `shows_chat()`, `shows_sessions()`,
-//! `shows_live()`, `shows_dashboard()`, `shows_repository()`, `shows_repo_tab(tab)`,
-//! `shows_workspaces()`, `shows_workspace_part(part)`), or the place (`place.is_board()`,
-//! `place.is_chats()`, …) where the window need not be visible.
+//! The rail has three places and Settings (`state::Rail`): **Dashboard** (the eight pages about
+//! the proxy), **Projects** and **Team** (`Rail::Workspaces`: what ONE chosen workspace shares, its
+//! chat, its branches, its repositories, its people). Under Projects the sidebar says WHERE: all
+//! projects, one of them, or a repository or a service in it (`scope.rs`). The tabs in the head
+//! (`projects/head.rs`) say WHAT: issues, chats, reviews (`ProjectPart`), the five pages of a
+//! repository (`RepoTab`), and the workspace of the project (`ProjectPart::Team`). A view never
+//! compares sections to learn whether it is on the screen: it asks `AppState` (`shows_board()`,
+//! `shows_reviews()`, `shows_chat()`, `shows_sessions()`, `shows_live()`, `shows_dashboard()`,
+//! `shows_repository()`, `shows_repo_tab(tab)`, `shows_workspaces()`, `shows_workspace_part(part)`),
+//! or the place (`place.is_board()`, `place.is_chats()`, …) where the window need not be visible.
 //!
 //! Around them: `shell.rs` (the window), `rail.rs` (`IconRail`, the icons at its left edge),
 //! `sidebar.rs` (the rows of the chosen icon), `search.rs` (⌘K) and `ask.rs` (its tab "Ask the

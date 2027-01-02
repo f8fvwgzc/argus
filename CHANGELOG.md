@@ -1,5 +1,59 @@
 # Changelog
 
+## v0.10.5 (2027-01-02)
+
+A new layout: one place for projects. A project is a folder you open, and the work on an issue no longer disappears from
+its board.
+
+**Fixed**
+
+- **An issue stays on the board of its project.** When the work on it began in a repository inside the project's folder,
+  Argus moved the issue to a project of that repository. Your project then showed an empty "In progress", and only "All
+  projects" still had the issue. Now it stays, and the card says in which repository the work is. Issues that an older
+  version had moved show in the project again.
+- In full screen the bar with the icons and the sidebar begin at the top of the window: the empty space over them is gone.
+  In a window the line between them no longer runs through the three round buttons of macOS.
+
+**New**
+
+- **Dashboard, Projects, Team** (⌘1, ⌘2, ⌘3) are the places of the app. Projects and Repository are one.
+- **Open a project**: choose a folder. Argus finds the git repositories in it,
+  and the services in each, and shows them under the project. A click on one shows the issues, chats, changes, branches,
+  worktrees, database and flame graph of that part.
+- **Only the projects you opened are listed.** Old worktrees of Codex and deleted folders are gone from the list. Nothing on
+  the disk or in Codex was touched. After the update the list has the projects with issues or contexts, and the
+  ones you had made, named or given services. "Open a project" offers the folders where Codex worked last.
+- **Remove from Argus** works for every project, and **Change folder** gives a project another folder. The issues are kept:
+  open the folder again, and they are back.
+- **The team of a project**: a tab beside its issues, and **Invite** in its head. The form for a new workspace begins with
+  the repositories of the project. Team in the bar at the left has all your workspaces, also those of other people.
+
+**Changed**
+
+- The name of the chosen project stands once, in the head over the tabs, and not on every page.
+- **Only the page has a bar at its top and at its foot**, and all of these bars are 48 points high. Over and under the icons
+  and the sidebar there is nothing any more.
+- The bar at the left edge has icons only and is 48 points wide. Hold the pointer over one to read its name. The dot of the
+  engine stands at its foot.
+- The button that hides the sidebar is the first thing over the page. The buttons for back and forward are gone: ⌘[ and ⌘]
+  do it, and the View menu.
+- Of the tabs only Issues has a number.
+- A column of the board and its cards are at least 288 points wide (188 before).
+- In light mode the pages, the icons' bar and the sidebar are white. A few light grays are left, for a column of the board, a chosen
+  row and a quiet button. Sizes and distances go in steps of 8, with more room between groups than inside them.
+- Fewer words: the sentences that explained a page or a switch are gone, or stand behind a small ⓘ. What costs money, what
+  is deleted and what others may do is still written out.
+- The row of llama.blood shows only when a model needs it, when it runs or when something is wrong with it.
+- The list of a project's chats, sessions and reviews has those of every repository in it.
+- "Tables" is called "Database", "Workspaces" is "Team", "Board" is "Issues".
+
+Everybody in a workspace can update at their own time: nothing changed between computers.
+
+**Tested**: 2,644 tests of the parts of the engine that changed and all 1,060 of the app. Every page was drawn with sample
+data and looked at, in light and dark and in the smallest window. Not tried: the real window with the round buttons of
+macOS and in full screen, this version between real computers of a team, Intel Macs, Windows and Linux.
+
+
 ## v0.10.4 (2027-01-02)
 
 The card "Models on this computer" says which program runs a model, and whether it works.

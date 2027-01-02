@@ -1,4 +1,4 @@
-//! What Conversations > Sessions shows beside its list: the session that is read, or a hint.
+//! What Chats > Sessions shows beside its list: the session that is read, or a hint.
 
 use gpui::{
     AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window, div,
@@ -71,7 +71,7 @@ impl Render for SessionPage {
         let info = data.session(&id).map(|s| {
             // Used where the session does not name its project itself.
             let project = state
-                .current_project()
+                .asked_project()
                 .map(|p| (p.id.clone().into(), p.name.clone().into()));
             SessionInfo::of_session(s, project)
         });

@@ -174,8 +174,7 @@ impl ChatData {
     /// panel when it opens.
     pub fn follow(&mut self, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
-        let (project, refreshes) = (state.chosen_project().cloned(), state.refreshes);
-        let project = project.map(|id| id.to_string());
+        let (project, refreshes) = (state.scope().asked(), state.refreshes);
         if self.query.project != project {
             self.query.project = project;
             self.list_at = None;

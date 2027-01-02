@@ -74,18 +74,18 @@ Where things are in the app:
 
 ```
 ┌───┬────────────────────┬────────────────────────────────────────────────────┐
-│   │ shop             … │ Workspaces / shop / Chat   [My agent …]   [Invite] │
-│   │ Chat               ├────────────────────────────────────────────────────┤
-│   │ Branches         2 │                                                    │
-│ W │ Repositories     2 │   the page that is chosen at the left              │
-│   │ People    2 online │                                                    │
-│   │                    │                                                    │
-│   │ Workspaces         │                                                    │
-│   │ shop               │                                                    │
+│   │ Team               │ Team / shop / Chat         [My agent …]   [Invite] │
+│   │ shop             … ├────────────────────────────────────────────────────┤
+│   │   Chat             │                                                    │
+│ T │   Branches       2 │                                                    │
+│   │   Repositories   2 │   the page that is chosen at the left              │
+│   │   People  2 online │                                                    │
 │   │ New workspace      │                                                    │
 │   │ Join with a link   │                                                    │
 └───┴────────────────────┴────────────────────────────────────────────────────┘
-  W = the icon "Workspaces" in the bar at the left edge (⌘4)
+  T = "Team" in the bar at the left edge (⌘3)
+
+  The workspace of a project is also in the tab "Team" of that project, under Projects (⌘2).
 ```
 
 ## 2. The first ten minutes, for two people
@@ -96,7 +96,7 @@ workspace, Saraa joins, and at the end Bat asks Saraa's agent a question.
 **Before you start**
 
 - Two Macs with Argus 0.9.1, the app and its engine ([how to install](../README.md#2-install-on-macos)).
-  When the engine is older than the app, the page **Workspaces** says so, with the button **Open Updates**.
+  When the engine is older than the app, the page **Team** says so, with the button **Open Updates**.
 - One network for both: the same Wi-Fi or cabled network, or the same VPN. Many guest networks keep
   their computers apart. There it does not work.
 - On the computer whose agent is to answer: Codex 0.180.0 or newer, or Claude Code 2.1.302 or newer,
@@ -106,8 +106,8 @@ workspace, Saraa joins, and at the end Bat asks Saraa's agent a question.
 
 **Bat makes the workspace**
 
-1. Click the icon **Workspaces** in the bar at the left edge, or press ⌘4.
-2. Click **New workspace**.
+1. Open the project under **Projects** and press **Invite**, or click **Team** in the bar at the left edge (⌘3).
+2. Click **New workspace**, when the form is not open yet.
 3. Type a **Name**, here `shop`, and **Your name**, here `Bat`. Under it Argus shows what the others
    will write to reach you: "@bat is you, @bat-agent is your agent."
 4. Under **Repositories** tick `shop-web`. If it is not in the list, click **Choose another folder…**
@@ -137,7 +137,7 @@ The chat of the new workspace opens.
 
 **Saraa joins**
 
-10. On Saraa's computer, click **Workspaces**, then **Join with a link**.
+10. On Saraa's computer, click **Team**, then **Join with a link**.
 11. Paste the **Link**, type the **Code** and **Your name**, here `Saraa`. Look at **Address** as in
     step 5.
 12. Click **Ask to join**. macOS may ask here what it asked in step 6. The dialog says "Looking for
@@ -199,7 +199,7 @@ computer or the network, change nothing yourself: ask the IT team.
 | "192.168.1.31 reached this computer at 17:26." | The network and the firewall let that computer through. When it still does not come in, look at the code and at the request that waits for your **Admit…**. |
 
 **On the computer that wants to join.** Argus looks for the other computer for ten minutes. You can close the
-dialog; the page **Workspaces** shows the request with its reason and **Stop**. When you put something right in these
+dialog; the page **Team** shows the request with its reason and **Stop**. When you put something right in these
 ten minutes, on either computer, it goes on by itself.
 
 | The reason | The one thing to do |
@@ -1071,8 +1071,8 @@ connections, because the program is a new one to it.
 - "Pause all agents" is not in 0.8.0. A person there can ask others to press it.
 
 **After your update from 0.8.0** nothing starts by itself: your agent is off until you choose something else, and
-your workspace, its members and its chat are as before. The page **Team** of a project is now the place
-**Workspaces** in the bar at the left. The repository of the workspace is shown under the name of the workspace
+your workspace, its members and its chat are as before. It is under **Team** in the bar at the left, and in the tab
+**Team** of its project. The repository of the workspace is shown under the name of the workspace
 until somebody renames it on the page **Repositories**.
 
 - macOS can ask again whether Argus may find devices on your local network or accept incoming connections, because

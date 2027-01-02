@@ -63,7 +63,7 @@ use route::Names;
 use rows::{new_id, Rows};
 use run::{Runs, Shown};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use talk::Talks;
@@ -97,6 +97,15 @@ pub trait Host: Send + Sync + 'static {
     fn providers(&self) -> &Providers;
     /// Keep the project `id` as it is listed now, also when its folder becomes a repository.
     fn keep_project(&self, _id: &str) {}
+    /// Somebody notes work for the project `id` now: it is one of theirs from here on, also when
+    /// they had removed it.
+    fn open_project(&self, id: &str) {
+        self.keep_project(id);
+    }
+    /// The projects the user removed: what was noted for them is not among that of all projects.
+    fn removed_projects(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// The name the user gave the project `id`, "" without one.
     fn project_name_given(&self, _id: &str) -> String {
         String::new()
@@ -246,7 +255,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// The position behind the last issue of a kind, which is behind the last one of each
-/// of its columns.
+/// of its columns. `issues`: of all projects, as the board of a folder has those of the
+/// projects in it too.
 fn end_of(issues: &[Issue], kind: Status) -> f64 {
     issues
         .iter()
@@ -266,7 +276,7 @@ fn move_to(rows: &Rows, issue: &mut Issue, kind: Status) -> Result<()> {
         }
     }
     issue.status = kind;
-    issue.position = end_of(&rows.issues(&issue.project_id)?, kind);
+    issue.position = end_of(&rows.issues("")?, kind);
     Ok(())
 }
 
@@ -368,6 +378,7 @@ fn issue_json(names: &Names, issue: &Issue, run: &Shown, engine: &str) -> Value 
         "created_at": issue.created_at, "updated_at": issue.updated_at, "run": run,
         "use": issue.pick, "routes": route::all(names, issue),
         "column": issue.column, "service": issue.service, "tasks": issue.tasks,
+        "repository": issue.repository,
     });
     if let Some(queue) = &issue.queue {
         shown["queue"] = queue_json(queue, engine, run.state == run::State::Running);
@@ -403,6 +414,13 @@ impl Board {
     /// `formerly` leads from the ids they had to those they have. How many issues went.
     pub fn gather(&self, host: &dyn Host, formerly: &HashMap<String, String>) -> Result<usize> {
         self.shared.gather(host, formerly)
+    }
+
+    /// Whether a model works on an issue of one of `projects` right now.
+    pub fn works_for(&self, host: &dyn Host, projects: &[String]) -> Result<bool> {
+        let issues = Rows(host.store()).issues("")?;
+        let mut of_them = issues.iter().filter(|i| projects.contains(&i.project_id));
+        Ok(of_them.any(|i| self.shared.runs.running(&i.id)))
     }
 
     /// Whether a run changes files in the worktree `dir` right now. One that plans
@@ -480,8 +498,12 @@ impl Board {
         // The runs first, as in `answer`.
         let runs = self.shared.runs.all_shown();
         let rows = Rows(host.store());
-        let mut issues = rows.issues(project_id)?;
-        let contexts = rows.contexts(project_id)?;
+        let (mut issues, mut contexts) = (rows.issues(project_id)?, rows.contexts(project_id)?);
+        if project_id.is_empty() && !(issues.is_empty() && contexts.is_empty()) {
+            let removed = host.removed_projects();
+            issues.retain(|issue| !removed.contains(&issue.project_id));
+            contexts.retain(|context| !removed.contains(&context.project_id));
+        }
         let columns = match project_id {
             "" => default_columns(),
             project_id => rows.columns(project_id)?,
@@ -580,10 +602,10 @@ impl Board {
                 issue.column = column.to_string();
             }
             let others = rows.issues(&issue.project_id)?;
-            issue.position = end_of(&others, issue.status);
+            issue.position = end_of(&rows.issues("")?, issue.status);
             rows.add_issue(&mut issue, &others)?;
         }
-        host.keep_project(&issue.project_id);
+        host.open_project(&issue.project_id);
         // Its first run finds the graph ready then, or almost.
         host.prepare(&project.root);
         // Without the lock: the name of a project can take git a while.
@@ -597,14 +619,15 @@ impl Board {
 
     fn update_issue(&self, host: &dyn Host, id: &str, body: &Value) -> Result<Value> {
         let f = Fields::of(body)?;
-        let project_id = Rows(host.store()).issue(id)?.project_id;
+        let before = Rows(host.store()).issue(id)?;
+        let (works_in, project_id) = (before.works_in().to_string(), before.project_id);
         f.stays_in(&project_id)?;
         let (title, text, plan) = (f.title()?, f.long("body")?, f.long("plan")?);
         let (status, position, contexts) = (f.status()?, f.position()?, f.contexts()?);
         let (branch, pick) = (f.branch()?, f.pick()?);
         let (column, service, tasks) = (f.column()?, f.service()?, f.tasks()?);
         let worktree = match f.worktree()? {
-            Some(sent) => Some(checked_worktree(host, &project_id, sent)?),
+            Some(sent) => Some(checked_worktree(host, &works_in, sent)?),
             None => None,
         };
         let change = |rows: &Rows, issue: &mut Issue| {
@@ -624,7 +647,7 @@ impl Board {
                 let moved = status != issue.status || column != issue.column;
                 (issue.status, issue.column) = (status, column);
                 if moved && position.is_none() {
-                    issue.position = end_of(&rows.issues(&project_id)?, status);
+                    issue.position = end_of(&rows.issues("")?, status);
                 }
             }
             if let Some(position) = position {
@@ -657,6 +680,11 @@ impl Board {
                 issue.pick = pick;
             }
             if let Some(service) = service {
+                // It may be a part of another repository in the folder: the one it is in is
+                // looked for when work starts.
+                if service != issue.service && issue.worktree.is_none() {
+                    issue.repository.clear();
+                }
                 issue.service = service;
             }
             if let Some(tasks) = tasks {
@@ -685,7 +713,15 @@ impl Board {
             issue.updated_at = host.now();
             Ok(())
         };
-        self.answer(host, id, || self.shared.change_issue(host, id, change))
+        self.answer(host, id, || {
+            let issue = self.shared.change_issue(host, id, change)?;
+            let now = issue.works_in();
+            if now != works_in {
+                self.shared
+                    .moved(host, std::slice::from_ref(&issue), &works_in, now, false);
+            }
+            Ok(issue)
+        })
     }
 
     /// Delete an issue, its conversation and what was remembered of its runs. Its
@@ -693,11 +729,13 @@ impl Board {
     fn delete_issue(&self, host: &dyn Host, id: &str) -> Result<Value> {
         let _writes = lock(&self.shared.writes);
         let rows = Rows(host.store());
-        let project_id = rows.issue(id)?.project_id;
+        let issue = rows.issue(id)?;
         if self.shared.runs.running(id) {
             bail!("a model works on this issue, stop the run first");
         }
-        forget_episodes(host.store(), &project_id, id)?;
+        for project in HashSet::from([issue.works_in(), &issue.project_id]) {
+            forget_episodes(host.store(), project, id)?;
+        }
         rows.delete_issue(id)?;
         self.shared.runs.forget(id);
         self.shared.runs.refine_drop(id);
@@ -727,7 +765,7 @@ impl Board {
             let _writes = lock(&self.shared.writes);
             Rows(host.store()).add_context(&context)?;
         }
-        host.keep_project(&context.project_id);
+        host.open_project(&context.project_id);
         Ok(context_json(&context))
     }
 

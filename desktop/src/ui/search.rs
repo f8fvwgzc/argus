@@ -373,34 +373,41 @@ impl SearchPanel {
         };
         window.close_dialog(cx);
         self.closed(cx);
-        self.state.update(cx, |s, cx| match target {
-            Target::Project(id) => s.select_project(id, cx),
+        self.state.update(cx, |s, cx| {
             // The chosen project stays when the result is its own; else the result's project
             // takes its place, so the list beside the result has it ([`Place::hold`]).
-            Target::Session(project, id) => s.go(
-                |place| {
-                    place.show_conversations(ConvKind::Sessions);
-                    place.hold(project.as_deref());
-                    place.session = Some(id);
-                },
-                cx,
-            ),
-            Target::Issue(project, id) => s.go(
-                |place| {
-                    place.show_part(ProjectPart::Board);
-                    place.hold(Some(&project));
-                    place.issue = Some(id);
-                },
-                cx,
-            ),
-            Target::Review(project, id) => s.go(
-                |place| {
-                    place.show_part(ProjectPart::Reviews);
-                    place.hold(Some(&project));
-                    place.review = Some(id);
-                },
-                cx,
-            ),
+            let home = s.home_of(match &target {
+                Target::Project(id) => Some(id),
+                Target::Session(project, _) => project.as_deref(),
+                Target::Issue(project, _) | Target::Review(project, _) => Some(project),
+            });
+            match target {
+                Target::Project(id) => s.select_project(id, cx),
+                Target::Session(_, id) => s.go(
+                    |place| {
+                        place.show_conversations(ConvKind::Sessions);
+                        place.hold(&home);
+                        place.session = Some(id);
+                    },
+                    cx,
+                ),
+                Target::Issue(_, id) => s.go(
+                    |place| {
+                        place.show_part(ProjectPart::Board);
+                        place.hold(&home);
+                        place.issue = Some(id);
+                    },
+                    cx,
+                ),
+                Target::Review(_, id) => s.go(
+                    |place| {
+                        place.show_part(ProjectPart::Reviews);
+                        place.hold(&home);
+                        place.review = Some(id);
+                    },
+                    cx,
+                ),
+            }
         });
     }
 

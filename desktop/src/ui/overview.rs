@@ -400,7 +400,7 @@ impl OverviewView {
             _ => false,
         };
         if !same {
-            (self.projects, self.seen) = (project_rows(state.projects_sorted()), state.projects.clone());
+            (self.projects, self.seen) = (project_rows(state.projects_at_hand()), state.projects.clone());
         }
     }
 
@@ -498,7 +498,7 @@ impl OverviewView {
         let (view, refresh) = (cx.entity(), cx.entity());
         let line = match &self.shown {
             Some(series) => hero(&series.totals, &series.range).line,
-            None => "The tokens Codex used, and what Argus saved".into(),
+            None => String::new(),
         };
         parts::page_header(
             "Dashboard",
@@ -573,7 +573,7 @@ impl OverviewView {
         };
         let days = card(
             "Activity",
-            "Codex requests, day by day",
+            "",
             None,
             charts::day_map(year, WeekGrid::fit(page - CARD_SIDES, charts::DAY_NAMES), p),
             p,
@@ -583,8 +583,8 @@ impl OverviewView {
             _ => (page, charts::DAY_NAMES),
         };
         let caption = match year.cached_this_week() {
-            Some(share) => format!("Tokens per week · {share} of this week's input came from the cache"),
-            None => "Tokens per week".into(),
+            Some(share) => format!("{share} of this week's input came from the cache"),
+            None => String::new(),
         };
         let bars = charts::week_bars(year, WeekGrid::fit(width - CARD_SIDES, left), p);
         let weeks = card("Over time", caption, None, bars, p);
@@ -676,13 +676,7 @@ impl OverviewView {
             })
             .on_click(move |_, _, cx| state.update(cx, |s, cx| s.select_project_sessions(id.clone(), cx)))
         });
-        card(
-            "Projects",
-            "Codex sessions in each folder",
-            None,
-            v_flex().children(none).children(rows),
-            p,
-        )
+        card("Projects", "", None, v_flex().children(none).children(rows), p)
     }
 
     fn live_now(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
@@ -697,7 +691,7 @@ impl OverviewView {
         });
         card(
             "Live now",
-            "Sessions that were just active, and how full their context is",
+            "",
             None,
             v_flex()
                 .children(none)
@@ -724,10 +718,11 @@ impl OverviewView {
             .tooltip(move |window, cx| Tooltip::new(title.clone()).build(window, cx))
             .on_click(move |_, _, cx| {
                 state.update(cx, |s, cx| {
+                    let home = s.home_of(project.as_deref());
                     s.go(
                         |place| {
                             place.show_conversations(ConvKind::Live);
-                            place.hold(project.as_deref());
+                            place.hold(&home);
                             place.live = Some(id.clone());
                         },
                         cx,
@@ -890,7 +885,7 @@ fn week(year: &Year, p: &Palette) -> AnyElement {
     ];
     card(
         "Last 7 days",
-        "Compared with the 7 days before",
+        "",
         None,
         h_flex().items_start().gap(theme::SM).children(stats),
         p,
@@ -937,7 +932,7 @@ fn mix(series: &UsageSeries, p: &Palette) -> AnyElement {
     });
     card(
         "Token mix",
-        format!("Where the tokens of {} went", words(&series.range)),
+        "",
         None,
         v_flex()
             .gap(theme::LG)

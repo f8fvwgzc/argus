@@ -446,7 +446,8 @@ fn an_issue_stands_in_a_column() {
     assert_eq!(b.read(id), before);
     // In a project without columns of its own, the six are the columns.
     let other = make(json!({ "project_id": "p2", "title": "There", "column": "hold" }));
-    assert_eq!(place(&other), at("hold", "hold", 1.0));
+    // Behind the one of the other project: a board can have the issues of several.
+    assert_eq!(place(&other), at("hold", "hold", 2.0));
     let error = b.refused(
         "POST",
         "board/issues",

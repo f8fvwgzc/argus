@@ -192,6 +192,7 @@ fn ask(work: Work) -> Ask<'static> {
     Ask {
         work,
         project: "p1",
+        repository: "",
         contexts: &[],
         status: None,
         own: None,

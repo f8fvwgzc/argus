@@ -1,5 +1,5 @@
 //! The header over a session that is read: where it belongs, its title, its model, tokens, folder
-//! and dates. The sessions and the live sessions of Conversations show the same one.
+//! and dates. The sessions and the live sessions of the tab Chats show the same one.
 
 use std::path::PathBuf;
 

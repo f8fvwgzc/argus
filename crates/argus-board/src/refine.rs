@@ -14,7 +14,7 @@ use crate::route::{route, Names};
 use crate::rows::Rows;
 use crate::run::Stopper;
 use crate::start::{check_length, cli_start, folder, is_named};
-use crate::{follow, project, tasks, Call, Host, Shared};
+use crate::{follow, tasks, Call, Host, Shared};
 use anyhow::{anyhow, bail, Result};
 use argus_providers::{ApiAsk, ProviderId};
 use serde::Serialize;
@@ -89,7 +89,8 @@ impl Shared {
                 issue.tasks.len()
             );
         };
-        let project = project(&**host, &issue.project_id)?;
+        let project = crate::ground::to_work(&**host, &issue)?;
+        let issue = self.as_worked(&**host, issue);
         let pick = route(&Names::of(&**host), &issue, Mode::Plan).usable()?;
         let prompt = prompt::refine(&issue, place, &ideas).ok_or_else(|| anyhow!("no such task"))?;
         check_length(&prompt)?;

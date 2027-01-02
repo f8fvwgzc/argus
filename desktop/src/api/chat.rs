@@ -310,6 +310,15 @@ pub fn chat_path() -> &'static str {
     "chat"
 }
 
+impl ThreadsQuery {
+    /// A chat of the project `id` (`None`: of none) is asked for. `project` holds one id, or
+    /// several with commas between them: a folder and the repositories in it.
+    pub fn takes(&self, id: Option<&str>) -> bool {
+        let asked = self.project.as_deref();
+        asked.is_none_or(|ids| id.is_some_and(|id| ids.split(',').any(|one| one == id)))
+    }
+}
+
 /// `chat/threads?…`.
 pub fn threads_path(query: &ThreadsQuery) -> String {
     let mut parts = Vec::new();

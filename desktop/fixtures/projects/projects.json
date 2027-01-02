@@ -22,12 +22,34 @@
     "symbols": 9120
    },
    "services": [],
-   "made": false
+   "made": false,
+   "opened": true
+  },
+  {
+   "id": "293a4b5c6d7e8f90",
+   "name": "Payments",
+   "root": "/Users/dev/src/payments",
+   "key_kind": "folder",
+   "missing": false,
+   "remote_url": null,
+   "default_branch": null,
+   "current_branch": null,
+   "sessions": 7,
+   "running": 0,
+   "waiting": 1,
+   "worktrees": 0,
+   "dirty_worktrees": 0,
+   "last_activity": 1797479700,
+   "state": "needs_you",
+   "graph": null,
+   "services": [],
+   "made": true,
+   "opened": true
   },
   {
    "id": "b2c3d4e5f6071829",
    "name": "payments-api",
-   "root": "/Users/dev/src/payments-api",
+   "root": "/Users/dev/src/payments/payments-api",
    "key_kind": "git",
    "missing": false,
    "remote_url": "https://github.com/example/payments-api.git",
@@ -36,7 +58,7 @@
    "sessions": 4,
    "running": 0,
    "waiting": 1,
-   "worktrees": 2,
+   "worktrees": 1,
    "dirty_worktrees": 1,
    "last_activity": 1797479700,
    "state": "needs_you",
@@ -45,12 +67,13 @@
     "symbols": 3100
    },
    "services": [],
-   "made": false
+   "made": false,
+   "opened": false
   },
   {
    "id": "c3d4e5f60718293a",
    "name": "docs-site",
-   "root": "/Users/dev/src/docs-site",
+   "root": "/Users/dev/src/payments/docs-site",
    "key_kind": "git",
    "missing": false,
    "remote_url": "git@github.com:example/docs-site.git",
@@ -68,7 +91,8 @@
     "symbols": 410
    },
    "services": [],
-   "made": false
+   "made": false,
+   "opened": false
   },
   {
    "id": "d4e5f60718293a4b",
@@ -88,7 +112,8 @@
    "state": "idle",
    "graph": null,
    "services": [],
-   "made": false
+   "made": false,
+   "opened": false
   },
   {
    "id": "e5f60718293a4b5c",
@@ -108,7 +133,8 @@
    "state": "idle",
    "graph": null,
    "services": [],
-   "made": false
+   "made": false,
+   "opened": false
   },
   {
    "id": "f60718293a4b5c6d",
@@ -131,7 +157,8 @@
     "symbols": 0
    },
    "services": [],
-   "made": false
+   "made": false,
+   "opened": false
   },
   {
    "id": "0718293a4b5c6d7e",
@@ -171,7 +198,8 @@
      "path": "services/worker"
     }
    ],
-   "made": false
+   "made": false,
+   "opened": true
   },
   {
    "id": "18293a4b5c6d7e8f",
@@ -191,7 +219,8 @@
    "state": "idle",
    "graph": null,
    "services": [],
-   "made": true
+   "made": true,
+   "opened": true
   }
  ]
 }

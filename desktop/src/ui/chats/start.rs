@@ -176,7 +176,7 @@ impl StartView {
             return;
         }
         let there = |p: &&Project| !p.missing;
-        let listed = state.chosen_project().cloned();
+        let listed = state.scoped_project().map(|p| SharedString::from(p.id.clone()));
         let project = if self.choice.list_moved(&listed) {
             listed.as_ref().and_then(|id| state.project(id)).filter(there)
         } else if self.choice.folder.is_none() {
@@ -334,7 +334,9 @@ impl StartView {
             None => None,
         };
         let projects = state.projects_sorted().into_iter().filter(|p| !p.missing);
-        let projects: Vec<(SharedString, String)> = projects.map(|p| (p.id.clone().into(), p.name.clone())).collect();
+        let projects: Vec<(SharedString, String)> = projects
+            .map(|p| (p.id.clone().into(), state.known().full_name(p)))
+            .collect();
         let (view, current) = (cx.entity(), self.choice.folder.clone());
         parts::head_button("chat-folder")
             .label(name.unwrap_or_else(|| "Choose a folder".into()))

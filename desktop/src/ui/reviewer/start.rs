@@ -123,13 +123,16 @@ impl Choice {
     }
 }
 
+/// What the sidebar has chosen: a project, and the repository of it that can be reviewed.
+type Followed = (SharedString, Option<SharedString>);
+
 /// The page that starts a review.
 pub struct StartView {
     state: Entity<AppState>,
     data: Entity<ReviewData>,
     project: Option<SharedString>,
     /// The project of the sidebar this page took last: another one there is taken again.
-    followed: Option<SharedString>,
+    followed: Option<Followed>,
     /// The number of the wish of an issue's page that was taken last ([`ReviewOf`]).
     wished: u64,
     kind: Kind,
@@ -175,32 +178,28 @@ impl StartView {
 
     /// Takes the project that is chosen in the sidebar, each time another one is chosen there;
     /// between two such choices the page's own choice stands. With all projects shown, the
-    /// first time, it takes the first project there is.
+    /// first time, it takes the first project there is. A folder without a repository leaves it
+    /// with none: a review of another project is not what was asked for.
     fn follow(&mut self, cx: &mut Context<Self>) {
         let state = self.state.read(cx);
         if state.place.is_reviews() {
-            let there = |p: &&crate::api::projects::Project| !p.missing;
+            let there = |p: &&crate::api::projects::Project| !p.missing && p.is_repository();
+            let id = |p: &crate::api::projects::Project| SharedString::from(p.id.clone());
             let chosen = state
                 .current_project()
-                .filter(there)
-                .map(|p| SharedString::from(p.id.clone()));
-            let moved = chosen.is_some() && self.followed != chosen;
-            let project = if moved {
-                chosen.clone()
-            } else if self.project.is_none() {
-                let first = state.projects_sorted().into_iter().find(there);
-                first.map(|p| SharedString::from(p.id.clone()))
-            } else {
-                None
-            };
+                .map(|project| (id(project), state.current_repository().filter(there).map(id)));
+            let first = || state.projects_sorted().into_iter().find(there).map(id);
+            let project = next(&self.followed, &chosen, self.project.is_some(), first);
             if state.projects.is_some() {
                 self.followed = chosen;
             }
             // An issue's page asked for a review of its work: its project, and its pull request
             // or worktree chosen. Taken once; what the user picks after it stands.
             let wish = state.review_of.clone().filter(|wish| wish.serial != self.wished);
-            if let Some(project) = project {
-                self.choose_project(project, cx);
+            match project {
+                Some(Some(project)) => self.choose_project(project, cx),
+                Some(None) => (self.project, self.choice) = (None, Choice::default()),
+                None => {}
             }
             if let Some(wish) = wish {
                 self.wished = wish.serial;
@@ -262,8 +261,8 @@ impl StartView {
         let projects: Vec<(SharedString, String)> = state
             .projects_sorted()
             .into_iter()
-            .filter(|p| !p.missing)
-            .map(|p| (p.id.clone().into(), p.name.clone()))
+            .filter(|p| !p.missing && p.is_repository())
+            .map(|p| (p.id.clone().into(), state.known().full_name(p)))
             .collect();
         let (view, current) = (cx.entity(), self.project.clone());
         parts::head_button("review-project")
@@ -522,6 +521,28 @@ impl StartView {
     }
 }
 
+/// What the page reviews when the sidebar went from `before` to `now`, each the project that is
+/// chosen there with its repository; `None`: what it has stays. `first`: for all projects.
+fn next(
+    before: &Option<Followed>,
+    now: &Option<Followed>,
+    has_one: bool,
+    first: impl FnOnce() -> Option<SharedString>,
+) -> Option<Option<SharedString>> {
+    match now {
+        Some((_, repository)) => (before != now).then(|| repository.clone()),
+        None => (!has_one).then(first),
+    }
+}
+
+/// Why there is nothing to choose: `chosen` is the name of the project that is shown.
+fn nothing_to_review(chosen: Option<&str>) -> String {
+    match chosen {
+        Some(name) => format!("{name} has no git repository, so there is no change to review in it."),
+        None => "No project has a git repository. Open one with Open a project in the sidebar.".to_string(),
+    }
+}
+
 /// A sentence in place of a list, or over it.
 fn hint(text: impl Into<SharedString>, p: &Palette) -> AnyElement {
     div()
@@ -554,12 +575,17 @@ fn skeleton() -> AnyElement {
 impl Render for StartView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::palette(cx);
-        let no_model = self.blocked(cx);
+        let without = self.project.is_none();
+        let no_model = self.blocked(cx).filter(|_| !without);
         let data = self.data.read(cx);
         let starting = data.starting;
         let targets = data.targets.value.clone();
         let error = data.targets.error.clone();
         let choices = match (self.kind, &targets, error) {
+            _ if without && self.state.read(cx).projects.is_some() => {
+                let chosen = self.state.read(cx).current_project();
+                hint(nothing_to_review(chosen.map(|project| project.name.as_str())), &p)
+            }
             (_, None, Some(error)) => hint(format!("Not available: {error}"), &p),
             (Kind::Worktree, _, _) => self.worktrees(&p, cx),
             (_, None, None) => skeleton(),
@@ -567,7 +593,7 @@ impl Render for StartView {
             (Kind::Branches, Some(targets), _) => self.branches(targets, &p, cx),
             (Kind::Commits, Some(targets), _) => self.commits(targets, &p, cx),
         };
-        let ready = no_model.is_none() && !starting && self.target(cx).is_some();
+        let ready = !without && no_model.is_none() && !starting && self.target(cx).is_some();
         let selected = Kind::ALL.iter().position(|k| *k == self.kind).unwrap_or(0);
         let start = Button::new("review-start")
             .label(if starting { "Starting…" } else { "Start review" })
@@ -640,6 +666,25 @@ mod tests {
 
     use super::*;
     use crate::api::reviewer::TargetCommit;
+
+    #[test]
+    fn a_folder_without_a_repository_leaves_the_page_with_none() {
+        let shop = Some(("shop".into(), Some("shop".into())));
+        let notes = Some(("notes".into(), None));
+        let first = || Some(SharedString::from("first"));
+        // Another project is chosen in the sidebar: its repository, or none at all.
+        assert_eq!(next(&None, &shop, false, first), Some(Some("shop".into())));
+        assert_eq!(next(&shop, &notes, true, first), Some(None));
+        assert_eq!(next(&notes, &shop, false, first), Some(Some("shop".into())));
+        // The same one again: what was picked on the page stays.
+        assert_eq!(next(&shop, &shop, true, first), None);
+        assert_eq!(next(&notes, &notes, false, first), None);
+        // All projects: the first one, unless there is one already.
+        assert_eq!(next(&notes, &None, false, first), Some(Some("first".into())));
+        assert_eq!(next(&shop, &None, true, first), None);
+        assert!(nothing_to_review(Some("notes")).starts_with("notes has no git repository"));
+        assert!(nothing_to_review(None).starts_with("No project has"));
+    }
 
     fn targets() -> Targets {
         let commit = |sha: &str| TargetCommit {

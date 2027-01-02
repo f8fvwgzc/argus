@@ -20,95 +20,119 @@ framework Zed is built on. It replaces the browser page for daily use. The page 
 | TLS | The app speaks plain HTTP to `127.0.0.1` only (`ureq` with `default-features = false`). GitHub calls happen in the CLI. |
 | Menu bar | gpui 0.3.0 has no status-item API, so `NSStatusItem` is created with `objc2-app-kit` on the main thread inside `Application::run`. Clicks go through a `futures` mpsc channel into a `cx.spawn` loop. Never call `AsyncApp::update` from an AppKit callback. |
 | Lifetime | `QuitMode::Explicit`. Closing the window keeps Argus in the menu bar and switches the activation policy to `Accessory` (no Dock icon); opening a window switches to `Regular`. Quit only from the menu bar panel, the app menu or Cmd-Q. The proxy is a LaunchAgent, so it keeps running when the app quits (JetBrains Toolbox model). |
-| Look | One window (section 2): a rail of icons, a sidebar whose content follows the chosen icon, a list column where a page has a list, and the content. White pages, a rail and a sidebar close to white with slim light lines between them, navy as the accent and as the main button, the colours of the statuses on chips and counts, no app name drawn anywhere in the window. |
+| Look | One window (section 2): a rail of icons, a sidebar whose content follows the chosen icon, a list column where a page has a list, and the content. White pages, a white rail and a white sidebar with slim light lines between them, navy as the accent and as the main button, the colours of the statuses on chips and counts, no app name drawn anywhere in the window. |
 | Names | Bundle id `io.github.f8fvwgzc.argus`, LaunchAgent label `io.github.f8fvwgzc.argus.daemon`, CLI `~/.local/bin/argus`, data `~/.argus` (old `~/.lge` migrated, left as a symlink). |
 | Licences | ADAR (MIT, (c) 2026 Mikel García) algorithms may be ported with a header comment and an entry in `THIRD_PARTY_NOTICES.md`; the same holds for Wake (MIT, (c) 2026 Corey Chiu). Their names and logos are not used. |
 
 ## 2. Layout of the app
 
-Since 0.6.0 the window has one layout for every place: a **rail** of icons at the left edge, the **sidebar** of
-the chosen icon next to it, a **list column** where a page has a list, and the **content**. Rows, headers and the
-search panel have parts that were ported from **Wake** (https://github.com/iAmCorey/Wake, MIT); they are listed in
-`THIRD_PARTY_NOTICES.md`, and Wake's name, logo and pictures are not used. The colours are Argus's own. Two
-older wishes stay: **icons with a tooltip choose what the sidebar lists**, and **the app name is never drawn in
-the window**.
+Since 0.10.5 the window answers two questions in two places, and each only once: the **sidebar** says WHERE the user
+works, the **tabs** over the page say WHAT of it is shown. From the left: a **rail** with the places of the app, the
+**sidebar** of the chosen place, then the page, which for a project begins with its **head** and has a **list
+column** where there is a list. Rows, headers and the search panel have parts that were ported from **Wake**
+(https://github.com/iAmCorey/Wake, MIT); they are listed in `THIRD_PARTY_NOTICES.md`, and Wake's name, logo and
+pictures are not used. The colours are Argus's own. **The app name is never drawn in the window.**
 
 ```
-┌────┬───────────────┬──────────────────────┬─────────────────────────────────────────┐
-│● ● ●  ▯ ‹ ›        │ Chats Sessions Live  │ ▢ Session · ● running              ⟳  … │
-│ ▣  │ argus-demo  … │ argus-demo        …  │ Group the trace events                  │
-│ ⑂  │ ▥ Board     7 │ 9 sessions           │ main · 12 minutes                       │
-│ ▦  │ ▭ Conversat… 2│ Today ────────────── ├─────────────────────────────────────────┤
-│ ⚇  │ ◉ Reviews   3 │ Group the trace ev…  │                                         │
-│    │ ⌄ Projects    │ ▢ main     ● running │      what is read, text at most 720 px  │
-│    │   All projects│ Add a retry budget…  │                                         │
-│ ⌕  │   argus-demo  │ ▢ main     ● waiting │                                         │
-│ ◎  │   payments    │                      │                                         │
-│ ●  │ + New project │                      │                                         │
-└────┴───────────────┴──────────────────────┴─────────────────────────────────────────┘
- rail  sidebar 224     list column 336        content
- 52
+┌────┬──────────────────┬───────────────────────────────────────────────────────────────┐
+│ ● ● ●                 │ ▯ │ shop / web  ● running                          Invite   ··· │ 48
+│ ▦  │ ▦ All projects 14│ Issues 9  Chats  Reviews     Changes  Branches …          Team │ 48
+│ ▥  │ ▢ shop     ● 9 ··├─────────────────────┬─────────────────────────────────────────┤
+│ ⚇  │    ⑂ api       3 │ Chats Sessions Live │ ▢ Codex · shop · ● running            … │ 48
+│    │    ⑂ web       4 ├─────────────────────┼─────────────────────────────────────────┤
+│    │ ▢ notes        1 │ 5 wait for you  … + │                                         │
+│ ☾  │ + Open a project │ Fix the flaky retr… │   what is read, text at most 720 px     │
+│ ⌕  │                  │ ● Waits for you api │                                         │
+│ ⚙  │                  │                     ├─────────────────────────────────────────┤
+│ ●  │                  │                     │ the buttons of an issue, a message box  │ 48
+└────┴──────────────────┴─────────────────────┴─────────────────────────────────────────┘
+rail 48  sidebar 240       list column 320       page
 ```
 
-- **Rail** (52 px, `ui/rail.rs`): icons, each with a tooltip that names the place and its key. From the top
-  Projects ⌘1, Repository ⌘2, Dashboard ⌘3 and Workspaces ⌘4; at the foot the button for light and dark, Search
-  ⌘K, Settings ⌘, and a 6 px dot for the engine. The button for light and dark is a moon while the app is light ("Switch to
-  dark") and a sun while it is dark ("Switch to light"). A click sets the opposite of what shows now and saves
-  it as the choice of Settings > Appearance (`Appearance::switched`); a choice that followed macOS becomes Light
-  or Dark.
-  Its top 44 px are empty: the traffic lights are there. A button is 34 px; the chosen one stands on `surface`
-  with a `hairline` ring. A 6 px dot on Projects, in the accent, says that a session, the run of an issue, a
-  review or a chat is at work; it is amber as soon as a chat waits for an answer, and the tooltip says how many
-  chats wait and work. Workspaces has the amber dot while somebody waits to be let in, a post names the person at
-  this computer or something else waits for them, else the dot of work while an agent of this computer runs in a workspace; its
-  tooltip says what: "Tomo wants to join cart-demo", "4 things wait for you", "1 agent works". The engine's dot is green while Argus runs, amber while it connects or while the proxy is
-  being started, stopped or restarted, red when the proxy does not answer or its settings cannot be read. Its tooltip says
-  what the status line of the sidebar says, and a click opens the page of Settings that puts it right.
-- **Window buttons**, right of the traffic lights: hide or show the sidebar (⌘B), back and forward (⌘[ ⌘]). Back
-  returns to exactly what was shown before: the icon, the project and its part, the session, issue, chat or
-  review, the page of Settings. The tooltip names the place. The shell draws them once, over the sidebar's top;
-  with the sidebar hidden they stay where they are, over the column that is then next to the rail.
-- **Sidebar** (224 px, ⌘B hides it, the rail stays; `ui/sidebar.rs`): a 44 px strip that the window buttons lie
-  over, a title (HEADING), then the rows and groups of the chosen icon (table below). A group begins with a 1 px
-  line from the sidebar's left edge to its right one (`sidebar_line`) and its name, small and quiet (`LABEL`,
-  medium, `dim`; a group that folds has a small chevron before it). The chosen row is filled softly
-  (`sidebar_active`) and its name is medium. At its foot one status line
-  appears when there is something to say: "Connecting…", "Argus is not running" (with Start), a settings error, or
-  "Update to 0.6.1". A click on it opens the page of Settings that belongs to it.
-- **List column** (336 px, ⌘\ hides it): only Projects > Conversations and Projects > Reviews have one. Below
-  1,200 px of window width it gives way once a chat, a session or a review is open, and ⌘\ brings it back until
-  the app quits.
-- **Content**: the rest. The board, the pages of the Dashboard, of a workspace and of Settings have a 44 px strip
-  at their top with the place in words, the name of the icon and then the page ("Projects / Board"), on a soft
-  gradient (`page_grad`) that ends on a line; the window moves by it. The page of an issue has its header in that
-  strip, and a view of the repository names its place in the opening line of its header ("Repository /
-  Worktrees"). One light line stands between the rail, the sidebar, the list column and the content.
+**A project is a folder the user opened.** Nothing else is in the list: a folder Codex worked in is only offered
+("Open a project"), and a worktree or a deleted folder is not. Argus finds the repositories in the folder and the
+services in each repository by itself (section 4, `holds`). `scope.rs` holds the one rule for what a choice shows:
 
-| Icon | Title of the sidebar | Rows | Groups | List column | Content |
-|---|---|---|---|---|---|
-| Projects ⌘1 | the chosen project, or "All projects" | Board (open issues), Conversations ("2 live": sessions that run or wait), Reviews (their number) | Projects ("All projects", then every project with its number of sessions and a dot while it runs or waits); "New project"; Services (only for a project that has them); Deleted folders | Conversations: a control "Chats, Sessions, Live" and the list of that kind. Reviews: the reviews, newest first. Board: none | the board or an issue (section 8); a chat or the page that starts one (section 14); a session; a live session as it happens; a review's chat or the page that starts one (section 9) |
-| Repository ⌘2 | the chosen project, or "Repository" | Worktrees (their number), Branches, Changes, Tables, Flame graph | Projects (every project with its number of worktrees); "New project"; Deleted folders | none | that view of the chosen project's repository; "Pick a project" while none is chosen |
-| Dashboard ⌘3 | "Dashboard" | Dashboard | Activity: Sessions, Prompts. Savings: Savings, Rules, Replay, Cache. Graph: Folders | none | that page |
-| Workspaces ⌘4 | the name of the workspace that shows with its menu "…" (My agent, Pause all agents, Invite, Rename, Leave); "Workspaces" while none does | Chat (a dot while a post is not read, amber when one names the person here), Branches (how many are open, amber while one of them waits for the person here), Repositories (their number, "1 of 4" while not all are connected here), People ("2 online"); none without a workspace | Workspaces: one row each, with an amber dot while something waits there for the person here, else a dot while a post is not read; then the requests to join of this computer, one for each workspace, with how it stands in a sentence and "Stop". "New workspace"; "Join with a link" | none | that part of the workspace, or the page that makes or joins one (section 15) |
-| Settings ⌘, | "Settings" | none | AI: AI providers, Code review. Projects: Board, Team link. Engine: Proxy, Codex, Tokens. App: Appearance, Updates | none | that page |
+- A project shows its issues, and those of the repositories in it from the time when each was a project of its own;
+  the chats, sessions and reviews of the folder and of every repository in it.
+- A chosen repository or service shows what is about that folder: the folder of an issue is its service, else the
+  repository its work is in, else the whole project; it shows when one of the two folders lies in the other. So an issue
+  about the whole project shows with every part of it, and only what is about another part is left out.
+- Changes, Branches, Worktrees, Database and Flame graph belong to one repository. While none is chosen they show the one
+  that was worked in last when the project was opened, and stay with it (`AppState::stay_with_repository`); the button
+  at the left of their strip chooses another.
 
-**Places.** Where the user is, is one value, `state::Place`: the icon and page (`Section`), the project, the part
-of Projects (`ProjectPart`: Board, Conversations, Reviews), the kind of conversation (`ConvKind`: Chats, Sessions,
-Live), the open issue, chat, session, live session and review, the view of the repository (`RepoTab`), the service
-the project is narrowed to, the workspace and its part (`WorkspacePart`: Chat, Branches, Repositories, People), and
-the page of Settings (`SettingsPage`). Every move goes through `AppState::go`, which
-keeps the place that is left for Back (50 steps). The question "is this on the screen" is asked in one place, the
-`shows_*` functions of `AppState`; no view compares sections itself.
+**Only the content has a head and a foot.** The rail and the sidebar are two plain columns from the top of the window to its
+end: no title, no bar, no line over them, and no bar at their foot. Every bar of the content is 48 px high
+(`theme::TITLEBAR`): the top row, the tabs, the row over a list, the row with the filters, the head and the foot of a
+column of the board, the buttons of an issue.
 
-- **One project for two icons.** The project chosen under Projects is the one chosen under Repository. A click on
-  a project in the sidebar chooses it and stays on the page; "All projects" (under Projects only) shows everything
-  again. Choosing another project closes the issue, chat, session and review that were open and forgets the
-  service. The menu "…" behind the title has Rename, Services and, for a project the user made, Remove from
-  Argus (section 4).
-- **The workspace is a choice of its own.** People share it, so it is not a part of a project: choosing a project
-  does not change it, and choosing a workspace does not change the project. Another workspace shows on the part that
-  was open. A workspace that is gone gives way to the first one of the list, and "New workspace" and "Join with a
-  link" open what was made or joined on its chat.
+- **Rail** (48 px, `ui/rail.rs`): icons alone, each in a square of 48 px and named by its tooltip. From the top Dashboard ⌘1,
+  Projects ⌘2 and Team ⌘3; at the foot light and dark, Search ⌘K, Settings ⌘, and under them the 6 px dot of the engine.
+  The three buttons of macOS are 60 px wide (`parts::LIGHTS`), wider than the rail. In a window 40 px at the top of the rail
+  and of the sidebar are theirs, so the first row stands where the top row of the content ends, and the line beside the
+  rail begins there too: it never runs through the buttons. In full screen there are none: both columns begin at the top,
+  and the first icon, the first row and the words in the top row stand on one line.
+  The button for light and dark is a moon while the app is light ("Switch to dark") and a sun while it is dark. A click sets
+  the opposite of what shows now and saves it as the choice of Settings > Appearance (`Appearance::switched`); a choice that
+  followed macOS becomes Light or Dark.
+  A 6 px dot on Projects, in the accent, says that a session, the run of an issue, a review or a chat is at work; it is
+  amber as soon as a chat waits for an answer, and the tooltip says how many wait and work. Team has the amber dot while
+  somebody waits to be let in, a post names the person at this computer or something else waits for them, else the dot of
+  work while an agent of this computer runs in a workspace; its tooltip says what: "Tomo wants to join cart-demo", "4
+  things wait for you", "1 agent works". The engine's dot is green while Argus runs, amber while it connects or while the
+  proxy is being started, stopped or restarted, red when the proxy does not answer or its settings cannot be read. Its
+  tooltip says what the status line of the sidebar says, and a click opens the page of Settings that puts it right.
+- **The button that hides the sidebar** (⌘B) is the first thing in the top row of the content, before a slim line and the
+  words that say where one is (`parts::Corner`). With the sidebar hidden it stands beside the buttons of macOS, and in full
+  screen where the page begins. Back and forward have no buttons: they are ⌘[ and ⌘], the side buttons of a mouse and the
+  View menu. Back returns to exactly what was shown before: the place, the project and its part, the session, issue, chat or
+  review, the page of Settings.
+- **Sidebar** (240 px, ⌘B hides it, the rail stays; `ui/sidebar.rs`): the rows of the chosen place (table below), from the
+  top. The chosen row is filled softly (`sidebar_active`) and its name is medium. At the very end one status line appears
+  when there is something to say: "Connecting…", "Argus is not running" (with Start), a settings error, or "Update to
+  0.10.6". A click on it opens the page of Settings that belongs to it.
+- **Head of a project** (`ui/projects/head.rs`), over its list and its page: a row of 48 px with the button of the
+  sidebar, the project, the chosen repository and service as crumbs (a click on one goes back to it), "running" or "waiting", "Invite" and the menu "…";
+  a row of 48 px with the tabs. Only Issues has a number, and Team a dot while something waits there. They stand in three groups with more room between them than inside one: **Issues, Chats,
+  Reviews**, what belongs to the project; **Changes, Branches, Worktrees, Database, Flame graph**, what a repository has;
+  **Team**, the people. "All projects" has the first group only, and a folder without any repository no Changes, Branches or
+  Worktrees. Below 880 px of page the gaps give way, never the words. The window moves by the first row.
+- **List column** (320 px, ⌘\ hides it): only Chats and Reviews have one. It begins with a row that says how many there
+  are ("5 wait for you", "7 sessions") and has its buttons; the project is not named again. Below 1,200 px of window width
+  it gives way once a chat, a session or a review is open, and ⌘\ brings it back until the app quits.
+- **Page**: the rest. The pages of the Dashboard, of Team and of Settings have one bar of 48 px at their top: the place in
+  words, what the page counts and its buttons. No page says what it is for. The page of an issue has no head of a project over it: it has all of the height and says itself where it belongs.
+
+| Place | Rows of the sidebar | List column | Page |
+|---|---|---|---|
+| Dashboard ⌘1 | Dashboard; Activity: Sessions, Prompts; Savings: Savings, Rules, Replay, Cache; Graph: Folders | none | that page |
+| Projects ⌘2 | "All projects"; the projects by name, each with its open issues and a dot while it runs or waits; the chosen one is unfolded: its services, its repositories, the services of the chosen repository, and "…" on its row; "Open a project" | Chats: a control "Chats, Sessions, Live" and the list of that kind. Reviews: newest first | the board or an issue (section 8); a chat or the page that starts one (section 14); a session; a live session; a review (section 9); a page of the repository (section 13 and below); the team (section 15) |
+| Team ⌘3 | the workspaces, the chosen one with Chat (a dot while a post is not read, amber when one names the person here), Branches, Repositories and People; the requests to join with how each stands and "Stop"; "New workspace", "Join with a link" | none | that part of the workspace, or the page that makes or joins one (section 15) |
+| Settings ⌘, | AI: AI providers, Code review. Projects: Board, Team link. Engine: Proxy, Codex, Tokens. App: Appearance, Updates | none | that page |
+
+**Places.** Where the user is, is one value, `state::Place`: the place and page (`Section`), the project, the repository in
+it, the service, the part of the project (`ProjectPart`: Board, Conversations, Reviews, Team), the kind of conversation
+(`ConvKind`: Chats, Sessions, Live), the open issue, chat, session, live session and review, the page of the repository
+(`RepoTab`), the workspace and its part (`WorkspacePart`: Chat, Branches, Repositories, People), and the page of Settings
+(`SettingsPage`). Every move goes through `AppState::go`, which keeps the place that is left for Back (50 steps). The
+question "is this on the screen" is asked in one place, the `shows_*` functions of `AppState`; no view compares sections
+itself.
+
+- **A click on a project** in the sidebar chooses it and stays on the tab; "All projects" shows the work of all of them. The
+  issue, chat, session and review that were open are closed, and the repository and the service are forgotten. A click on
+  Projects in the rail while it shows leads home, to the issues. A second click on the chosen repository or service shows
+  the whole project again.
+- **The number of a row** is what a click on it shows: the open issues about that folder (`Scope::open_in`).
+- **The menu "…"** of a project, in its row and in its head: Invite people, Rename, Change folder, Services, Show in Finder,
+  Copy path, Remove from Argus (section 4). A project that is shown and was not opened has "Open as a project", and stands
+  in the sidebar as long as it is shown.
+- **The tab Team of a project** shows the workspace of that project, with Chat, Branches, Repositories and People as a control
+  in its strip; without one it says so and has "New workspace" and "Join with a link". It follows the project: choosing
+  another one shows that one's workspace (`TeamData::lead`). **Team in the rail** has the workspaces of everybody: what was
+  open there last, whatever project is chosen. "Invite" opens the link of the project's workspace, or the form for a new
+  one with the repositories of the project ticked and first in the list. While the link of this computer is off the
+  engine was not asked yet, and "Invite" opens the tab.
 - **Projects of one name** (two clones named "repo") are told apart by the folder above each, dim, at the
   right of the row before the number: "repo  client-a", "repo  client-b". It takes as many folders as it needs
   ("one/app", "two/app"). Projects of one name in ONE folder (two neighbours the user gave the same name) have
@@ -121,23 +145,16 @@ keeps the place that is left for Back (50 steps). The question "is this on the s
     cut that leaves the same letters in two rows tells nothing apart. The tooltip of the row has the whole path.
   - Words that differ only in the middle read the same under both cuts; the tooltip tells them apart
     then.
-- **Services** (the group under the projects and "New project", so that a project with many services never pushes
-  the list of projects out of sight): "All services", then one row for each service of the chosen project with
-  its open issues and its path as the tooltip. A click narrows the board, the sessions and the live sessions to
-  that service (`Place::service`, the service's path); a second click on it shows all again. Chats have no service.
-  A project with more than 8 services lists the first 8 and a row "Show all 20"; with all of them listed the row
-  says "Show fewer". The service that is chosen is always among the 8 that are listed
-  (`sidebar::listed_services`). Which project shows all of them is forgotten when the app quits.
-- **Folded groups.** A click on the name of a group folds it and opens it again. Which groups are folded is kept
-  in the preferences (`sidebar_folded`, the name of the group and yes or no) and holds for both icons. A file
-  from before 0.7.0 has no such key: then every group is open but "Deleted folders".
-- **Remembered**: the icon, the part, the kind of conversation, the project, the view of the repository, the
+- **Services**: a repository with more than 8 lists the first 8 and a row "Show all 20"; with all of them listed the row
+  says "Show fewer". The service that is chosen is always among the 8 that are listed (`sidebar::listed_services`). Which
+  repository shows all of them is forgotten when the app quits. Chats have no service.
+- **Remembered**: the place, the part, the kind of conversation, the project, the page of the repository, the
   workspace and its part, and the window's frame (`~/.argus/desktop.json`). Settings is never the place the app
   opens on, and a key that this version does not know opens the first place. A file of 0.5.5 that
-  names "board", "chat", "live", "reviews" or "projects" opens the place that took its role. A file of 0.8.0 that
-  names the part "team" opens Workspaces, on the workspace of its project when it has one. Conversations opens
+  names "board", "chat", "live", "reviews" or "projects" opens the place that took its role. Conversations opens
   on Sessions until Chats was opened once, because the list of chats starts Codex.
-- ⌘N starts a chat from every place: Projects > Conversations > Chats, on the page that starts one.
+- **With an older engine** (rows without `opened`) every project it lists stands in the sidebar, as before 0.10.5.
+- ⌘N starts a chat from every place: Projects > Chats, on the page that starts one.
 - **Search** (⌘K, or its icon in the rail): a panel over the window with the tabs Sessions, Issues, Reviews,
   Projects and Ask the code. Arrow keys choose, Return opens, Tab changes the tab, Esc closes.
 - **Ask the code** (the last tab): the field takes a question, the folder is chosen at the right end of the tabs
@@ -155,14 +172,14 @@ keeps the place that is left for Back (50 steps). The question "is this on the s
     leads to Folders.
 - **Settings** (⌘,, the gear of the rail, "Settings…" in the Argus menu and in the menu-bar panel): a place of the
   main window, not a window of its own. The sidebar lists its eight pages in four groups, and Back and Forward work
-  as everywhere. A page is the strip, a title, one sentence, and cards with hairlines between their rows, at most
+  as everywhere. A page is its bar and cards with hairlines between their rows, at most
   720 px wide. Asked for while no window is open, it opens the main window on that page.
 - **Messages** ("Saved", an error with what failed) are notices, by the one rule of "Sizes" below: 320 px wide, at
   the bottom in the middle of the content. Most pages show the card in a row of its own under the page, so it never
   covers a message box or a button; the pages of Settings and of the Dashboard show notices over the page. What
   went well goes by itself after 5 seconds; an error stays until it is closed, and that of a chat goes with the
   next try there.
-- **Drag** the window by the strip over a page, a page's header or the first line over what is read; a double click
+- **Drag** the window by the top row of the content, the first line over what is read, or the room of the buttons of macOS; a double click
   there does what macOS does with a title bar.
 
 **Pages**
@@ -241,15 +258,15 @@ keeps the place that is left for Back (50 steps). The question "is this on the s
   - `GET live` is asked every second while Live is shown (every three for the Dashboard), and
     `GET sessions/<id>/trace?after=<seq>` every second while the session can still change. Nothing is asked
     while the window is hidden.
-- **Sessions** and **Live** (Projects > Conversations; `ui/projects/sessions.rs`, `ui/projects/page.rs`, `ui/live.rs`):
+- **Sessions** and **Live** (Projects > Chats; `ui/projects/sessions.rs`, `ui/projects/page.rs`, `ui/live.rs`):
   the list has the sessions of the chosen project, or "All sessions", by day; for a project its menu has "Show
   background sessions". The list of Live has the sessions that run, wait or just finished, and the menu of its
   header picks which of them are listed: "All live", "Running", "Waiting for you", "Just finished". While the project
-  is narrowed to a service, both lists have the sessions of that service, and a quiet line under the head says
-  "Only sessions of api" with "Show all". In a window of 1,200 px or more Live shows the session at the top of its
+  is narrowed to a service, both lists have the sessions of that service; the head names it, and the tab Chats says
+  no number, as the engine counts for whole projects. In a window of 1,200 px or more Live shows the session at the top of its
   list before one is picked; in a narrower one the content says "Pick a session", and the list gives way once one is
   picked.
-- **Chats** (Projects > Conversations > Chats; section 14; `ui/chats/`): a conversation the user can go on with.
+- **Chats** (Projects > Chats; section 14; `ui/chats/`): a conversation the user can go on with.
   - **New chat**: the project or a folder, there or in a new worktree with the branch it starts from, what Codex may do
     (four choices, each with one sentence), and the first message. ⌘Return starts it. In a small window the chosen row
     is out of sight, so its sentence stands over Start too. The model is "As set in Codex" with its name until another
@@ -257,7 +274,7 @@ keeps the place that is left for Back (50 steps). The question "is this on the s
     of a few is chosen, here and in a question, the rows are a radio group of the library: Tab goes to the group, and
     the arrow keys choose in it.
   - **The facts** under the title: the model with its level, the tokens, how full the context is and at which size Codex
-    compacts, the folder, "3 files changed" (opens Repository > Changes), and what Argus did for this chat. A chat that does not go
+    compacts, the folder, "3 files changed" (opens Changes of its repository), and what Argus did for this chat. A chat that does not go
     through Argus, or whose commands do not run through its wrapper, says so in one quiet line with what to do.
   - **A question of Codex** is a card over the message box: the question, the reason, the whole command or change, and the
     engine's choices as buttons. It scrolls as one, and the buttons stay in sight, those of the message box too: that box
@@ -283,21 +300,22 @@ keeps the place that is left for Back (50 steps). The question "is this on the s
     what to do, and the list has nothing to add. A chat that is open in another Codex is read here, and goes on in a copy.
   - The open chat is asked for every 400 ms while it works or waits, else every 2 s; the chats in memory every 2 s while the
     window or the menu-bar panel is visible, and only after the chats were opened once: the first question starts Codex.
-- **Repository** (`ui/projects/project.rs`): a short header (the project's name, its state, where it is) over one
-  of five views, which the rows of the sidebar pick. No list stands beside any of them. **Worktrees**: a map drawn
+- **The pages of a repository** (`ui/projects/project.rs`): a strip with the repository, which is a button that chooses
+  another one where the project has several, its folder and its remote, over one of five pages that the tabs pick. No list
+  stands beside any of them. **Worktrees**: a map drawn
   on a canvas (the main folder, one curve per worktree in its lane colour with folder, branch, ahead/behind,
   changes and the Codex session that owns it), then rows of two lines with "Show its changes", "Reveal in Finder"
   and "Copy path". **Branches**: the lane graph (a port of ADAR's `computeGraph`), with commits made by Codex
-  marked; date, author and SHA appear as the width allows. **Changes** (the Review tab of 0.5.5; its key in the
-  preferences is still `review`): a worktree against the merge base with the default branch, files left and diff
+  marked; date, author and SHA appear as the width allows. **Changes** (its key in the preferences is
+  `review`): a worktree against the merge base with the default branch, files left and diff
   right, one above the other when the page is narrower than 600 px. Opened from a chat or an issue it shows the
   worktree their folder is in; when there is none it says so, without the changes of another one. Its card ends
   with Commit, Push and Create pull request, each only while there is something to do for it. A click opens a dialog
   (640 px, "Sizes" below) that names the branch and says what git will do; only the button of the dialog does it.
-  What was typed in a dialog waits for the step while the app runs, also without the dialog and the window. **Tables** and **Flame graph** are
-  full pages (section 13).
+  What was typed in a dialog waits for the step while the app runs, also without the dialog and the window. **Database** (key
+  `tables`) and **Flame graph** are full pages (section 13).
   - A project the user made of a plain folder is no git repository: Worktrees, Branches and Changes then say "Not a
-    git repository" in one sentence and ask git nothing; Tables and Flame graph stay. When the folder of such a
+    git repository" in one sentence and ask git nothing; Database and Flame graph stay. When the folder of such a
     project is gone, all five say "The folder of this project is gone".
 - **Full pages** (the pages under Dashboard but its opening page; `ui/sheet.rs`, `ui/cache.rs` is the pattern):
   - One row of three to five numbers over the whole width, then the cards.
@@ -321,34 +339,34 @@ Colours, type, spacing, radii, motion and fixed widths are constants in `theme.r
 `theme::palette(cx)`. Rows, headers, badges, cards and empty states are built once in `ui/parts.rs` and
 `ui/widgets.rs`. Views never use a raw hex or a font size that is not there.
 
-**Colour.** Grey and navy, and the eight colours of the statuses. White pages; the sidebar one soft step below
-them and the rail one more, both close to white (in the dark: close to the page, each a step darker); a slim
-light line between the columns. Light is the default; dark or "follow the system" in Settings. Every field of
+**Colour.** Grey and navy, and the eight colours of the statuses. In light the pages, the sidebar and the rail are white,
+and a few light greys fill what is chosen, a quiet button and a column of the board; in the dark the sidebar and the rail
+are one ground, a soft step darker than the page. A slim light line stands between the columns. Light is the default; dark or "follow the system" in Settings. Every field of
 `Palette`, with the values of `theme.rs`:
 
 | Role | Light | Dark | Use |
 |---|---|---|---|
 | `window` | `#ffffff` | `#111318` | full pages, the header over what is read |
 | `surface` | `#ffffff` | `#171a21` | what is read, cards, tables, menus, dialogs |
-| `rail` | `#f7f8fa` | `#0d0f13` | the rail |
-| `sidebar` | `#fbfbfc` | `#0f1116` | the sidebar |
-| `sidebar_ink` | `#3a3f4b` | `#c6cad3` | text of its rows |
-| `sidebar_line` | `#e8eaee` | `#20232b` | the line right of the rail and of the sidebar; the line over a group of the sidebar |
-| `sidebar_active` | `#eef0f4` | `#1e222b` | its selected row, a soft fill (hovered: 55%) |
+| `rail` | `#ffffff` | `#0f1116` | the rail |
+| `sidebar` | `#ffffff` | `#0f1116` | the sidebar |
+| `sidebar_ink` | `#3c3d42` | `#c6cad3` | text of its rows |
+| `sidebar_line` | `#e7e7eb` | `#20232b` | the line right of the rail and of the sidebar; the line over a group of the sidebar |
+| `sidebar_active` | `#efeff1` | `#1e222b` | its selected row, a soft fill (hovered: 55%) |
 | `sidebar_active_ink` | `#0f1320` | `#f3f4f7` | text of the selected row |
-| `list` | `#fafafb` | `#0f1115` | the list column |
-| `list_hover` | `#f0f1f4` | `#1a1d24` | a row of it under the pointer |
-| `list_active` | `#e6eaf3` | `#1c2740` | a selected row outside the sidebar |
-| `hairline` | `#e9eaee` | `#262931` | 1 px lines: under a strip, around a card, a chip and a column of the board, under the head of a column |
-| `line_strong` | `#d9dce3` | `#353945` | borders of inputs and message boxes; a board card under the pointer |
-| `muted` | `#eff0f3` | `#20232b` | badges, the user's bubble, icon circles, empty tracks |
-| `hover` | `ink` at 3.5% | white at 4% | a row under the pointer on any surface |
-| `fill` | `#eff0f3` | `#1f222a` | quiet buttons, the search field |
-| `fill_hover` | `#e5e7ec` | `#292d37` | the same under the pointer |
-| `fill_active` | `#d9dce3` | `#333845` | the same while pressed |
+| `list` | `#ffffff` | `#0f1115` | the list column |
+| `list_hover` | `#f6f6f8` | `#1a1d24` | a row of it under the pointer |
+| `list_active` | `#efeff1` | `#1c2740` | a selected row outside the sidebar |
+| `hairline` | `#e7e7eb` | `#262931` | 1 px lines: under a strip, around a card, a chip and a column of the board, under the head of a column |
+| `line_strong` | `#d6d6db` | `#353945` | borders of inputs and message boxes; a board card under the pointer |
+| `muted` | `#f2f2f5` | `#20232b` | badges, the user's bubble, icon circles, empty tracks |
+| `hover` | `ink` at 3.2% | white at 4% | a row under the pointer on any surface |
+| `fill` | `#f2f2f5` | `#1f222a` | quiet buttons, the search field |
+| `fill_hover` | `#eaeaee` | `#292d37` | the same under the pointer |
+| `fill_active` | `#dddde2` | `#333845` | the same while pressed |
 | `ink` | `#0f1320` | `#eceef2` | text |
-| `dim` | `#5b6170` | `#a0a6b4` | everything that is not the main text |
-| `icon` | `#808591` | `#6e7583` | an icon at rest: in the rail, next to a row. Never text |
+| `dim` | `#5f6067` | `#a0a6b4` | everything that is not the main text |
+| `icon` | `#7b7c84` | `#6e7583` | an icon at rest: in the rail, next to a row. Never text |
 | `accent` | `#1f3a6e` | `#8aa6e6` | navy: links ("New issue" at the foot of a column, "Clear"), the running dot, the line of the chosen tab, progress, the border of a field that has the focus, a filter that is on |
 | `accent_hover` | `#2a4a88` | `#9db5ec` | a link under the pointer |
 | `accent_active` | `#172d57` | `#7794d8` | a link while pressed |
@@ -358,9 +376,9 @@ light line between the columns. Light is the default; dark or "follow the system
 | `primary_hover` | `#2a4a88` | `#9db5ec` | the main button under the pointer |
 | `primary_active` | `#172d57` | `#7794d8` | the main button while pressed |
 | `on_primary` | `#ffffff` | `#0b1020` | text on the main button: white, dark in the dark |
-| `page_grad` | `#ffffff` to `#f8f9fb` | `#151922` to `#11141a` | the 44 px strip over the content, from its top to its line |
-| `column` | `#f6f7f9` | `#0d0f13` | the flat pale ground of a column of the board |
-| `board_grad` | `column` twice | `column` twice | a column was a gradient up to 0.6.0; kept for code that reads it |
+| `page_grad` | `#ffffff` | `#151922` to `#11141a` | the 48 px strip over the content, from its top to its line |
+| `column` | `#f6f6f9` | `#0d0f13` | the pale ground of a column of the board, at its head |
+| `board_grad` | `column` to `#fafafc` | `column` twice | the ground of a column, from its head to its foot |
 | `navy_grad` | `#243760` to `#10151f` | `#8aa6e6` to `#5f7cc6` | bars of progress: the bar of a card whose run goes on, the bar of the tasks |
 | `status` | `#7d8390 #1f3a6e #3366f0 #0f8f94 #18794e #b87503 #c62a32 #8b4fd0` | `#8b92a0 #8296c4 #4c8dff #2db6c8 #56c789 #d9a741 #ff7a70 #b58cf0` | the eight colours a status of a board can have: grey, navy, blue, teal, green, amber, red, violet; as a dot |
 | `status_text` | `#596070 #1f3a6e #2553d4 #0a6c70 #146c45 #8a5200 #b4232b #7440b8` | `#a3a9b6 #9db0dc #7aa9ff #4cc6d6 #6fd29b #e0b455 #ff8f86 #c3a1f4` | the same eight as a step that is read: the words of a status chip, the number in the count box of a column |
@@ -376,8 +394,9 @@ light line between the columns. Light is the default; dark or "follow the system
   what is seen and not read (an icon, a dot, a bar of progress, the main button) at least 3; a line between two
   columns stays between 1.1 and 1.6, so it is there and light. All three are tested in `theme.rs` for both modes,
   with the stops of the gradients as grounds.
-- The regions: the page is the lightest, the sidebar one soft step below it and the rail one more (each step a
-  contrast between 1.01 and 1.06, tested). They are divided by lines of 1 px and never by a shadow.
+- The regions: in light the page, the sidebar and the rail are white. In the dark the sidebar and the rail are one ground,
+  a soft step below the page (a contrast between 1.01 and 1.06, tested), because the buttons of macOS lie over both. They
+  are divided by lines of 1 px and never by a shadow.
 - There are three text colours: `ink`, `dim` and `accent`. Words take another colour in two cases only, and in
   both the colour says what state they are in:
   - The words of a chip that says a status, and the number in the count box of a board column, take the text
@@ -422,8 +441,15 @@ Numbers use tabular figures. Sentence case everywhere. Cut text ends in "…", a
 tooltip. A file in a list has its name first and its folder after it, dim: the folder is cut, not the name.
 On the card of a question nothing of a path is cut.
 
-**Spacing** on a 4 px grid: `XS` 4, `SM` 8, `MD` 12, `LG` 16, `XL` 20, `XXL` 24; `ICON_GAP` 6 between an icon
-and its text everywhere. Pages have 24 px at the sides, the list column 16.
+**Spacing** in steps of 8 px, with the half step 4 inside small things and 12 inside cards: `XS` 4, `SM` 8, `MD` 12,
+`LG` 16, `XL` 20, `XXL` 24; `ICON_GAP` 6 between an icon and its text everywhere. Heights and the heights of lines are
+divisible by 4. There is more room between two groups than inside one: distance says what belongs together before any line
+does, and a line is 1 px. Pages have 24 px at the sides, the list column 16. The reasons, with the sources that were read for
+them: a step of 8 gives few values that look alike and no split pixels
+(https://www.designsystems.com/space-grids-and-layouts/); distance makes groups
+(https://www.nngroup.com/articles/gestalt-proximity/); a sidebar has few levels, and the selection stays marked in every
+column that leads to what is read (https://developer.apple.com/design/human-interface-guidelines/sidebars and
+…/split-views).
 
 **Radius.** `RADIUS_BADGE` 6 for chips; `RADIUS_BUTTON` 8 for buttons and inputs, which the library's controls
 take; `RADIUS_ROW` 9 for rows, boxes inside a page and the buttons of the rail; `RADIUS_BOARD_CARD` 10 for a card in
@@ -452,11 +478,11 @@ up into the head (section 8).
 
 **Motion**: the lengths, the ways and what "Reduce motion" does: see "Motion" below.
 
-**Window.** `WINDOW_DEFAULT` 1320×820 when it opens for the first time, `WINDOW_MIN` 1040×640. A full page is
-`page_width(window)` wide, what the rail, the sidebar and its own two sides of 24 px leave: 716 px in the smallest
-window (`PAGE_MIN`; no table and no row of numbers may be wider), 996 px in the default one. Below
+**Window.** `WINDOW_DEFAULT` 1360×840 when it opens for the first time (three columns of a board show, and a part of the next), `WINDOW_MIN`
+1080×640. A full page is `page_width(window)` wide, what the rail, the sidebar and its own two sides of 24 px leave: 744 px
+in the smallest window (`PAGE_MIN`; no table and no row of numbers may be wider), 1,024 px in the default one. Below
 `LIST_GIVES_WAY` 1,200 px the list column gives way to what is open. Text is at most `READING_WIDTH` 720 px wide.
-Native full screen (green button, ⌃⌘F). Keys: ⌘1 Projects, ⌘2 Repository, ⌘3 Dashboard, ⌘4 Workspaces, ⌘, Settings, ⌘K search,
+Native full screen (green button, ⌃⌘F). Keys: ⌘1 Dashboard, ⌘2 Projects, ⌘3 Team, ⌘, Settings, ⌘K search,
 ⌘N a chat, ⌘[ ⌘] back and forward, ⌘B (and ⌃⌘S) the sidebar, ⌘\ the list, ⌘R refresh, ⌘W closes the window, ⌘Q
 quits, Esc closes what is open. The View menu has the same places and commands. In a dialog Return presses the
 button that has the focus. "Post to GitHub" begins at Cancel, a step of git (Push, Commit) at its button. In a
@@ -481,7 +507,7 @@ a sheet, or the height of a button in one.
 | Width | Constant | Use it for | In the app |
 |---|---|---|---|
 | 360 | `DIALOG_SMALL` | a question with two buttons | every question: remove a project; delete an issue, a context, a graph, a review, a profile, a key; stop Argus; re-enable a rule; of the team: open a teammate's branch in a worktree, leave a workspace, remove a member, reset the identity |
-| 480 | `DIALOG` | a form with a few fields | New project, Rename; of the team: New workspace, Rename workspace, Join a workspace, Admit, Invite, My agent, Add repositories, Share a branch |
+| 480 | `DIALOG` | a form with a few fields | Open a project, Rename, Change folder; of the team: New workspace, Rename workspace, Join a workspace, Admit, Invite, My agent, Add repositories, Share a branch |
 | 640 | `DIALOG_LARGE` | a list, or a long text | Services, a context, a step of git, Post to GitHub; the search panel |
 
 - A dialog has a title, a body and a foot. The body scrolls inside when it is long; the title and the foot stay.
@@ -502,7 +528,7 @@ a sheet, or the height of a button in one.
 - The search panel takes the large width and keeps its own place, 72 px under the top edge: it grows downwards
   while its list fills.
 
-**Sheets** come in from the right edge, under the title strip, as high as the window.
+**Sheets** come in from the right edge, under the top row of the content, down to the end of the window.
 
 | Width | Constant | Use it for | In the app |
 |---|---|---|---|
@@ -627,11 +653,13 @@ the close button of a dialog and of a sheet has a name for a screen reader, and 
 | `api/team.rs` | team | serde types, bodies and paths for the endpoints in section 15; reads and writes a time of the contract (`unix_of`, `rfc3339`) |
 | `cli.rs` | foundation | finds the CLI (`~/.local/bin/argus`, then `~/.local/bin/lge`, then a path from settings) and runs subcommands with `--json` on the background executor |
 | `state.rs` | foundation | `AppState` entity: polling (status 3 s, projects 5 s while visible), last-good snapshot, errors, seen-marks, prefs (`~/.argus/desktop.json`); where the user is (`Place`, `Rail`, `Section`, `ProjectPart`, `ConvKind`, `RepoTab`, `WorkspacePart`, `SettingsPage`), the history of places, and the `shows_*` questions |
-| `ui/shell.rs` | foundation | the window: rail, sidebar, list column and content, the window buttons, which view a place shows, the fade of a place that comes in, the message card |
+| `ui/shell.rs` | foundation | the window: rail, sidebar, list column and content, which view a place shows, the fade of a place that comes in, the message card |
 | `ui/overlay.rs` | foundation | everything that lies over a page, in one set of sizes ("Sizes" in section 2): the dialogs (`open`, `inside`, `foot`, `button`), a question (`Question`), a sheet at the right edge (`sheet`), a notice (`Notice`, and the words of the message card), and the heights of a button (`ButtonHeights`) |
 | `ui/motion.rs` | foundation | movement between two places of a page ("Motion" in section 2): where an element was drawn last (`Seen`, `watch`), a way between two places (`Route`, `Pin`, `slot`), a box that goes along it (`fly`: gone at its end; `grow`, `rest`, `shrink`: the panel out of a chip and back), what leaves and is still drawn (`Leaving`, `still_leaving`), and the short fade that takes their place with "Reduce motion" (`REDUCED`) |
 | `ui/rail.rs` | foundation | the rail of icons: the four places with their dots, the button for light and dark, Search, Settings, the dot of the engine |
-| `ui/work.rs` | foundation | what the Projects icon shows: the board or an issue, a chat, a session, a live session or a review, each view made when its part is shown and kept |
+| `scope.rs` | foundation | the chosen project, repository or service, and what it shows: issues, sessions, numbers (section 2) |
+| `ui/projects/head.rs` | projects UI | the head of a project: crumbs, state, Invite, "…" and the tabs |
+| `ui/work.rs` | foundation | what the tabs Issues, Chats and Reviews show: the board or an issue, a chat, a session, a live session or a review, each view made when its part is shown and kept |
 | `ui/sidebar.rs` | foundation | what the sidebar lists for each icon of the rail, the menu of the chosen project or of the workspace, and its status line |
 | `ui/parts.rs` | foundation | the parts every page is built of: sidebar rows, the buttons of the rail, the strip over the content with the place in words, page and reader headers, the buttons of a head (`head_button`, `icon_button`), list rows, the one chip shape and the one dot, badges, cards, empty states |
 | `ui/search.rs`, `ui/ask.rs` | foundation | the ⌘K panel, and its tab "Ask the code" |
@@ -656,7 +684,7 @@ the close button of a dialog and of a sheet has a name for a screen reader, and 
 | `ui/team/dialogs.rs`, `forms.rs`, `form_parts.rs`, `new_form.rs`, `join_form.rs`, `repo_form.rs`, `invite.rs`, `share.rs` | team | section 15, "The dialogs": the one way to every dialog of the team (`Ask`, `open`) and its questions; Rename and Admit; the fields several forms have (the own name, the address, the folders); New workspace; Join; Add repositories and Rename a repository; the link and the code of an invite, held by that dialog alone; which branch to share |
 | `ui/team/link_page.rs` | team | Settings > Team link: the switch, the address, the port, the name, the fingerprint, the workspaces, what leaves this computer, Reset identity |
 | `ui/team/overlap.rs` | team | the files of the open issue that a teammate changes too: who asks and when, the words of the line, the line on the issue's page |
-| `ui/board/mod.rs`, `data.rs`, `columns.rs`, `card.rs`, `filter.rs`, `context.rs` | board | section 8: the view of Projects > Board; the board's data, the columns of each project and every change to an issue or a context; the head, the filter row and the columns; a card; what narrows the board; the dialog of a context |
+| `ui/board/mod.rs`, `data.rs`, `columns.rs`, `card.rs`, `filter.rs`, `context.rs` | board | section 8: the view of Projects > Issues; the board's data, the columns of each project and every change to an issue or a context; the head, the filter row and the columns; a card; what narrows the board; the dialog of a context |
 | `ui/board/issue.rs`, `conversation.rs`, `panel.rs`, `plan.rs`, `stages.rs`, `then.rs`, `talk.rs`, `pending.rs`, `place.rs`, `after.rs` | board | section 8, the page of an issue: `issue.rs` is the header strip, the page before the plan is approved and the plan on its way up into the head at the approval; `conversation.rs` the bar at the foot of a plan, the conversation with its message box and the line of the queue over it; `panel.rs` the chip of the plan in the header and the floating panel that grows out of it; `plan.rs` the list of the tasks with their boxes and marks, and the one box for all; `stages.rs` the four stages, `then.rs` the words of the group "Then"; `pending.rs` knows which answers count while something is on its way, `place.rs` is the branch and worktree of an issue, `talk.rs` follows what is said in it, takes along what a model proposes for a task, and draws a task the queue sent as a marker row, `after.rs` keeps what is known of an issue's work after its run and says when the engine is asked |
 | `ui/board/task_sheet.rs` | board | section 8, the sheet of one task at the right edge: the tabs Task and Whole plan, the fields with Save and Discard and whose words they hold when the task changes elsewhere (`news`), what was typed and not saved for each task, "Your ideas" and the request to a model to rewrite the task, its proposal with Reject, Edit first and Accept, a proposal that is out of date, and the read-only view of a task that is done or at work |
 | `ui/board/marks.rs` | board | section 8, the marks of a proposal: two texts compared word by word, and character by character where a script puts no spaces between its words (`diff`: what stays, what goes, what comes), and drawn as one text with its marks (`text`); no colour of its own, only values of the palette |
@@ -670,7 +698,7 @@ the close button of a dialog and of a sheet has a name for a screen reader, and 
 | `ui/rules.rs`, `ui/savings.rs` | tabs B | Rules tab (modes, demotions), Savings tab (the proof, the tests, compact what-if); `rules.rs` has the mode buttons and the pending mode both use |
 | `ui/cache.rs`, `ui/folders.rs` | tabs C | Cache tab, Folders tab (add/re-index/remove, browse picker, graphs, prune) |
 | `ui/replay.rs`, `ui/prompts.rs`, `ui/settings.rs` | tabs D | Replay, Prompts, Settings (a place of the main window: its eight pages, incl. proxy, Codex, tokens, updates, appearance) |
-| `ui/projects/mod.rs`, `page.rs`, `project.rs`, `sessions.rs`, `worktrees.rs`, `lanes.rs`, `branches.rs`, `review.rs`, `git.rs` | projects UI | phase-2 views: `sessions.rs` is the list of Conversations > Sessions and `page.rs` the session that is read; `project.rs` is the Repository icon, a short header over one of its five views; `review.rs` is the view called Changes; `git.rs` is Commit, Push and Create pull request in Changes, and their dialogs |
+| `ui/projects/mod.rs`, `page.rs`, `project.rs`, `sessions.rs`, `worktrees.rs`, `lanes.rs`, `branches.rs`, `review.rs`, `git.rs` | projects UI | phase-2 views: `sessions.rs` is the list of Chats > Sessions and `page.rs` the session that is read; `project.rs` is the frame of the five pages of a repository, with a short header over them; `review.rs` is the view called Changes; `git.rs` is Commit, Push and Create pull request in Changes, and their dialogs |
 | `ui/projects/manage.rs`, `service.rs` | projects UI | the four dialogs of a project (make one of a folder, rename it, set its services, remove it from Argus); the services of a monorepo as the sidebar and the lists of conversations use them |
 | `ui/projects/data.rs`, `style.rs`, `fixtures.rs` | projects UI | the selected project's detail and commits shared by its views (fetched off the main thread, notify on change); tokens and formats of these views; the debug-only `ARGUS_DESKTOP_FIXTURES=1` switch that answers from `desktop/fixtures/projects` (a constant `false` in release builds); `ARGUS_DESKTOP_FIXTURES_DIR` puts a small folder in front of it, such as one of `desktop/fixtures/chat-*`, one for each state of the page of a chat. The samples answer the writes of 0.6.0 (columns, an issue, a project) as the engine does and keep the result in memory until the app quits; those of the team are in `ui/team/samples.rs`, with a folder for each state of Workspaces (`desktop/fixtures/team-*`, `workspace-*`, `copy-*` and `link-*`) |
 | `ui/projects/tables.rs`, `tables_text.rs`, `diagram.rs`, `diagram_view.rs` | projects UI | section 13, Tables: the page, its words and rows, the layout of the diagram, its canvas |
@@ -706,6 +734,22 @@ Project `state` rolls up: `needs_you` > `finished` > `working` > `idle`.
 `id` = first 16 hex chars of `stable_id(["project", key])`. `key_kind`: `git` (git common dir), `folder`
 (non-git folder), `remote` (folder gone, joined by remote URL; inferred). Missing folders stay listed.
 
+Since 0.10.5 a row has two more keys, last: `"opened":true|false`, a project the user opened, and `"holds":[ids]`, only for
+one that is opened: its own id, then the projects in its folder by folder, then those that a repository around hides.
+`scope.rs` reads the two and nothing else decides what stands in the sidebar.
+
+- **Opened** are the folders the user opened and did not remove. A record from before 0.10.5 says neither: it is opened
+  when the user made it, named it or set its services, unless it lies in the folder of an opened one.
+- **In a folder** Argus looks for repositories itself, directly in it and one folder further down, at most 30. It passes over
+  hidden folders, `node_modules`, `target` and `.venv`, and does not look through the home folder, Documents or Downloads.
+  They are in the list also when Codex never worked there. Every other known project whose folder lies in it belongs to it too.
+- `sessions`, `running`, `waiting`, `last_activity` and `state` of an opened project count what is in its folder.
+  `GET projects/<id>` has the sessions of all of them, each with `"project_id"`.
+
+`GET projects/look?root=<abs folder>` says what a folder holds before it is opened:
+`{"root","name","git":bool,"around":bool,"wide":bool,"inside":[{"name","on"}],"services":[…],"opened":id|null}`. `around`: the folder
+is a part of the repository at `root`; `wide`: a folder like the home folder, which is not looked through.
+
 ### `GET projects/<id>`
 ```json
 {"project": {"…": "as above"},
@@ -737,41 +781,42 @@ none of these keys: no services, nothing made (`api/projects.rs` reads both).
 
 | Call | Body → answer |
 |---|---|
-| `POST projects` | `{"root":"/abs/folder","name"?}` → `{"project":Project}`: the project of the repository the folder is in (same id as before), else a `folder` project of the folder itself. It indexes nothing |
-| `POST projects/<id>` | `{"name"?,"services"?}` → `{"project":Project}`; `name` `""`: the found name again; `services` `null`: found again, else `[{"path","name"?}]` |
-| `DELETE projects/<id>` | → `{"removed":true,"listed":false}`; `listed` true: Codex worked there or Argus has a graph, so it stays in the list under its found name. Never a folder |
+| `POST projects` | `{"root":"/abs/folder","name"?}` → `{"project":Project}`: opens the project of the repository the folder is in (same id as before), else a `folder` project of the folder itself. It indexes nothing |
+| `POST projects/<id>` | `{"name"?,"services"?,"root"?}` → `{"project":Project}`; `name` `""`: the found name again; `services` `null`: found again, else `[{"path","name"?}]`; `root`: another folder, the id, the name and the issues stay |
+| `DELETE projects/<id>` | → `{"removed":true,"listed":false}`: it is not opened any more. Nothing on the disk and nothing of Codex is touched. Its name, services and issues are kept and come back when the folder is opened again; until then `GET board` of all projects leaves its issues and contexts out |
 
 A refusal is a 400 with the engine's words (`{"error"}`), shown as they are. In the app: `make_project`,
 `rename_project`, `set_services` and `remove_project` of `ui/projects/data.rs` (blocking, for `AppState::call`),
 then `AppState::refresh` for the list. `Place::service` (set with `AppState::set_service`, gone with the project)
 holds the path the board and the conversations are narrowed to.
 
-**In the app** (`ui/projects/manage.rs`): four dialogs of the main window, over the page that is shown. Nothing is
+**In the app** (`ui/projects/manage.rs`): dialogs of the main window, over the page that is shown. Nothing is
 checked in the app that the engine checks: what the engine refuses stands in its own words under the field it is
 about, and the dialog stays open with what was typed. Paths and names are never logged.
 
-- **New project** (the row "New project" under the Projects group of the sidebar): a field "Folder" with "Choose",
-  and a field "Name" ("Optional. Without one, the folder's name."). The system's folder dialog opens only on a click
-  on "Choose". A typed folder is sent without spaces around it, with `~` as the home folder and without a `/` at
-  its end. Under the fields: "A git repository is one project, also with many services. A plain folder becomes a
-  project of its own. Argus writes nothing into the folder unless you ask it to." "Make project" sends it, and the project that comes
-  back is opened on its board. For a folder inside a repository the answer is the project of that repository, and a message
-  says "This folder is part of the repository shop-mono. Its project is shown."
+- **Open a project** (the row at the end of the sidebar): a field "Folder" with "Choose", a field "Name", and the folders
+  Codex worked in that are not opened, each opened with one click. As soon as the folder is known the dialog says what Argus
+  finds in it (`GET projects/look`): "A folder with 2 repositories: docs-site, payments-api.", the services of a repository,
+  or that the folder is a part of a repository, which then becomes the project. The system's folder dialog opens only on a
+  click on "Choose". A typed folder is sent without spaces around it, with `~` as the home folder and without a `/` at its
+  end. The project that comes back is opened on its issues. While no project is opened the page of Projects shows the same
+  choices.
+- **Change folder** (the menu of an opened project): another folder for it. "The name, the issues and the chats stay with the
+  project."
 - **Rename** (the menu of the chosen project): a field "Name" ("The found name"); "Leave it empty to use the found
   name again."
 - **Services** (the same menu): one row for each service with its path, a field for its name and "Remove from the
   list"; a field "A folder inside the project, for example apps/api" with "Add"; "Find again", which lets the engine
   look through the folder and forget the list ("Found 3 services.", or "No services found: this is a plain
   project."); Cancel and Save. A project without services says "No services: this is a plain project."
-- **Remove from Argus** (the same menu, only for a project with `made`): asks once, "Remove shop-mono from Argus?",
-  with "The folder, its issues and its chats stay. A project that Codex worked in stays listed." The buttons are
-  Cancel and a red "Remove project", which Return does not press. After it: "shop-mono was removed from Argus. Its folder was not touched.", or "shop-mono stays
-  listed: Codex worked in its folder, or Argus has a graph of it." When the removed project was the chosen one and
-  is gone from the list, the place goes to all projects.
+- **Remove from Argus** (the same menu, for every opened project): asks once, "Remove shop-mono from Argus?", with "It only
+  leaves the list in Argus. The folder, your chats in Codex and the issues stay. Open the folder again, and they are
+  back." The buttons are Cancel and a red "Remove project", which Return does not press. After it: "shop-mono was removed
+  from Argus. Its folder was not touched." When it was the chosen one, the place goes to all projects.
 
-A service narrows by its **path** (`ui/projects/service.rs`): an issue is shown when `issue.service` is that path,
-a session when its `service` is. The lists of Sessions and Live say "Only sessions of api" with "Show all". The
-board has the same choice in its filter row (section 8).
+A service narrows by its **folder**: an issue is shown when the folder it is about and the one of the service lie in
+each other (`scope.rs`), a session when its `service` is the same path (`ui/projects/service.rs`). A folder with a
+repository of its own is no service: it has its own row, with the services it has itself.
 
 ### `GET sessions?limit=200`
 ```json
@@ -1040,7 +1085,7 @@ looked at in a real window before this text was written.
 The page of an issue of 0.7.0 (the plan as a list of tasks, the sheet of a task, the marks of a proposal, the
 approval with its movement, the chip, the panel and the line of the queue), the lighter look and the one set of
 sizes were checked by tests and in pictures drawn without a window from the sample data, light and dark, at
-1320×820 and 1040×640. Nothing of it was tried against a real model or the real Codex and Claude programs, and
+1320×820 and 1040×640, the sizes of then. Nothing of it was tried against a real model or the real Codex and Claude programs, and
 the movements were seen as single pictures at chosen moments, not as they run in a window. Some states are
 covered by tests alone and were seen in no picture, because the sample data cannot bring them about: a proposal
 that waits under words that are not saved, fields that hold words for a task that was replaced, a proposal that
@@ -1051,7 +1096,7 @@ not approved" while its approval is blocked.
 
 A board, kept simple: **issues** and **contexts** per project, columns that are the statuses of that project,
 and a model one click away (which one: section 10). No sprints, labels, estimates or priorities. It is
-Projects > Board (`ProjectPart::Board`): the board of the chosen project, or of all projects together.
+Projects > Issues (`ProjectPart::Board`): the board of the chosen project, or of all projects together.
 
 - **Columns**: Contexts, then the statuses of the project in the user's order. A board starts with six: Backlog,
   Todo, In progress, On hold, Done, Canceled. They are set in Settings > Board (from 0.6.0, below): 1 to 12 of
@@ -1066,7 +1111,7 @@ Projects > Board (`ProjectPart::Board`): the board of the chosen project, or of 
   engine sends the chosen tasks to the model one at a time, the next when the turn before ended well (below).
   A model can also be asked to rewrite one task after the user's ideas (a **refine**): that is a call of its
   own, which starts only with the user's click, changes nothing of the issue and is no part of its
-  conversation. A finished run leaves its changes in the worktree, for Repository > Changes. There the user commits, pushes and
+  conversation. A finished run leaves its changes in the worktree, for Changes. There the user commits, pushes and
   opens a pull request, each with a click of its own and after a dialog that names the branch. Argus does none of it
   on its own, and it never merges.
 - **The start of the work** (the approval of a plan, or "Start" for a plan without tasks) links a worktree when
@@ -1136,6 +1181,10 @@ above; an engine before 0.6.0 sends and takes none of it, and the app then shows
   project's board; without `project` the default six (id = kind; Backlog, Todo, In progress, On hold, Done,
   Canceled; grey, blue, navy, amber, green, grey). `kind` is one of the six statuses and `issue.status` keeps
   holding it; `color` is a name of `theme::StatusColor`.
+- **An issue stays in the project it was made in** (0.10.5). Where its work is, says the key `"repository":"<project id>"`, last
+  of all (`""`: in the project's own folder): a repository in the folder of the project. Git, worktrees, the review, the pull
+  request and the team use that one; number, status and contexts stay with the project. Before 0.10.5 the start of the work
+  moved the issue to the project of the repository, and the board it was made on lost it.
 - An issue has three more keys, last: `"column":"<id>"` (`""`: none of its own), `"service":"apps/api"` (the
   path of a service of its project, `""`: none) and `"tasks":[{"title","files":["a/b.rs"],"done":false}]`.
 - **Where an issue is shown** (`ui::board::data::shown_in`, the engine orders by the same rule): the column whose
@@ -1157,7 +1206,7 @@ above; an engine before 0.6.0 sends and takes none of it, and the app then shows
   "review":{"id","state","findings","made_at"},"profile":{"id","name","recorded_at"}}`. The pull request is looked
   for with the user's `gh` only with `remote=1`. The app (`ui/board/after.rs`) asks without it on the board's
   poll while the page of that issue is open and the issue has a worktree; with it when the page opens, at most
-  once in 5 minutes per issue (and once more when Repository > Changes was on the screen since, where a pull
+  once in 5 minutes per issue (and once more when Changes was on the screen since, where a pull
   request is made), and on "Check again". What is known of an issue goes when it has no worktree any more.
   An engine before 0.6.0 answers "no such endpoint": no
   error is shown, the facts are absent, and it is asked again after a minute.
@@ -1241,38 +1290,32 @@ Titles, texts, plans, the titles of tasks and what is typed into the filter are 
 
 ### The board on the screen (`ui/board/columns.rs`, `card.rs`, `filter.rs`)
 
-Projects > Board is the place the app opens on. From the top: the strip ("Projects / Board"), a head row, a row
-of filters, the columns.
+Projects > Issues is the home of a project. Under its head stand one row with the filters and the columns; the name of the
+project and the number of its issues are in the head and are not said again.
 
-- **Head** (56 px): the name of the board once (the project's name, or "All projects"), "7 open issues", and at
-  the right "Statuses" and the main button "New issue", both 28 px high (`parts::head_button`). "Statuses" is there for one project and opens
-  Settings > Board. On one project "New issue" opens a title field in the column of the kind Backlog that comes
-  before the others, or in the leading column of a board without one; on all projects it is a menu "In which
-  project?" with the projects whose folder exists, and the pick chooses that project and opens the field on its
-  board. On all projects the count ends with "· choose a project to add contexts".
-- **Filters** (40 px): a field "Filter issues" (120 to 240 px wide; it finds the words in a title or a text, or a
-  number as `#12`), a menu "Service" when the project has services or one is set ("All services", then each; its
-  label is then "Service: api"), and three chips: "Has a plan", "Running", "With context" (a chip that is on is
-  ticked, with the accent as its words and border on `accent_soft`). While a filter is on,
-  the right end says "Showing 6 of 8 issues" with "Clear", which takes every filter away, the service too. Both
-  numbers are counted over the cards the columns hold, done and canceled ones too, so they are not the "open
-  issues" of the head. The service is `Place::service`, the same one the sidebar's Services
-  rows set. The filter is kept while the app runs and never saved; the engine is asked for the same board
+- **Filters** (48 px): a field "Filter issues" (180 px wide; it finds the words in a title or a text, or a number as `#12`)
+  and three chips: "Has a plan", "Running", "With context" (a chip that is on is ticked, with the accent as its words and
+  border on `accent_soft`). While a filter is on, "Showing 6 of 8 issues" stands beside them with "Clear". At the right the
+  statuses, an icon that opens Settings > Board (one project only), and the main button "New issue" (`parts::head_button`).
+  On one project it opens a title field in the column of the kind Backlog that comes before the others, or in the leading
+  column of a board without one; on all projects it is a menu "In which project?" with the opened projects whose folder
+  exists, and the pick chooses that project and opens the field on its board. Which part of the project is shown is chosen in
+  the sidebar (section 2). The filter is kept while the app runs and never saved; the engine is asked for the same board
   whatever is set (`filter.rs`).
 - **Columns**: Contexts, then the statuses of the project; for all projects the six kinds. Until the engine has
   answered for the columns of the chosen project, the page shows its head and the grey boxes of a board that
   loads, not the six kinds; an engine before 0.6.0 has no columns to give, so its six show at once
   (`columns_answered`). Each column is
-  between 188 and 320 px wide with 12 px between two; a wide window shares its room between them, a narrower one
-  scrolls sideways. A column is a flat pale box (`column`) with a hairline around it and radius 12, no shadow, as
-  high as its cards; past the room of the window its cards scroll inside it. Its head (44 px) ends on a hairline
+  between 288 and 480 px wide with 12 px between two; a wide window shares its room between them, a narrower one
+  scrolls sideways. A column is a pale box (`board_grad`) with a hairline around it and radius 12, no shadow, as
+  high as its cards; past the room of the window its cards scroll inside it. Its head (48 px) ends on a hairline
   of its own and has a 6 px dot in the colour of the status, the name (`BODY`, medium), and the count in a box of
   20 px with the soft tint of that colour and the number in its text step (grey for Contexts). The cards stand
   12 px from the column's edges with 10 px between two. A column draws 60 cards, then "Show 12 more". On one
-  project its foot (40 px) has "New issue" as a link in the accent, which starts where the cards do: a title
+  project its foot (48 px) has "New issue" as a link in the accent, which starts where the cards do: a title
   field ("What needs doing?") in that column. Return makes the issue and keeps the field for
-  the next one; Esc, or leaving the empty field, closes it. An issue made while the board is narrowed to a service
-  gets that service.
+  the next one; Esc, or leaving the empty field, closes it. An issue made while a repository or a service is chosen
+  is about that part.
 - **Contexts** column: its cards, and on one project "New context" at its foot. Empty, it says "Requirements,
   decisions and transcripts. Link them to issues and the model reads them." A context opens as a dialog: name,
   text, branch; Return in the name or the branch saves. It closes when the daemon has saved it; until then the text
@@ -1284,8 +1327,8 @@ of filters, the columns.
   of the dialog, which lies under the question by then.
 - **Card** (`card.rs`): `surface`, a hairline, radius 10, padding 12, 8 px between its lines, no shadow at rest;
   under the pointer the border is `line_strong` and it has a small shadow. From the top: a chip (outlined, 22 px
-  high: a dot in the colour of its status, then the name of its service, or `#12` without one, in the text step
-  of that colour); the title in at most two lines, dim for an issue that is done or canceled; a 3 px bar in
+  high: a dot in the colour of its status, then the part of the project it is about, a repository or a service
+  (`Known::about`), or `#12` when it is about all of it, in the text step of that colour); the title in at most two lines, dim for an issue that is done or canceled; a 3 px bar in
   `navy_grad` while a model works on it (the share of its tasks that is done, or a part that moves when it has no
   tasks); one dim line of facts (`card::marks`). A fact that is a count is a 12 px icon and a number, a fact that
   needs a word keeps it: "run failed" with a red dot; then "no plan yet", "plan, no tasks", a list with ticks and
@@ -1302,10 +1345,8 @@ of filters, the columns.
 
 ### Settings > Board: the statuses (`ui/board/statuses.rs`)
 
-A status is a column. The page has a row "Project" with a picker ("The board whose statuses are set here.", the
-chosen project at the top), the sentence "Each status has a kind that Argus uses for its own moves. Issues of a
-removed status go to the first status of the same kind. When no status of that kind is left, they stand in
-the first status of the board and keep their kind.", and the group "Statuses": one row for each with a
+A status is a column. The page has a row "Project" with a picker (the chosen project at the top) and
+the group "Statuses": one row for each with a
 field for its name, a menu for its kind (Backlog, Todo, In progress, On hold, Done, Canceled, each with one
 sentence of what Argus does with it), eight marks for its colour (a dot of 10 px in a ring of 18, each in a
 room of 24 by 24 that takes the click and has the name of the colour as its tooltip), the number of its issues, "Move up", "Move
@@ -1323,8 +1364,7 @@ first call that failed is tried again (`columns_project`).
 Argus moves an issue by the kind: to the first status of the kind Todo when its plan is saved, and to the first
 of the kind In progress when work on it starts. The rules of the AI providers go by the kind too (section 10).
 With an engine before 0.6.0 the page says "This engine is older than the app. Statuses cannot be changed until it
-is updated." and offers nothing; without a project, "No project yet. Open a folder as a project; its board starts
-with six statuses, which are set here."
+is updated." and offers nothing; without a project, "No project yet".
 
 ### The page of an issue (`ui/board/issue.rs`, `conversation.rs`, `plan.rs`, `task_sheet.rs`, `marks.rs`, `panel.rs`, `talk.rs`)
 
@@ -1345,7 +1385,7 @@ plan was written in its conversation. Its page is the conversation with the chip
 tasks that are chosen and not done, the line over the message box says that the plan is not approved and
 approves it there (below); without such tasks there is no line of a queue.
 
-- **Header** (44 px, on `page_grad`), the same on both faces: "Board" (back to the board), `#12`, the project,
+- **Header** (48 px, on `page_grad`), the same on both faces: "Board" (back to the board), `#12`, the project,
   the four stages, the chip of the plan once the work was started, and the icon that deletes the issue. Its
   buttons are those of every head: 28 px high, with words through `parts::head_button`, an icon alone through
   `parts::icon_button`. The header has no main button: the work is started in the bar at the foot of the plan
@@ -1414,10 +1454,9 @@ One reading column (at most 720 px) with one scroll, and under it the bar, which
     names no one), its last step (dim, cut, whole in its tooltip), the time, and "Stop". A run that ended without
     a plan says why in a red line: "The plan was not written." and the engine's reason ("The work did not
     start." for a start that failed).
-  - A plan without tasks shows its text. Without a plan the card says "No plan yet. Let a model write one, with
-    your words for it if you like."
+  - A plan without tasks shows its text. Without a plan the card says "No plan yet".
 - Card **What Codex gets**: Contexts (add one, take one away, "New context…"), Service (a menu with "None", when
-  the project has services), Repository, Branch and Folder ("None yet"). Since 0.10.1 the two rows in the middle
+  the project has services; once there is a worktree, only the parts of the repository it is in), Repository, Branch and Folder ("None yet"). Since 0.10.1 the two rows in the middle
   say what `GET board/issues/<id>/place` found: the folder and "on main", "None yet", "Not chosen yet", "Its folder
   is gone"; and "argus/3-sort-the-list from main, made when work starts", "Made once there is a repository", "Made
   once there is a commit". The menu of the repository has Show in Finder, Copy path and "Use another repository…".
@@ -1426,11 +1465,12 @@ One reading column (at most 720 px) with one scroll, and under it the bar, which
   has the buttons for it: "Make this folder a repository" or "Make the first commit" when `set_up` allows it, a
   "Use" for each repository in the folder, and the menu "Choose a repository" ("Another repository" under such a
   list) with the projects that are repositories and "Another folder…". The first line of that menu says what goes:
-  "All issues of this project go to" or "This issue goes to". After a first commit without a file that may be missed,
+  "All issues of this project go to" or "Work on this issue in". After a first commit without a file that may be missed,
   the message is a warning and stays until it is closed. What starts work is off meanwhile, with the
   reason as its tooltip. "Make plan" and "Ask" stay on. The app asks again with every poll of the board, so a
   repository that appears takes the card away, and a message says "Found the repository …". An issue that has a
-  worktree shows the card only when the folder of its project is gone.
+  worktree shows the card only when the folder of its repository is gone. Is that one of several in the folder of
+  the project, the card says "The repository of this issue is gone" and has "Use" for each that is there now.
 - **No conversation, no message box.** What was said in an issue before its approval (by an engine before
   0.7.0) is shown again after the approval.
 - **The bar at the foot** (`conversation::action_bar`), over a hairline, as wide as the reading column. From
@@ -1737,9 +1777,9 @@ the model is given the whole plan and which is no turn of a queue.
 
 | Row of "Then" | Its line (`then.rs`) | A click |
 |---|---|---|
-| Changes | "3 files · +41 −7"; "No changes yet"; "No changes found" (no worktree, or its folder is gone); "Show what changed" without the facts | Repository > Changes on the issue's worktree (`AppState::show_changes`) |
+| Changes | "3 files · +41 −7"; "No changes yet"; "No changes found" (no worktree, or its folder is gone); "Show what changed" without the facts | Changes on the issue's worktree (`AppState::show_changes`) |
 | Flame graph | the name of the newest recording and when it was made ("Recorded" and the time when it has no name); "No recording yet"; "Open the flame graph" without the facts | Repository > Flame graph of the project |
-| Pull request | "#57 · open · can be merged", "#57 · open · has conflicts", "#57 · merged"; "Create it under Changes" while none is known | its page on GitHub in the browser (an `https` link only), else Repository > Changes |
+| Pull request | "#57 · open · can be merged", "#57 · open · has conflicts", "#57 · merged"; "Create it under Changes" while none is known | its page on GitHub in the browser (an `https` link only), else Changes |
 | Review | "4 findings", "No findings", "Running", "Failed", "Stopped"; "Start a review" while there is none | Projects > Reviews on that review, or on the page that starts one with the issue's project chosen and its open pull request, else its worktree (`AppState::start_review_of`, `then::review_target`; nothing is started there before the user's click) |
 
 - Under Pull request, when the work does not merge into its base: an amber line, "2 files conflict with main:
@@ -1987,8 +2027,8 @@ Sizes are texts, ready to show. `add` is the body of the click on **Add**; witho
 file was fetched; `added`: the model that uses it, and then the app leaves the offer away. Every call is only for
 programs of this computer, the reading ones too. An engine before 0.10.2 answers 404, and the card stays away.
 
-**The card** (`ui/providers/here.rs`), from above: the switch with what it does in one sentence; while it is on, a row for
-llama.blood (Install with its size, or where it is and what it runs, with Stop), a row for each model (window, Try it, Remove;
+**The card** (`ui/providers/here.rs`), from above: the switch; while it is on, a row for
+llama.blood (Install with its size, or what it runs, with Stop; no row while it is installed and every model of the list is served by another program: it would only say that nothing is in memory), a row for each model (window, Try it, Remove;
 below it the answer of the last try, else when it answered last in Codex or why it did not, or the problem), the line to copy for Codex's terminal, "Installed on this
 computer" with Look again and Add (a model that Docker keeps in its full form has **Smaller form** too, and what was found
 stands in a row below it), "Download one", and "Another one" with a field for a path or an address. What a click downloads
@@ -2180,7 +2220,7 @@ interrupts the turns and ends Codex with its commands, within 4.5 s.
 | Endpoint (callers on this machine only) | Body → answer |
 |---|---|
 | `GET chat` | what Codex is, below, and the chats this daemon has open. From memory, for a page that asks every second |
-| `GET chat/threads?project=<id>&search=&archived=1&cursor=` | `{"threads":[Thread],"next":"…"\|null}`: Codex's own list, newest first, 50 at a time. With a project a page can be shorter although `next` is set. `search` finds names, in any capitals, and what the user or the model said; one or two letters only names |
+| `GET chat/threads?project=<id>[,<id>…]&search=&archived=1&cursor=` | `{"threads":[Thread],"next":"…"\|null}`: Codex's own list, newest first, 50 at a time. With a project a page can be shorter although `next` is set. `search` finds names, in any capitals, and what the user or the model said; one or two letters only names |
 | `POST chat` | `{"project_id"\|"folder","place":"folder"\|"new_worktree","branch"?,"text","images"?:["/abs/a.png"],"access"?,"model"?,"effort"?,"trust"?}` → Thread, with its first turn running, or 400 with `"needs":"trust"`, below. When it is refused, the new worktree and its branch are taken back |
 | `GET chat/<id>?after=<rev>&epoch=<e>` | `{"thread":Thread,"items":[Item],"rev":41,"epoch":"…","questions":[Question],"left":[{"agent":"helper","command":"npm run dev"}],"plan":[{"step","status":"pending"\|"running"\|"done"}],"older":false}` |
 | `POST chat/<id>/send` | `{"text","images"?,"access"?,"model"?,"effort"?}` → Thread. A new turn, or a message into the one that runs; that one keeps its model, and another `access` is refused |
@@ -2350,8 +2390,9 @@ writes, asks agents and works in the branches; only the admin invites, admits an
 
 ### Workspaces (`ui/team/page.rs`, and a file for each page)
 
-Workspaces is the fourth icon of the rail (⌘4). Its sidebar has the four parts of the workspace that shows, Chat,
-Branches, Repositories and People, and under them every workspace of this computer; there is no list column. What
+Team is the third place of the rail (⌘3). Its sidebar has every workspace of this computer, and under the chosen one its
+four parts, Chat, Branches, Repositories and People; there is no list column. The tab Team of a project shows the same
+view (`TeamView`) for the workspace of that project, with the four parts as a control in its strip. What
 the content shows follows what the engine said (`page::shape`), and each state has its place:
 
 | What is known | The content |
@@ -2363,21 +2404,21 @@ the content shows follows what the engine said (`page::shape`), and each state h
 | a workspace | the page of the part that is chosen |
 
 ```text
- shop                   …  │ Workspaces / shop / Chat                     [● My agent works] [Invite]
+ Team                      │ Team / shop / Chat                           [● My agent works] [Invite]
                            │ ┌ Your changes in #prices do not fit with what others sent: 1 file …  [Show] ┐
- Chat                 • 2  │──────────────────────────────────────────────┬──────────────────────────
- Branches             • 5  │ ╭ Finish on this computer            Later ╮ │ People · 7 online
- Repositories      2 of 4  │ ╰ docs is here, deployment is not. [Connect]╯│ ● Bat (you)         Admin
- People          7 online  │ Saraa  10:38                                 │   agent works on #checkout
- ───────────────────────── │ ╭ @bat-agent please make the button of … ╮   │ Branches
- ⌄ Workspaces              │ ⚙ Ren's agent  Codex  10:41                  │ #fix-login      ● 1 at work
-   shop                 •  │   answers Saraa: who knows why …             │ #prices        ● Fix needed
-   docs           waiting  │ ╭ The build of web runs the type check … ╮   │ Same file changed by two
- + New workspace           │ ● Your agent is working on #checkout · 2 min Stop │ ⚠ web src/login.css
- ⚯ Join with a link        │ ╭ Message to the team   [Ask an agent ⌄] [Branch ⌄]  [Send]╮
+ ⚇ shop                 …  │──────────────────────────────────────────────┬──────────────────────────
+     Chat             • 2  │ ╭ Finish on this computer            Later ╮ │ People · 7 online
+     Branches         • 5  │ ╰ docs is here, deployment is not. [Connect]╯│ ● Bat (you)         Admin
+     Repositories  2 of 4  │ Saraa  10:38                                 │   agent works on #checkout
+     People      7 online  │ ╭ @bat-agent please make the button of … ╮   │ Branches
+ ⚇ docs          waiting   │ ⚙ Ren's agent  Codex  10:41                  │ #fix-login      ● 1 at work
+ + New workspace           │   answers Saraa: who knows why …             │ #prices        ● Fix needed
+ ⚯ Join with a link        │ ╭ The build of web runs the type check … ╮   │ Same file changed by two
+                           │ ● Your agent is working on #checkout · 2 min Stop │ ⚠ web src/login.css
+                           │ ╭ Message to the team   [Ask an agent ⌄] [Branch ⌄]  [Send]╮
 ```
 
-- **The sidebar.** The title is the name of the workspace, and "…" behind it is its menu: Invite… (the admin only),
+- **The sidebar.** One row for each workspace; the chosen one is unfolded, and "…" on its row is its menu: Invite… (the admin only),
   My agent… (for a viewer "My agents read this workspace" with a check), Pause all agents or Let the agents work
   (everybody who takes part), "Show my open changes to members" with a check (who takes part; off until it is switched
   on; under it "Members then see the lines you changed in the connected folders, also before you commit."), Rename… (the
@@ -2391,7 +2432,7 @@ the content shows follows what the engine said (`page::shape`), and each state h
   workspace however often it was tried: its name, under it the first sentence of how the request stands ("192.168.1.20
   does not answer.", `link_words::in_short`), and at the right "Stop" where the engine can end it, else "waiting" or "not
   in". One that ended stays for five minutes. A click on the row leads to the page that says all of it.
-- **The strip** names the place, "Workspaces / <name of the workspace> / <part>". At its right, 28 high: the own agent
+- **The strip** names the place, "Team / <name of the workspace> / <part>". At its right, 28 high: the own agent
   in two or three words with its dot ("Turn on my agent", "My agent: changes code", "My agent works", "My agent cannot run"
   in the warn colour), which opens the dialog of the agent and whose tooltip says why (`agent_words::label`, `why`);
   not for a viewer. Then Invite, for the admin (on People it stands in the head of the page instead), and the menu of
@@ -2596,9 +2637,9 @@ and with its chat also the channel with `after=<the last post held>`, every seco
 without a workspace shows: `GET team` every second. With either of them the other workspaces where something waits for this
 person are asked for too, in every fifth round, and at once when another number waits there: whose agent waits for
 the yes of this computer stands only in the workspace. With People also `agent/turns` when the state of the own agent or
-its counts changed. While the page of an issue shows and the status says that the link is on: `GET team` every 10 s,
+its counts changed. While a project or the page of an issue shows and the status says that the link is on: `GET team` every 10 s,
 for the line about files that others change too. Else nothing: the first `GET team` makes the engine write its device key, and somebody who never opens
-Workspaces or Settings > Team link gets none from the app. What waits for the user is in the status, which the app asks for
+Team or Settings > Team link gets none from the app. What waits for the user is in the status, which the app asks for
 anyway (`status.team`: `joins`, `needs`, `mentions`, `working`): the dot of the rail with its tooltip and two rows
 of the menu-bar panel are made of it (`words::waits`, `waits_words`, `agents_at_work`). Only when `joins` or
 `needs` is not 0 that panel asks `GET team` once, for the names, and each workspace where something waits once, for whose

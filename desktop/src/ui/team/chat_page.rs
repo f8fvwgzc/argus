@@ -451,19 +451,9 @@ impl ChatPage {
             let invite = data
                 .row(&workspace.id)
                 .and_then(|row| page::invite_button("team-invite-alone", &self.data, row, true));
-            page::sentence(
-                "Only you are here yet",
-                "Invite your team, or ask your own agent something.".into(),
-                invite,
-                p,
-            )
+            page::sentence("Only you are here yet", "".into(), invite, p)
         } else if self.chat.read(cx).is_empty() {
-            page::sentence(
-                "Nothing was said yet",
-                "Write to the team, or ask an agent with the button below.".into(),
-                None,
-                p,
-            )
+            page::sentence("Nothing was said yet", "".into(), None, p)
         } else {
             self.chat.clone().into_any_element()
         };

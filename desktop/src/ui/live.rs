@@ -1,4 +1,4 @@
-//! Conversations > Live: the Codex sessions that run, wait or just finished, of the chosen project
+//! Chats > Live: the Codex sessions that run, wait or just finished, of the chosen project
 //! or of every project, and the transcript of the selected one as it grows.
 //!
 //! [`LiveData`] asks `GET live` every second while Live is shown in a visible window, and every
@@ -29,6 +29,7 @@ use super::reader::{SessionInfo, session_header};
 use super::transcript::TranscriptView;
 use super::{icons, parts, widgets};
 use crate::api::projects::{LiveResponse, LiveSession, live_path, session_status};
+use crate::scope::Scope;
 use crate::state::{AppState, LiveFilter};
 use crate::theme::{self, Palette};
 
@@ -149,7 +150,8 @@ fn is_active(session: &LiveSession) -> bool {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Shown {
     filter: LiveFilter,
-    project: Option<SharedString>,
+    /// What of the projects the sidebar has chosen.
+    scope: Scope,
     /// The service the project is narrowed to: its path.
     service: Option<String>,
     /// Nothing is shown before a session is picked: the window is narrow, and the list is there
@@ -162,7 +164,7 @@ impl Shown {
     fn of(state: &AppState) -> (Self, Option<SharedString>) {
         let shown = Self {
             filter: state.place.live_filter,
-            project: state.chosen_project().cloned(),
+            scope: state.scope(),
             service: service::chosen(state).map(|(path, _)| path),
             // Only beside its list: with the list hidden there is nothing to pick from.
             waits: state.is_narrow() && state.shows_list(),
@@ -171,10 +173,8 @@ impl Shown {
     }
 
     fn takes(&self, session: &LiveSession) -> bool {
-        let of_project = self
-            .project
-            .as_deref()
-            .is_none_or(|id| session.project_id.as_deref() == Some(id));
+        let of = session.project_id.as_deref();
+        let of_project = of.map_or(self.scope.is_all(), |id| self.scope.takes(id));
         of_project && service::takes(self.service.as_deref(), &session.service) && self.filter.takes(&session.status)
     }
 }
@@ -294,9 +294,9 @@ impl Render for LiveListView {
                     let text = match filter {
                         LiveFilter::Waiting => "No session waits for you.",
                         LiveFilter::Finished => "Sessions show up here when they are done.",
-                        _ if shown.service.is_some() => "Start Codex in this service: the session shows up here.",
-                        _ if shown.project.is_some() => "Start Codex in this project: the session shows up here.",
-                        _ => "Start Codex in any project: the session shows up here.",
+                        _ if shown.service.is_some() => "Start Codex in this service.",
+                        _ if !shown.scope.is_all() => "Start Codex in this project.",
+                        _ => "Start Codex in any project.",
                     };
                     (note("Nothing here", text.into(), &p), subtitle)
                 } else {
@@ -326,17 +326,16 @@ impl Render for LiveListView {
                 }
             }
         };
-        let only = service::chosen(self.state.read(cx)).map(|(_, name)| name);
         v_flex()
             .size_full()
-            .child(parts::page_header(
-                filter.label(),
-                subtitle,
+            .child(parts::list_header(
+                match subtitle.is_empty() {
+                    true => filter.label().to_string(),
+                    false => format!("{} · {subtitle}", filter.label()),
+                },
                 vec![self.filter_menu(filter)],
-                parts::LIST_INSET,
                 &p,
             ))
-            .children(service::only_line(&self.state, only.as_ref(), &p))
             .child(div().flex_1().min_h_0().child(body))
     }
 }
@@ -415,22 +414,18 @@ impl Render for LiveView {
                     parts::empty_card(icons::alert(), "Live is not available", error.clone(), None, &p)
                 }
                 // A narrow window: the list is beside this, and a pick makes room for the session.
-                (Some(live), _) if shown.waits && !listed(live, &shown).is_empty() => parts::empty_card(
-                    icons::radio(),
-                    "Pick a session",
-                    "Its conversation appears here as it happens.",
-                    None,
-                    &p,
-                ),
+                (Some(live), _) if shown.waits && !listed(live, &shown).is_empty() => {
+                    parts::empty_card(icons::radio(), "Pick a session", "", None, &p)
+                }
                 _ => parts::empty_card(
                     icons::radio(),
                     "No Codex session to show",
                     if shown.service.is_some() {
-                        "Start Codex in this service: its conversation appears here as it happens."
-                    } else if shown.project.is_some() {
-                        "Start Codex in this project: its conversation appears here as it happens."
+                        "Start Codex in this service."
+                    } else if !shown.scope.is_all() {
+                        "Start Codex in this project."
                     } else {
-                        "Start Codex in any project: its conversation appears here as it happens."
+                        "Start Codex in any project."
                     },
                     None,
                     &p,
@@ -469,7 +464,7 @@ mod tests {
         let ids = |filter, project: Option<&str>| -> Vec<&str> {
             let shown = Shown {
                 filter,
-                project: project.map(|id| SharedString::from(id.to_string())),
+                scope: project.map(Scope::of).unwrap_or_default(),
                 ..Default::default()
             };
             listed(&live, &shown).iter().map(|s| s.id.as_str()).collect()
@@ -499,7 +494,7 @@ mod tests {
         };
         let ids = |service: Option<&str>| -> Vec<&str> {
             let shown = Shown {
-                project: Some("p1".into()),
+                scope: Scope::of("p1"),
                 service: service.map(str::to_string),
                 ..Default::default()
             };

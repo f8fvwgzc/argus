@@ -1,11 +1,11 @@
-//! What narrows the board: words that stand in an issue, the service it is about, and three
-//! facts about it. The app alone knows the filter and keeps it while it runs; the engine is asked
+//! What narrows the board beside the sidebar: words that stand in an issue, and three facts about
+//! it. The app alone knows the filter and keeps it while it runs; the engine is asked
 //! for the same board whatever is set. What is typed is the user's text: never logged.
 
 use crate::api::board::Issue;
 
-/// The filter of the board, without the service: that one is `Place::service`, which the
-/// sidebar sets too.
+/// The filter of the board. The part of the project is chosen in the sidebar
+/// ([`Scope`](crate::scope::Scope)).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Filter {
     /// Words that stand in the title or in the text of an issue, or `#12`, its number.
@@ -62,16 +62,13 @@ impl Filter {
         *on = !*on;
     }
 
-    /// Something is set: issues can be hidden. `service` is the service the board is narrowed to.
-    pub fn is_on(&self, service: Option<&str>) -> bool {
-        !self.text.trim().is_empty() || self.has_plan || self.running || self.with_context || service.is_some()
+    /// Something is set: issues can be hidden.
+    pub fn is_on(&self) -> bool {
+        !self.text.trim().is_empty() || self.has_plan || self.running || self.with_context
     }
 
-    /// The issue is shown with this filter and this service (its path; `None`: every service).
-    pub fn shows(&self, issue: &Issue, service: Option<&str>) -> bool {
-        if service.is_some_and(|path| issue.service != path) {
-            return false;
-        }
+    /// The issue is shown with this filter.
+    pub fn shows(&self, issue: &Issue) -> bool {
         if (self.has_plan && !has_plan(issue))
             || (self.running && !issue.is_running())
             || (self.with_context && issue.contexts.is_empty())
@@ -92,9 +89,9 @@ impl Filter {
 
     /// How many of these issues the filter shows, and how many there are. Counted over the
     /// cards the columns hold, done and canceled ones too: what the line says is what is seen.
-    pub fn shown_of<'a>(&self, issues: impl IntoIterator<Item = &'a Issue>, service: Option<&str>) -> (usize, usize) {
+    pub fn shown_of<'a>(&self, issues: impl IntoIterator<Item = &'a Issue>) -> (usize, usize) {
         issues.into_iter().fold((0, 0), |(shown, all), issue| {
-            (shown + usize::from(self.shows(issue, service)), all + 1)
+            (shown + usize::from(self.shows(issue)), all + 1)
         })
     }
 }
@@ -122,15 +119,15 @@ mod tests {
     #[test]
     fn nothing_set_shows_every_issue() {
         let filter = Filter::default();
-        assert!(!filter.is_on(None));
-        assert!(filter.shows(&issue(1, "Fix the cache"), None));
-        assert_eq!(filter.shown_of(&[issue(1, "a"), issue(2, "b")], None), (2, 2));
+        assert!(!filter.is_on());
+        assert!(filter.shows(&issue(1, "Fix the cache")));
+        assert_eq!(filter.shown_of(&[issue(1, "a"), issue(2, "b")],), (2, 2));
         // Spaces alone are no words.
         let spaces = Filter {
             text: "   ".into(),
             ..Default::default()
         };
-        assert!(!spaces.is_on(None) && spaces.shows(&issue(1, "a"), None));
+        assert!(!spaces.is_on() && spaces.shows(&issue(1, "a")));
     }
 
     #[test]
@@ -141,19 +138,19 @@ mod tests {
             text: text.into(),
             ..Default::default()
         };
-        assert!(typed("card").shows(&one, None));
+        assert!(typed("card").shows(&one));
         assert!(
-            typed("CHARGE token").shows(&one, None),
+            typed("CHARGE token").shows(&one),
             "one word in the title, one in the text"
         );
-        assert!(!typed("card refund").shows(&one, None), "one word is nowhere");
-        assert!(typed("#12").shows(&one, None), "its number");
-        assert!(!typed("#1").shows(&one, None), "not a part of the number");
-        assert!(typed("  saved   ").is_on(None));
+        assert!(!typed("card refund").shows(&one), "one word is nowhere");
+        assert!(typed("#12").shows(&one), "its number");
+        assert!(!typed("#1").shows(&one), "not a part of the number");
+        assert!(typed("  saved   ").is_on());
     }
 
     #[test]
-    fn the_three_facts_and_the_service_each_hide_what_does_not_have_them() {
+    fn the_three_facts_each_hide_what_does_not_have_them() {
         let plain = issue(1, "No plan");
         let mut planned = issue(2, "Plan text");
         planned.plan = "First this.".into();
@@ -166,35 +163,24 @@ mod tests {
         };
         let mut linked = issue(5, "Linked");
         linked.contexts = vec!["c1".into()];
-        linked.service = "apps/api".into();
         let all = [plain, planned, tasked, running, linked];
-        let shown = |filter: &Filter, service: Option<&str>| -> Vec<i64> {
-            all.iter()
-                .filter(|i| filter.shows(i, service))
-                .map(|i| i.number)
-                .collect()
-        };
+        let shown =
+            |filter: &Filter| -> Vec<i64> { all.iter().filter(|i| filter.shows(i)).map(|i| i.number).collect() };
         let with = |fact: Fact| {
             let mut filter = Filter::default();
             filter.toggle(fact);
-            assert!(filter.is(fact) && filter.is_on(None));
+            assert!(filter.is(fact) && filter.is_on());
             filter
         };
-        assert_eq!(shown(&with(Fact::HasPlan), None), [2, 3]);
-        assert_eq!(shown(&with(Fact::Running), None), [4]);
-        assert_eq!(shown(&with(Fact::WithContext), None), [5]);
-        // The service is the path an issue holds; an issue without one is of no service.
-        let none = Filter::default();
-        assert!(none.is_on(Some("apps/api")));
-        assert_eq!(shown(&none, Some("apps/api")), [5]);
-        assert_eq!(shown(&none, Some("apps/web")), [] as [i64; 0]);
-        assert_eq!(none.shown_of(&all, Some("apps/api")), (1, 5));
+        assert_eq!(shown(&with(Fact::HasPlan)), [2, 3]);
+        assert_eq!(shown(&with(Fact::Running)), [4]);
+        assert_eq!(shown(&with(Fact::WithContext)), [5]);
         // Two at once: both must hold.
         let mut both = with(Fact::WithContext);
         both.toggle(Fact::Running);
-        assert_eq!(shown(&both, None), [] as [i64; 0]);
+        assert_eq!(shown(&both), [] as [i64; 0]);
         both.toggle(Fact::Running);
-        assert_eq!(shown(&both, None), [5], "a second click takes it away");
+        assert_eq!(shown(&both), [5], "a second click takes it away");
     }
 
     #[test]
@@ -213,6 +199,6 @@ mod tests {
             text: "card".into(),
             ..Default::default()
         };
-        assert_eq!(typed.shown_of(&[done, canceled, open], None), (1, 3));
+        assert_eq!(typed.shown_of(&[done, canceled, open]), (1, 3));
     }
 }

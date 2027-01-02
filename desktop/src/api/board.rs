@@ -159,6 +159,9 @@ wire! {
         /// The service it is about: a folder relative to the project's root, as
         /// `projects[].services[].path`; empty: none.
         pub service: String,
+        /// The repository in the project's folder that its work is in, by its project id; empty:
+        /// the project's own folder. An issue stays on the board of its project either way.
+        pub repository: String,
         /// The steps of its plan, in order.
         pub tasks: Vec<PlanTask>,
         /// Set once the plan was approved: its tasks go one by one. `None`: not approved, or an
@@ -289,6 +292,9 @@ wire! {
         /// The branch the work will make, and what it starts from.
         pub branch: String,
         pub from: String,
+        /// A folder that is chosen is for this issue only, as it has a repository of its own in
+        /// the folder of its project. An engine before 0.10.5 does not send it.
+        pub alone: bool,
     }
 
     /// One of `inside`.
@@ -358,6 +364,14 @@ impl Routes {
 }
 
 impl Issue {
+    /// The project whose repository its branch, its worktree and its changes are in.
+    pub fn works_in(&self) -> &str {
+        match self.repository.as_str() {
+            "" => &self.project_id,
+            repository => repository,
+        }
+    }
+
     /// A model is working on it.
     pub fn is_running(&self) -> bool {
         self.run.state == "running"

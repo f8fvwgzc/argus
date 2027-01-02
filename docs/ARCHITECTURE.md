@@ -1039,7 +1039,17 @@ the line does not have yet. No branch of the user is ever moved. A copy is a wor
 data folder with a local branch of its own, and it changes in one way: forward to a commit that has
 everything it has. Git itself refuses that where a file would be lost.
 
-### Projects the user makes or names
+### Projects the user opens, makes or names
+
+A project is a folder that the user opened. Each row of `GET projects` ends with `"opened"` and
+`"holds"`: the folders Codex worked in are rows too, but only those with `"opened": true` are the
+user's projects. `holds` has the ids of an open one, its own first and then the projects that lie in
+its folder: the repositories found there (at most 30, in the folder itself or one further down) and
+those that are known for another reason. A folder that is much more than a project, such as the home
+folder, Documents or Downloads, holds none. The sessions, the last activity and the state of an open
+project are those of all it holds, and `projects/<id>` has the sessions of all of them, each with
+its `"project_id"`. `GET projects/look?root=/abs` says what a folder would be as a project:
+`{"root","name","git","around","wide","inside":[{"name","on"}],"services","opened":id|null}`.
 
 The one thing that is stored is what the user said about a project. The daemon keeps it as a
 record of kind `project` in its own database (id: the project's id, no owner) and hands the
@@ -1047,14 +1057,17 @@ records in with each call (`Shelf` in `stored.rs`):
 `{"id","name","root","services":[{"name","path"}]|null,"made":true|false}`. A record with
 `made` is a project the user made: its folder is one of the folders the list is built from, so
 it is listed when Codex never worked there and when there is no Codex home. A record without
-`made` only holds a name or services for a project the list has anyway. An engine that does not
-know the kind never reads it: every read of a record names its kind.
+`made` only holds a name or services for a project the list has anyway. `"listed":true` says that
+the user opened it, and `"listed":false` that the user removed it. A record without the key, as all
+from before 0.10.5, is an open project when it was made, named or given services, unless it lies in
+the folder of another open one. An engine that does not know the kind never reads it: every read of
+a record names its kind.
 
 | Call | What it does |
 |---|---|
-| `POST projects` with `{"root":"/abs/folder","name":"…"}` | Makes a project over a folder that exists. `name` may be left out. Answers `{"project":{…}}`, the project as the list has it |
-| `PATCH projects/<id>` with `{"name"?,"services"?}` | Sets the name (`""` or `null`: the found one again) and the services (`null`: found again). For any project. `POST` to the same path does the same. Answers `{"project":{…}}` |
-| `DELETE projects/<id>` | Forgets the record. Answers `{"removed":true,"listed":bool}`: a project that Codex worked in stays listed, under the name the list finds |
+| `POST projects` with `{"root":"/abs/folder","name":"…"}` | Opens a folder that exists as a project. `name` may be left out. Answers `{"project":{…}}`, the project as the list has it |
+| `PATCH projects/<id>` with `{"name"?,"services"?,"root"?}` | Sets the name (`""` or `null`: the found one again), the services (`null`: found again) and the folder; the issues stay with the project. `POST` to the same path does the same. Answers `{"project":{…}}` |
+| `DELETE projects/<id>` | The project is no open one any more, and neither are those it holds that nobody opened by themselves. Name, services and issues are kept and are there again when the folder is opened, or when an issue or a context is noted for it. Answers `{"removed":true,"listed":false}`. Refused while a model works on one of its issues |
 
 A folder inside a git repository gives the project of that repository, with the id the list
 gives it, so its issues, chats and reviews stay; a made project that has the folder already is
@@ -1067,11 +1080,11 @@ under the id of such a folder goes to the project that is listed for it now, at 
 daemon and after `POST projects`. That holds only for a folder that is there and that git opens at
 that moment, and never for a project that was made: one that is hidden by a repository around its
 folder keeps its issues and comes back when that repository is gone. Making a project does not index the
-folder and writes nothing into it; forgetting one removes the record and nothing else. After
+folder and writes nothing into it, and neither does removing one. After
 each call the project list is built again. Only somebody on this machine may ask, and on a Mac
 not a program in a sandbox (as for the Board). Every refusal is a 400 with `{"error":"…"}`: a
 `root` that is missing, not absolute, not there or not a folder; a `name` of more than 80
-characters; an unknown project; a `DELETE` for a project nothing is stored of.
+characters; a `root` that another project has; an unknown project.
 
 ### Services of a project
 
@@ -1091,6 +1104,10 @@ its parts. `services.rs` takes the first of these that gives two or more, and no
    `pyproject.toml`, `requirements.txt`, `pom.xml`, `build.gradle` or `build.gradle.kts`.
    Hidden folders, `node_modules`, `target`, `dist`, `build` and `vendor` are not looked into,
    and neither is a folder that holds a manifest itself.
+
+A folder that has a repository of its own, or lies in one, is no service: it is in `holds`, and has
+its own services. In a repository only another clone is such a folder, as a submodule or a worktree
+is a part of it.
 
 A service is named by the last part of its path, or by the whole path when two share that
 part. At most 60 are listed, in the order of their paths. Only the four workspace files are
@@ -1141,6 +1158,14 @@ it. A project can have columns of its own, each of one kind: the record `board_c
 owner: the project's id) holds `{"columns":[{"id","name","kind","color"}]}` in their order. A
 project without the record has the default six: id = kind, the names Backlog, Todo, In progress,
 On hold, Done, Canceled, the colors grey, blue, navy, amber, green, grey.
+
+An issue belongs to one project for good. Its last key, `repository`, is the id of the project whose
+repository the work is in, `""` when that is its own project: the branch, the worktree, a review, a
+pull request and what Argus remembers of the runs go by that one (`Issue::works_in`), and so do the
+AI rules for a repository. Until 0.10.4 an issue went to the project of the repository when its work
+began; those issues are still there, and the board of an open folder is the sum of what the projects
+in `holds` have. `GET board` of all projects leaves out what belongs to removed ones. Positions are
+counted over all projects, so that the cards of several can stand in one column.
 
 | Call | What it does |
 |---|---|
@@ -1395,7 +1420,7 @@ the work would make there. It changes nothing and keeps nothing:
 ```
 {"state":"ready"|"empty"|"folder"|"gone"|"shut", "root":"/abs"|null, "on":"main", "why":"",
  "inside":[{"name":"api","root":"/abs/api","on":"main"}], "takes":"api", "set_up":true,
- "branch":"argus/3-sort-the-list", "from":"main"}
+ "branch":"argus/3-sort-the-list", "from":"main", "alone":false}
 ```
 
 `ready` is a repository with a commit, `empty` one without, `folder` a folder outside git,
@@ -1407,6 +1432,10 @@ there are repositories in it, for the home folder and what is around it, for the
 home such as Documents and Downloads, and for a folder of the system or a whole disk. In the home
 folder, what is around it and those folders of it, `inside` stays empty as well. `branch`
 and `from` are the names a run would use now. They are empty while there is no repository to use.
+`alone` says that a folder outside of the project would be taken for this issue only, as it has a
+repository of its own in the folder. When the work has begun and that repository is not where it
+was, the state is `gone`, and `inside` has the ones in the folder of the project: one of them may
+be it, under another name.
 
 `POST board/issues/<id>/place`, only from this machine, does what a person clicked, and answers
 `{"issue":Issue,"text":"…","left_out":0}`, where `text` is the sentence to show, and `left_out`
@@ -1416,13 +1445,15 @@ the number of files that a first commit does not have and a person may miss ther
   files. Files that look like keys or passwords and folders that tools make again (`node_modules`,
   `.venv`, `target` beside a `Cargo.toml` and the like) are left out and named in `text`. No hook
   runs, and a folder with more than 20,000 files is refused. The project keeps its id.
-- `{"do":"use","root":"/abs"}` takes the repository or folder `root`. The issues of the project,
-  its contexts, statuses, notes and AI rules go to the project over that folder. Only this issue
-  goes when the project's own folder is a repository that works, or when it holds several
-  repositories: a context that other issues use too is copied then, once. Numbers stay as they are
+- `{"do":"use","root":"/abs"}` takes the repository or folder `root`. When it lies in the folder of
+  the project, the issue notes it as its `repository` and stays where it is. Else the issues of the
+  project, its contexts, statuses, notes and AI rules go to the project over that folder. Only this
+  issue goes when the project's own folder is a repository that works, when it holds several
+  repositories, or when the issue has one of them: a context that other issues use too is copied
+  then, once. Numbers stay as they are
   when the other project has no issues, and go on after its last one otherwise. It is refused for an
   issue that has a worktree, unless the folder of its repository is gone: then the worktrees are
-  connected with the repository at the new place. It is refused as well while a model works on one of
+  connected with the repository at the new place, and it must be the one they were made from. It is refused as well while a model works on one of
   the issues. A project that is listed for `root` already keeps its id and its name.
 
 Before a run with mode `work` the same is done without a click when `takes` names a repository.

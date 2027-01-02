@@ -261,7 +261,7 @@ fn sessions_in<'a>(sessions: &'a [CodexSession], folder: &str) -> Vec<&'a CodexS
 /// What the work in a folder is called: the title of its issue, else of the newest chat there that
 /// went on after `since`. Empty when neither is known.
 fn title_of_work(issues: &[Issue], sessions: &[CodexSession], project: &str, folder: &str, since: i64) -> String {
-    let its = |i: &&Issue| i.project_id == project && i.worktree.as_deref() == Some(folder);
+    let its = |i: &&Issue| i.works_in() == project && i.worktree.as_deref() == Some(folder);
     let issue = issues.iter().filter(its).max_by_key(|i| i.updated_at);
     let session = || {
         sessions_in(sessions, folder)
@@ -290,7 +290,7 @@ enum AtWork {
 
 fn at_work(issues: &[Issue], sessions: &[CodexSession], project: &str, folder: &str, now: i64) -> AtWork {
     let writes = |i: &Issue| i.is_running() && i.run.mode.as_deref() == Some("work");
-    let here = |i: &Issue| i.project_id == project && i.worktree.as_deref() == Some(folder);
+    let here = |i: &Issue| i.works_in() == project && i.worktree.as_deref() == Some(folder);
     if issues.iter().any(|i| writes(i) && here(i)) {
         return AtWork::Argus("The Board has a run at work in this folder: wait until it is done, or stop it first.");
     }

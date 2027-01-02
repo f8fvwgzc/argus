@@ -64,7 +64,8 @@ fn an_issue_has_the_shape_of_the_contract() {
             "routes",
             "column",
             "service",
-            "tasks"
+            "tasks",
+            "repository"
         ]
     );
     let mut rest = issue.clone();
@@ -81,7 +82,7 @@ fn an_issue_has_the_shape_of_the_contract() {
             "session_id": null, "plan": "", "created_at": at, "updated_at": at,
             "run": { "state": "idle", "mode": null, "use": null, "started_at": 0, "error": null, "last": "" },
             "use": null, "routes": { "discuss": codex, "plan": codex, "work": codex },
-            "column": "", "service": "", "tasks": []
+            "column": "", "service": "", "tasks": [], "repository": ""
         })
     );
     assert_eq!(b.get("board?project=p1")["issues"], json!([issue]));
@@ -166,7 +167,8 @@ fn numbers_are_never_given_twice() {
     };
     let expected: Vec<f64> = (4..=12).map(f64::from).collect();
     assert_eq!(of("number"), expected);
-    let expected: Vec<f64> = (1..=9).map(f64::from).collect();
+    // The one of the other project stands at 2: a board can have the issues of several.
+    let expected: Vec<f64> = (1..=10).filter(|n| *n != 2).map(f64::from).collect();
     assert_eq!(of("position"), expected, "no two at the same place");
 }
 

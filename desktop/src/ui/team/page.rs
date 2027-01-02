@@ -38,10 +38,11 @@ use super::people_page::PeoplePage;
 use super::repositories_page::RepositoriesPage;
 use super::{agent_words, link_page, link_words, start_page, words};
 use crate::api::OLDER_ENGINE;
-use crate::api::team::{self, JoinRequest, TeamLink, Workspace, WorkspaceRow};
+use crate::api::team::{JoinRequest, TeamLink, Workspace, WorkspaceRow};
 use crate::state::{AppState, SettingsPage, WorkspacePart};
 use crate::theme::{self, Palette};
 use crate::ui::overlay::{self, ButtonHeights as _};
+use crate::ui::projects::head;
 use crate::ui::transcript::skeleton;
 use crate::ui::widgets::{self, Tone};
 use crate::ui::{icons, parts};
@@ -167,16 +168,28 @@ impl TeamView {
         p: &Palette,
         cx: &App,
     ) -> gpui::Div {
+        // In the tab of a project the head over it says whose workspace this is, and the parts
+        // that the sidebar lists elsewhere are in the strip itself.
+        let in_project = self.state.read(cx).place.is_team();
         let Some((row, part)) = shown else {
-            return parts::page_strip("Workspaces", parts::PAGE_INSET, p);
+            return match in_project {
+                true => gpui::div(),
+                false => parts::page_strip("Team", parts::PAGE_INSET, p),
+            };
         };
         // The head of People has the button itself.
         let invite = invite_button("team-invite", &self.data, row, false).filter(|_| part != WorkspacePart::People);
         // The menu of the workspace is over the rows of the sidebar: here only while those are
         // hidden.
-        let hidden = self.state.read(cx).prefs.sidebar_hidden;
+        let hidden = in_project || self.state.read(cx).prefs.sidebar_hidden;
         let menu = hidden.then(|| workspace_menu("team-menu", &self.data, row, p, cx));
-        parts::page_strip(format!("{} / {}", row.name, part.label()), parts::PAGE_INSET, p).child(
+        let strip = match in_project {
+            true => parts::tab_strip(p)
+                .child(head::workspace_parts(&self.state, part))
+                .child(div().flex_1()),
+            false => parts::page_strip(format!("{} / {}", row.name, part.label()), parts::PAGE_INSET, p),
+        };
+        strip.child(
             h_flex()
                 .flex_none()
                 .gap(theme::SM)
@@ -496,8 +509,7 @@ pub(super) fn invite_button(
     row: &WorkspaceRow,
     main: bool,
 ) -> Option<AnyElement> {
-    let may = row.role == team::ADMIN && !row.removed && !row.closed;
-    may.then(|| {
+    row.can_invite().then(|| {
         parts::head_button(id)
             .icon(parts::head_icon(icons::user_plus()))
             .label("Invite")
@@ -580,7 +592,7 @@ pub fn workspace_menu(
     // Known once the workspace itself answered.
     let held = data.read(cx).workspace(&row.id).cloned();
     let (data, row, p) = (data.clone(), row.clone(), *p);
-    let admin = row.role == team::ADMIN && !row.removed && !row.closed;
+    let admin = row.can_invite();
     parts::icon_button(id, icons::more(), "Invite, your agent, leave")
         .dropdown_menu(move |menu, _, _| {
             let item = |label: &'static str, ask: Ask| PopupMenuItem::new(label).on_click(asks(&data, ask));
@@ -791,14 +803,16 @@ pub(super) fn sentence(
                 .text_color(p.ink)
                 .child(title.into()),
         )
-        .child(
-            div()
-                .max_w(px(360.))
-                .text_center()
-                .text_size(theme::CAPTION)
-                .text_color(p.dim)
-                .child(text),
-        )
+        .when(!text.is_empty(), |s| {
+            s.child(
+                div()
+                    .max_w(px(360.))
+                    .text_center()
+                    .text_size(theme::CAPTION)
+                    .text_color(p.dim)
+                    .child(text),
+            )
+        })
         .children(action.map(|action| div().pt(theme::SM).child(action)))
         .into_any_element()
 }

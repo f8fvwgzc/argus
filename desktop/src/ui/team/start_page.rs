@@ -35,11 +35,8 @@ use crate::ui::widgets::{self, DotState, unix_now};
 
 /// The title of the page.
 pub const TITLE: &str = "Work together in one workspace";
-/// What a workspace is, in two sentences.
-pub const TEXT: [&str; 2] = [
-    "People and their agents share one chat, make branches in several repositories and see each other's changes.",
-    "Everything goes straight between your computers on this network.",
-];
+/// What a workspace is.
+pub const TEXT: &str = "One chat and shared branches for people and their agents, straight between your computers.";
 
 /// The title when a project led here that has no workspace.
 pub fn title(project: Option<&str>) -> String {
@@ -159,7 +156,7 @@ pub fn start_page(data: &Entity<TeamData>, link: &TeamLink, p: &Palette, cx: &Ap
                 .text_color(p.ink)
                 .child(title),
         )
-        .child(v_flex().w_full().gap(px(2.)).children(TEXT.map(line)))
+        .child(line(TEXT))
         .child(buttons)
         .children(off)
         .children(joining);

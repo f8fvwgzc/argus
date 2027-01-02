@@ -1,5 +1,5 @@
 //! Chat with Codex (DESIGN.md section 14): the chats of the chosen project, or of every project,
-//! and the page of one. They are a kind of conversation: Projects > Conversations > Chats
+//! and the page of one. They are a kind of conversation: Projects > Chats > Chats
 //! (`ConvKind::Chats`), with the list under the control that picks the kind (`shell.rs`).
 //!
 //! - `data.rs`: [`ChatData`], the Codex that answers, the list, and every change.
@@ -39,7 +39,7 @@ use crate::ui::{icons, parts};
 use page::ChatPage;
 use start::StartView;
 
-/// Projects > Conversations > Chats: an open chat, or the page that starts one.
+/// Projects > Chats > Chats: an open chat, or the page that starts one.
 pub struct ChatsView {
     state: Entity<AppState>,
     data: Entity<ChatData>,

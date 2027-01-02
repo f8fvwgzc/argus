@@ -18,7 +18,6 @@ use gpui::{
 use gpui_component::{Icon, h_flex, v_flex};
 
 use crate::api::board::{After, Issue};
-use crate::api::projects::Project;
 use crate::theme::{self, Palette, StatusTone};
 use crate::ui::{icons, parts, widgets};
 
@@ -36,11 +35,8 @@ const MOVING_SHARE: f32 = 0.35;
 
 /// The words of a card's badge: the name of the service the issue is about, as its project names
 /// it; `#12`, its number, when it is about none.
-pub fn badge(issue: &Issue, project: Option<&Project>) -> String {
-    match issue.service.as_str() {
-        "" => format!("#{}", issue.number),
-        path => project.map_or(path, |project| project.service_name(path)).to_string(),
-    }
+pub fn badge(issue: &Issue, about: Option<&str>) -> String {
+    about.map_or_else(|| format!("#{}", issue.number), str::to_string)
 }
 
 /// The small icon of a fact of a card.
@@ -209,14 +205,15 @@ pub struct Look {
 impl Look {
     /// What the card of `issue` shows in a column of the colour `dot`. `project` is the issue's
     /// own; `with_project` adds its name to the facts (the board of all projects).
-    pub fn of(issue: &Issue, dot: Hsla, project: Option<&Project>, after: Option<&After>, with_project: bool) -> Self {
-        let name = project.filter(|_| with_project).map(|project| project.name.as_str());
-        let marks = marks(issue, after, name);
+    /// `about`: the part of its project it is about; `project`: the name of its project, where
+    /// the cards of several stand together.
+    pub fn of(issue: &Issue, dot: Hsla, about: Option<&str>, project: Option<&str>, after: Option<&After>) -> Self {
+        let marks = marks(issue, after, project);
         let facts: Vec<&str> = marks.iter().map(|mark| mark.says.as_str()).collect();
         Self {
             dot,
             label: None,
-            badge: badge(issue, project).into(),
+            badge: badge(issue, about).into(),
             title: issue.title.clone().into(),
             quiet: !issue.is_open(),
             progress: progress(issue),
@@ -378,7 +375,6 @@ pub fn issue_card(id: impl Into<ElementId>, bar: impl Into<ElementId>, look: Loo
 mod tests {
     use super::*;
     use crate::api::board::{AfterPull, IssueRun, PlanTask};
-    use crate::api::projects::Service;
 
     fn tasks(done: usize, all: usize) -> Vec<PlanTask> {
         (0..all)
@@ -409,32 +405,13 @@ mod tests {
     }
 
     #[test]
-    fn the_badge_names_the_service_or_the_number() {
-        let project = Project {
-            services: vec![
-                Service {
-                    name: "api".into(),
-                    path: "apps/api".into(),
-                },
-                Service {
-                    name: "web".into(),
-                    path: "apps/web".into(),
-                },
-            ],
-            ..Default::default()
-        };
-        let mut issue = Issue {
+    fn the_badge_names_the_part_of_the_project_or_the_number() {
+        let issue = Issue {
             number: 12,
             ..Default::default()
         };
-        assert_eq!(badge(&issue, Some(&project)), "#12", "about no service");
-        assert_eq!(badge(&issue, None), "#12");
-        issue.service = "apps/api".into();
-        assert_eq!(badge(&issue, Some(&project)), "api", "the name, not the path");
-        // A folder that is gone, or a project that is not listed: the path it holds.
-        issue.service = "apps/old".into();
-        assert_eq!(badge(&issue, Some(&project)), "apps/old");
-        assert_eq!(badge(&issue, None), "apps/old");
+        assert_eq!(badge(&issue, None), "#12", "about the whole project");
+        assert_eq!(badge(&issue, Some("web / admin")), "web / admin");
     }
 
     #[test]
@@ -548,8 +525,8 @@ mod tests {
             &issue,
             Palette::light().status_named("navy"),
             None,
+            None,
             Some(&pull("merged")),
-            false,
         );
         assert_eq!(look.facts.as_ref(), "task 3 of 7 · 2 contexts · pull request merged");
         assert_eq!(look.marks.len(), 3);
@@ -577,10 +554,10 @@ mod tests {
     fn the_chip_of_a_card_takes_the_colour_of_its_column() {
         let p = Palette::light();
         let issue = Issue::default();
-        let plain = Look::of(&issue, p.status_named("red"), None, None, false);
+        let plain = Look::of(&issue, p.status_named("red"), None, None, None);
         assert_eq!((plain.dot, plain.label), (p.status_named("red"), None));
         let tone = p.status_tone_named("red");
-        let toned = Look::of(&issue, p.dim, None, None, false).in_tone(tone);
+        let toned = Look::of(&issue, p.dim, None, None, None).in_tone(tone);
         assert_eq!((toned.dot, toned.label), (tone.dot, Some(tone.text)));
         // The words are not the dot's colour where that one is too light to read.
         let amber = p.status_tone_named("amber");
@@ -634,14 +611,6 @@ mod tests {
 
     #[test]
     fn a_card_takes_its_words_from_the_issue() {
-        let project = Project {
-            name: "shop-mono".into(),
-            services: vec![Service {
-                name: "api".into(),
-                path: "apps/api".into(),
-            }],
-            ..Default::default()
-        };
         let issue = Issue {
             number: 7,
             title: "Charge the saved card at checkout".into(),
@@ -653,13 +622,13 @@ mod tests {
             ..Default::default()
         };
         let dot = Palette::light().status_named("navy");
-        let look = Look::of(&issue, dot, Some(&project), None, false);
+        let look = Look::of(&issue, dot, Some("api"), None, None);
         assert_eq!(look.badge.as_ref(), "api");
         assert_eq!(look.facts.as_ref(), "task 3 of 7");
         assert!(!look.quiet && !look.failed);
         assert_eq!(look.progress, Some(Progress::Share(3. / 7.)));
         // All projects together: the project is named.
-        let look = Look::of(&issue, dot, Some(&project), Some(&pull("open")), true);
+        let look = Look::of(&issue, dot, Some("api"), Some("shop-mono"), Some(&pull("open")));
         assert_eq!(look.facts.as_ref(), "task 3 of 7 · pull request open · shop-mono");
     }
 }

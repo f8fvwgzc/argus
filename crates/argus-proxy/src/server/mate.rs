@@ -193,6 +193,7 @@ impl Daemon {
             // A turn that only answers is work too: whoever answers looks into the repositories.
             work: argus_providers::Work::Work,
             project: "",
+            repository: "",
             contexts: &[],
             status: None,
             own,

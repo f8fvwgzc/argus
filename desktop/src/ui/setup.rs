@@ -12,7 +12,7 @@ use std::time::Duration;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FontWeight, Global, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{Disableable as _, Sizable as _, h_flex, v_flex};
@@ -549,7 +549,7 @@ fn step_card(
 }
 
 impl Render for SetupView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::palette(cx);
         let busy = self.busy;
         let ready = !self.engine.is_wanted();
@@ -677,12 +677,10 @@ impl Render for SetupView {
             .size_full()
             .bg(p.window)
             .text_color(p.ink)
-            // The traffic lights.
-            .child(div().flex_none().h(px(28.)))
             .child(parts::cover_header(
                 "Set up Argus",
-                "Nothing is installed or changed before you press its button",
                 vec![close.into_any_element()],
+                window,
                 &p,
             ))
             .child(
@@ -691,7 +689,7 @@ impl Render for SetupView {
                         .w_full()
                         .max_w(theme::READING_WIDTH)
                         .px(parts::PAGE_INSET)
-                        .pb(theme::XXL)
+                        .py(theme::XXL)
                         .gap(theme::LG)
                         .children(move_first)
                         .children(cards.into_iter().map(|card| parts::card_rows(vec![card], &p))),

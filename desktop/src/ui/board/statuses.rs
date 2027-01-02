@@ -240,7 +240,7 @@ impl StatusesPage {
             (
                 state.shows_board_settings(),
                 state.chosen_project().map(|id| id.to_string()),
-                state.projects_sorted().first().map(|project| project.id.clone()),
+                state.open_projects().first().map(|project| project.id.clone()),
                 self.project.as_ref().is_some_and(|id| state.project(id).is_some()),
             )
         };
@@ -426,7 +426,7 @@ impl StatusesPage {
         let state = self.state.read(cx);
         let chosen = state.chosen_project().map(|id| id.to_string());
         let projects: Vec<(String, String)> = state
-            .projects_sorted()
+            .open_projects()
             .into_iter()
             .map(|project| (project.id.clone(), project.name.clone()))
             .collect();
@@ -566,7 +566,8 @@ impl StatusesPage {
         // How many issues stand in each status the engine has, by its id.
         let counts: HashMap<String, usize> = {
             let issues = self.data.read(cx).issues();
-            let count = |at: usize| cards(issues, &self.saved, at, Some(project)).len();
+            let scope = self.state.read(cx).known().scope(Some(project), None, None);
+            let count = |at: usize| cards(issues, &self.saved, at, &scope).len();
             self.saved
                 .iter()
                 .enumerate()
@@ -662,28 +663,10 @@ impl Render for StatusesPage {
         let mut page: Vec<AnyElement> = Vec::new();
         match (older, self.project.clone()) {
             (Some(older), _) => page.push(widgets::text_banner(Tone::Warn, older, &p)),
-            (None, None) => page.push(quiet(
-                "No project yet. Open a folder as a project; its board starts with six statuses, which are set here."
-                    .into(),
-            )),
+            (None, None) => page.push(quiet("No project yet".into())),
             (None, Some(project)) => {
                 let picker = self.picker(cx);
-                page.push(group(
-                    None,
-                    vec![setting_row(
-                        "Project",
-                        Some("The board whose statuses are set here.".into()),
-                        picker,
-                        &p,
-                    )],
-                    &p,
-                ));
-                page.push(quiet(
-                    "Each status has a kind that Argus uses for its own moves. Issues of a removed status go to the \
-                     first status of the same kind. When no status of that kind is left, they stand in the first \
-                     status of the board and keep their kind."
-                        .into(),
-                ));
+                page.push(group(None, vec![setting_row("Project", None, picker, &p)], &p));
                 match (known, error) {
                     (true, _) => page.extend(self.editor(&project, &p, cx)),
                     (false, Some(error)) => page.push(widgets::text_banner(Tone::Bad, error, &p)),

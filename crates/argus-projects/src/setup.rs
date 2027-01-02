@@ -17,8 +17,10 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// So many repositories inside a folder are named.
-const INSIDE: usize = 12;
+/// So many repositories inside a folder are found.
+pub(crate) const INSIDE: usize = 30;
+/// So many folders are looked at for them.
+const LOOKED_AT: usize = 2_000;
 /// A first commit takes no more files than this: with more, the folder holds something else
 /// than the code of one project.
 const MOST: usize = 20_000;
@@ -48,10 +50,10 @@ const OF_EVERY_KIND: [&str; 9] = [
 ];
 const FIRST: &str = "First commit";
 
-/// A repository that lies directly in a folder.
+/// A repository that lies in a folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Inside {
-    /// The name of its folder.
+    /// Its folder, relative to the one it lies in, with `/` between its parts.
     pub name: String,
     pub root: PathBuf,
     /// The branch that is checked out, "" when none is or it is not known.
@@ -65,7 +67,7 @@ pub enum Ground {
     Ready { on: String },
     /// A repository without a commit.
     Empty { on: String },
-    /// A folder outside git, and the repositories directly in it by their names.
+    /// A folder outside git, and the repositories in it by their names.
     Plain { inside: Vec<Inside> },
     /// It is not there.
     Gone,
@@ -104,10 +106,25 @@ pub fn ground(root: &Path, home: Option<&Path>) -> Ground {
         let why = why.map(|e| format!(": {e:#}")).unwrap_or_default();
         return Ground::Shut(format!("git does not open its repository{why}"));
     }
-    let wide = home.is_some_and(|home| is_around(root, home) || is_of_every_kind(root, home));
     Ground::Plain {
-        inside: if wide { Vec::new() } else { inside(root) },
+        inside: inside(root, home),
     }
+}
+
+/// Whether `root` holds more than one project by its place: it is the home folder, lies around
+/// it, or is one of those in it for files of every kind.
+pub(crate) fn is_wide(root: &Path, home: Option<&Path>) -> bool {
+    home.is_some_and(|home| is_around(root, home) || is_of_every_kind(root, home))
+}
+
+/// Whether `folder` belongs to a project in `root` by its place: it lies in it, not below a folder
+/// that is passed over, and `root` is none for more than one project. Both are resolved paths.
+pub fn is_part(folder: &Path, root: &Path, home: Option<&Path>) -> bool {
+    let Ok(rest) = folder.strip_prefix(root) else {
+        return false;
+    };
+    let names: Vec<_> = rest.iter().map(|name| name.to_string_lossy()).collect();
+    !names.is_empty() && !names.iter().any(|name| is_passed_over(name)) && !is_wide(root, home)
 }
 
 /// Whether `root` is the folder `home` or lies around it.
@@ -122,28 +139,63 @@ fn is_of_every_kind(root: &Path, home: &Path) -> bool {
     root.parent() == Some(&canonical(home)) && OF_EVERY_KIND.contains(&name)
 }
 
-/// The repositories directly in `root`, by name. Only names and one small file each are read.
-fn inside(root: &Path) -> Vec<Inside> {
-    let entries = std::fs::read_dir(root).into_iter().flatten().flatten();
-    let mut found: Vec<Inside> = entries
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            let root = entry.path();
-            if name.starts_with('.') || !root.join(".git").exists() {
-                return None;
-            }
-            let head = std::fs::read_to_string(root.join(".git").join("HEAD")).unwrap_or_default();
-            let on = head
-                .trim()
-                .strip_prefix("ref: refs/heads/")
-                .unwrap_or_default()
-                .to_string();
-            Some(Inside { name, root, on })
-        })
-        .collect();
+/// The repositories in `root`, by name: those directly in it, and those one folder further down.
+/// None in a folder for files of every kind. A repository is not looked into, and only names and
+/// one small file each are read.
+pub(crate) fn inside(root: &Path, home: Option<&Path>) -> Vec<Inside> {
+    if is_wide(root, home) {
+        return Vec::new();
+    }
+    let mut left = LOOKED_AT;
+    let mut found: Vec<Inside> = Vec::new();
+    for (name, dir) in folders(root, &mut left) {
+        if dir.join(".git").exists() {
+            found.push(one_inside(name, dir));
+            continue;
+        }
+        let below = folders(&dir, &mut left).into_iter();
+        let below = below.filter(|(_, dir)| dir.join(".git").exists());
+        found.extend(below.map(|(below, dir)| one_inside(format!("{name}/{below}"), dir)));
+    }
     found.sort_by(|a, b| a.name.cmp(&b.name));
     found.truncate(INSIDE);
     found
+}
+
+/// The folders in `dir` that may hold code of its own, each with its name. `left`: how many
+/// more may be looked at.
+fn folders(dir: &Path, left: &mut usize) -> Vec<(String, PathBuf)> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let mut found = Vec::new();
+    for entry in entries {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if is_passed_over(&name) || entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        if *left == 0 {
+            break;
+        }
+        *left -= 1;
+        found.push((name, entry.path()));
+    }
+    found
+}
+
+/// Whether nothing of the user's own code is looked for in a folder of this name.
+pub(crate) fn is_passed_over(name: &str) -> bool {
+    name.starts_with('.') || MADE_BY_TOOLS.contains(&name)
+}
+
+fn one_inside(name: String, root: PathBuf) -> Inside {
+    let head = std::fs::read_to_string(root.join(".git").join("HEAD")).unwrap_or_default();
+    let on = head.trim().strip_prefix("ref: refs/heads/").unwrap_or_default();
+    Inside {
+        name,
+        on: on.to_string(),
+        root,
+    }
 }
 
 /// The repository at `root` as a project, read now and not from a list.

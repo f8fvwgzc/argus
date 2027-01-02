@@ -1,59 +1,47 @@
-//! The sidebar of the main window, next to the rail of icons (`rail.rs`): what the chosen icon
-//! has, and at its foot what the proxy is doing (DESIGN.md section 2). ⌘B hides it; the rail stays.
+//! The sidebar of the main window, next to the rail (`rail.rs`): WHERE the user works, as a tree of
+//! at most three levels. What is shown of it, the tabs over the page say (`projects/head.rs`). At
+//! its foot stands what the engine is doing (DESIGN.md section 2). ⌘B hides it; the rail stays.
 //!
 //! ```text
-//! ● ● ●  ▯ ‹ ›              the title strip: the shell draws hide, back, forward over it
-//!
-//!  shop-mono            ···   Projects and Repository: the chosen project, or "All projects";
-//!                             the menu of a project: Rename, Services, Remove from Argus
-//!  ▥ Board              9     its open issues
-//!  ▭ Conversations  2 live    its sessions that run or wait
-//!  ⑂ Reviews            1
-//!  ⌄ Projects                 every project; a click chooses it and stays on the page
-//!     ▦ All projects
-//!     ▢ shop-mono   ●  24
-//!     ▢ repo    client-a  7   two projects of one name: the folder above each, dim ([`told_apart`])
-//!     ▢ repo    client-b  3
-//!  + New project              a dialog: a folder becomes a project (`projects/manage.rs`)
-//!  ⌄ Services                 only for a project that has services (a monorepo): a click narrows
-//!     ▦ All services          its board and its sessions to one, a second click shows all again
-//!     ◇ api             3     its open issues
-//!     ⌄ Show all 20           at most eight are listed until this is clicked ([`listed_services`])
+//! ● ● ●                     in a window alone: the room of the three buttons of macOS. The sidebar
+//!                           has no head, no name and no bar at its foot; the content has those
+//!  ▦ All projects      14   the open issues of all
+//!  ▢ shop          ●   9 ·· a folder the user opened; the chosen one is unfolded, and its menu
+//!     ⑂ api            3    opens behind the dots: Rename, Change folder, Services, Invite,
+//!     ⑂ web            4    Remove from Argus
+//!        ◇ apps/admin  2    the services of the chosen repository; of a project that is a
+//!        ⌄ Show all 20      repository itself they stand right under it. At most eight are
+//!  ▢ repo   client-a   1    listed until this is clicked ([`listed_services`])
+//!  ▢ repo   client-b        two projects of one name: the folder above each ([`told_apart`])
+//!  + Open a project         a folder becomes a project (`projects/manage.rs`)
 //!
 //!  ● Argus is not running     only while there is something to say
 //! ```
 //!
-//! | icon       | rows                                                    | groups                       |
-//! |------------|---------------------------------------------------------|------------------------------|
-//! | Projects   | Board, Conversations, Reviews | Projects, Services, Deleted folders |
-//! | Repository | Worktrees, Branches, Changes, Tables, Flame graph       | Projects (without "All"), Deleted folders |
-//! | Dashboard  | Dashboard                                               | Activity, Savings, Graph     |
-//! | Workspaces | Chat, Branches, Repositories, People: of the chosen workspace, whose name and menu are over them | Workspaces: one row each, the requests to join with how each stands, "New workspace", "Join with a link" |
-//! | Settings   | none                                                    | the three groups of its pages |
+//! A second click on the chosen repository or service shows the whole project again.
 //!
-//! The project is ONE for Projects and Repository ([`Place::project`]): choosing it under one icon
-//! chooses it under the other. The workspace of Workspaces is a choice of its own
-//! ([`Place::workspace`]). The projects come before the services: a project with many
-//! services does not push the list of projects out of sight. Whether a group is folded is kept
-//! in the preferences ([`Prefs::sidebar_folded`](crate::state::Prefs::sidebar_folded)).
+//! | place     | rows |
+//! |-----------|------|
+//! | Dashboard | its pages: Dashboard, then the groups Activity, Savings, Graph |
+//! | Projects  | the tree above |
+//! | Team      | one row for each workspace; under the chosen one its Chat, Branches, Repositories and People; the requests to join with how each stands; "New workspace", "Join with a link" |
+//! | Settings  | the three groups of its pages |
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::spinner::Spinner;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, IconName, Sizable as _, Size, h_flex, v_flex};
 
 use super::board::BoardData;
 use super::parts::{self, SidebarRow};
-use super::projects::{fixtures, manage, service, style};
-use super::reviewer::ReviewData;
+use super::projects::{fixtures, head, manage, service, style};
 use super::team::dialogs::{self, Ask};
 use super::team::people_page::online_words;
 use super::team::{TeamData, core_words, link_words, page as team_page, words as team_words};
@@ -62,27 +50,21 @@ use crate::api::OLDER_ENGINE;
 use crate::api::projects::Project;
 use crate::api::team::{self, Workspace, WorkspaceRow};
 use crate::cli::{DaemonAction, UpdateCheck};
-use crate::state::{AppState, Connection, Place, ProjectPart, Rail, RepoTab, Section, SettingsPage, WorkspacePart};
+use crate::scope::{Known, Scope};
+use crate::state::{AppState, Connection, Place, Rail, Section, SettingsPage, WorkspacePart};
 use crate::theme::{self, Palette};
 
-/// Groups that can be folded.
-const PROJECTS: &str = "Projects";
-const SERVICES: &str = "Services";
-const GONE: &str = "Deleted folders";
-const WORKSPACES: &str = "Workspaces";
 /// The services that are listed until "Show all" is clicked.
 const SERVICES_SHOWN: usize = 8;
 
 /// The sidebar.
 pub struct Sidebar {
     state: Entity<AppState>,
-    /// For the open issues behind Board.
+    /// For the numbers of open issues.
     board: Entity<BoardData>,
-    /// For the number behind Reviews.
-    reviews: Entity<ReviewData>,
     /// For the workspaces, and what stands behind the rows of the one that is open.
     team: Entity<TeamData>,
-    /// The project whose services are all listed: "Show all" was clicked for it.
+    /// The repository whose services are all listed: "Show all" was clicked for it.
     all_services: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -91,20 +73,17 @@ impl Sidebar {
     pub fn new(
         state: Entity<AppState>,
         board: Entity<BoardData>,
-        reviews: Entity<ReviewData>,
         team: Entity<TeamData>,
         cx: &mut Context<Self>,
     ) -> Self {
         let subscriptions = vec![
             cx.observe(&state, |_, _, cx| cx.notify()),
             cx.observe(&board, |_, _, cx| cx.notify()),
-            cx.observe(&reviews, |_, _, cx| cx.notify()),
             cx.observe(&team, |_, _, cx| cx.notify()),
         ];
         Self {
             state,
             board,
-            reviews,
             team,
             all_services: None,
             _subscriptions: subscriptions,
@@ -125,173 +104,214 @@ impl Sidebar {
             .into_any_element()
     }
 
-    /// A group that folds, with its rows.
-    fn group(&self, name: &'static str, rows: Vec<AnyElement>, p: &Palette, cx: &Context<Self>) -> Option<AnyElement> {
-        if rows.is_empty() {
-            return None;
-        }
-        let open = !folded(&self.state.read(cx).prefs.sidebar_folded, name);
-        let state = self.state.clone();
-        // Remembered: the preferences keep it for the next start.
-        let head = parts::group_header(SharedString::from(format!("group-{name}")), name, open, p).on_click(
-            move |_, _, cx| {
-                state.update(cx, |s, cx| {
-                    s.update_prefs(
-                        |prefs| {
-                            prefs.sidebar_folded.insert(name.to_string(), open);
-                        },
-                        cx,
-                    )
-                })
-            },
-        );
-        Some(
-            v_flex()
-                .flex_none()
-                .gap(px(2.))
-                .child(head)
-                .when(open, |s| s.children(rows))
-                .into_any_element(),
-        )
-    }
-
-    /// The Projects group and the one of the deleted folders: one row per project, and before
-    /// them "All projects" where the page can show all. A click chooses the project and stays on
-    /// the page. `count` is the number behind a name; `services` is the group of the chosen
-    /// project's services, which stands between the two.
-    fn project_groups(
-        &self,
-        with_all: bool,
-        services: Option<AnyElement>,
-        count: impl Fn(&Project) -> i64,
-        p: &Palette,
-        cx: &Context<Self>,
-    ) -> Vec<AnyElement> {
+    /// The tree of the projects, and "Open a project" under it.
+    fn projects(&self, p: &Palette, cx: &Context<Self>) -> Vec<AnyElement> {
         let state = self.state.read(cx);
-        let chosen = state.chosen_project();
-        let (mut there, mut gone) = (Vec::new(), Vec::new());
-        let projects = state.projects_sorted();
-        let above = told_apart(&projects);
-        for project in projects {
-            let id: SharedString = project.id.clone().into();
-            let dot = (project.running > 0 || project.waiting > 0).then(|| {
-                style::dot(
-                    SharedString::from(format!("sidebar-dot-{id}")),
-                    state.project_dot(project).into(),
-                    style::DOT,
-                    p,
-                )
-            });
-            // Another project has the same name: the folder above this one says which it is.
-            // The whole path is in the tooltip of the row. Words that are too long are cut
-            // where the projects of that name read the same, so that what differs stays.
-            let above = above.get(&project.id).map(|(above, cut)| {
-                div()
-                    .flex_none()
-                    .max_w(px(ABOVE_MOST))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .map(|words| match cut {
-                        Cut::Front => words.text_ellipsis_start(),
-                        Cut::End => words.text_ellipsis(),
-                    })
-                    .text_size(theme::CAPTION)
-                    .text_color(p.dim)
-                    .child(SharedString::from(above.clone()))
-                    .into_any_element()
-            });
-            let mark = (above.is_some() || dot.is_some()).then(|| {
-                h_flex()
-                    .flex_none()
-                    .gap(theme::ICON_GAP)
-                    .children(above)
-                    .children(dot)
-                    .into_any_element()
-            });
-            let tip = project_tip(project);
-            let row = SidebarRow::new(icons::folder(), project.name.clone(), chosen == Some(&id))
-                .sub()
-                .count(count(project))
-                .mark(mark);
+        let known = state.known();
+        let chosen = state.chosen_project().map(|id| id.as_ref());
+        let issues = self.board.read(cx).issues();
+        let mut projects = state.open_projects();
+        // One that is shown and not opened: a chat or a session led to it. It stands in the list
+        // for as long as it is shown.
+        let guest = chosen
+            .and_then(|id| state.project(id))
+            .filter(|project| !project.is_open());
+        projects.extend(guest);
+        let mut rows = Vec::new();
+        if !projects.is_empty() {
             let app = self.state.clone();
-            let row = row
-                .build(SharedString::from(format!("sidebar-project-{id}")), p)
-                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                .on_click(move |_, _, cx| app.update(cx, |s, cx| s.choose_project(Some(id.clone()), cx)))
-                .into_any_element();
-            if project.missing {
-                gone.push(row);
-            } else {
-                there.push(row);
-            }
-        }
-        if with_all && !(there.is_empty() && gone.is_empty()) {
-            let app = self.state.clone();
+            let open = issues.iter().filter(|issue| issue.is_open()).count();
             let all = SidebarRow::new(icons::layout_grid(), "All projects", chosen.is_none())
-                .sub()
+                .count(open as i64)
                 .build("sidebar-project-all", p)
                 .on_click(move |_, _, cx| app.update(cx, |s, cx| s.choose_project(None, cx)))
                 .into_any_element();
-            there.insert(0, all);
+            rows.push(all);
         }
-        // "New project" stands under the group, also while it is folded or empty.
+        let above = told_apart(&projects);
+        for project in projects {
+            let here = chosen == Some(project.id.as_str());
+            rows.push(self.project(project, here, above.get(&project.id), p, cx));
+            if here {
+                rows.extend(self.inside(known, project, p, cx));
+            }
+        }
         let app = self.state.clone();
-        let new = SidebarRow::new(icons::plus(), "New project", false)
+        let open = SidebarRow::new(icons::plus(), "Open a project", false)
             .build("sidebar-project-new", p)
-            .tooltip(|window, cx| Tooltip::new("Make a project of a folder").build(window, cx))
+            .text_color(p.dim)
+            .tooltip(|window, cx| Tooltip::new("Work with a folder of this computer").build(window, cx))
             .on_click(move |_, window, cx| manage::open_new(&app, window, cx))
             .into_any_element();
-        let mut groups = Vec::new();
-        groups.extend(self.group(PROJECTS, there, p, cx));
-        groups.push(new);
-        // The services of the chosen project stand under the projects, never over them.
-        groups.extend(services);
-        groups.extend(self.group(GONE, gone, p, cx));
-        groups
+        rows.push(open);
+        rows
     }
 
-    /// The services of the chosen project, when it has any: "All services", then one row each
-    /// with its open issues. A click narrows the board and the sessions to it
-    /// ([`AppState::set_service`]); a second click on the same row shows all again.
-    fn services(&self, p: &Palette, cx: &Context<Self>) -> Option<AnyElement> {
+    /// The row of a project. `here`: it is the chosen one; then its menu is at the end.
+    fn project(
+        &self,
+        project: &Project,
+        here: bool,
+        above: Option<&(String, Cut)>,
+        p: &Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let state = self.state.read(cx);
-        let project = state.current_project().filter(|project| project.has_services())?;
-        let chosen = state.place.service.as_deref();
-        let open = service::open_issues(self.board.read(cx).issues(), &project.id, &project.services);
-        let app = self.state.clone();
-        let all = SidebarRow::new(icons::layout_grid(), "All services", chosen.is_none())
-            .sub()
-            .build("sidebar-service-all", p)
-            .on_click(move |_, _, cx| app.update(cx, |s, cx| s.set_service(None, cx)))
-            .into_any_element();
-        let mut rows = vec![all];
-        let count = project.services.len();
-        let every = self.all_services.as_deref() == Some(project.id.as_str());
-        let at = project.services.iter().position(|s| chosen == Some(s.path.as_str()));
-        for ix in listed_services(count, at, every) {
-            let (service, open) = (&project.services[ix], open[ix]);
-            let (app, path, tip) = (self.state.clone(), service.path.clone(), service.path.clone());
-            let to = service::toggled(chosen, &path);
-            let row = SidebarRow::new(icons::cube(), service.name.clone(), chosen == Some(path.as_str()))
-                .sub()
+        let whole = state.known().scope(Some(&project.id), None, None);
+        let narrow = here && state.scope().is_narrow();
+        // Another project has the same name: the folder above this one says which it is. The
+        // whole path is in the tooltip of the row. Words that are too long are cut where the
+        // projects of that name read the same, so that what differs stays.
+        let above = above.map(|(above, cut)| {
+            div()
+                .flex_none()
+                .max_w(px(ABOVE_MOST))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .map(|words| match cut {
+                    Cut::Front => words.text_ellipsis_start(),
+                    Cut::End => words.text_ellipsis(),
+                })
+                .text_size(theme::CAPTION)
+                .text_color(p.dim)
+                .child(SharedString::from(above.clone()))
+                .into_any_element()
+        });
+        let dot = self.dot(project, p, cx);
+        let mark = (above.is_some() || dot.is_some()).then(|| {
+            h_flex()
+                .flex_none()
+                .gap(theme::ICON_GAP)
+                .children(above)
+                .children(dot)
+                .into_any_element()
+        });
+        let menu = here.then(|| head::project_menu("sidebar-project-menu", &self.state, &self.team, project, cx));
+        let id: SharedString = project.id.clone().into();
+        let (app, tip) = (self.state.clone(), project_tip(project));
+        SidebarRow::new(icons::folder(), project.name.clone(), here && !narrow)
+            .holds(here)
+            .count(whole.open_issues(self.board.read(cx).issues()) as i64)
+            .mark(mark)
+            .menu(menu)
+            .build(SharedString::from(format!("sidebar-project-{id}")), p)
+            .when(project.missing, |row| row.text_color(p.dim))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .on_click(move |_, _, cx| app.update(cx, |s, cx| s.choose_project(Some(id.clone()), cx)))
+            .into_any_element()
+    }
+
+    /// Something runs in a project, or waits for the user.
+    fn dot(&self, project: &Project, p: &Palette, cx: &Context<Self>) -> Option<AnyElement> {
+        (project.running > 0 || project.waiting > 0).then(|| {
+            style::dot(
+                SharedString::from(format!("sidebar-dot-{}", project.id)),
+                self.state.read(cx).project_dot(project).into(),
+                style::DOT,
+                p,
+            )
+        })
+    }
+
+    /// What lies in the chosen project: its own services when it is a repository, and the
+    /// repositories in its folder, the chosen one with its services.
+    fn inside(&self, known: Known, project: &Project, p: &Palette, cx: &Context<Self>) -> Vec<AnyElement> {
+        let state = self.state.read(cx);
+        let chosen = state.place.repository.as_deref();
+        let whole = known.scope(Some(&project.id), None, None);
+        let mut rows = self.services(project, None, 1, &whole, p, cx);
+        for repository in known.inside(project) {
+            let here = chosen == Some(repository.id.as_str());
+            let open = whole.open_in(self.board.read(cx).issues(), &repository.root);
+            let (app, tip) = (self.state.clone(), project_tip(repository));
+            let (of, id) = (project.id.clone(), repository.id.clone());
+            let icon = match repository.is_repository() {
+                true => icons::git_branch(),
+                false => icons::folder(),
+            };
+            let row = SidebarRow::new(icon, repository.name.clone(), here && state.place.service.is_none())
+                .depth(1)
+                .holds(here)
                 .count(open as i64)
-                .build(SharedString::from(format!("sidebar-service-{path}")), p)
+                .mark(self.dot(repository, p, cx))
+                .build(SharedString::from(format!("sidebar-repository-{id}")), p)
+                .when(repository.missing, |row| row.text_color(p.dim))
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                .on_click(move |_, _, cx| app.update(cx, |s, cx| s.set_service(to.clone(), cx)))
+                .on_click(move |_, _, cx| {
+                    app.update(cx, |s, cx| {
+                        // A second click shows the whole project again.
+                        let whole = s.place.repository.as_deref() == Some(id.as_str()) && s.place.service.is_none();
+                        let to = (!whole).then(|| id.clone().into());
+                        s.choose(Some(of.clone().into()), to, None, cx)
+                    })
+                })
                 .into_any_element();
+            rows.push(row);
+            if here {
+                rows.extend(self.services(project, Some(repository), 2, &whole, p, cx));
+            }
+        }
+        rows
+    }
+
+    /// The services of a project, or of a repository in it, each with its open issues. A click
+    /// narrows everything to it; a second click on the same row shows all again.
+    fn services(
+        &self,
+        project: &Project,
+        repository: Option<&Project>,
+        depth: u8,
+        whole: &Scope,
+        p: &Palette,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        let place = &self.state.read(cx).place;
+        let of = repository.unwrap_or(project);
+        let held: Option<SharedString> = repository.map(|repository| repository.id.clone().into());
+        let chosen = place.service.as_deref().filter(|_| place.repository == held);
+        let count = of.services.len();
+        let every = self.all_services.as_deref() == Some(of.id.as_str());
+        let at = of.services.iter().position(|s| chosen == Some(s.path.as_str()));
+        let mut rows = Vec::new();
+        for ix in listed_services(count, at, every) {
+            let service = &of.services[ix];
+            let folder = format!("{}/{}", of.root.trim_end_matches('/'), service.path);
+            let (app, tip) = (self.state.clone(), service.path.clone());
+            let (to, project, held) = (
+                service::toggled(chosen, &service.path),
+                project.id.clone(),
+                held.clone(),
+            );
+            let row = SidebarRow::new(
+                icons::cube(),
+                service.name.clone(),
+                chosen == Some(service.path.as_str()),
+            )
+            .depth(depth)
+            .count(whole.open_in(self.board.read(cx).issues(), &folder) as i64)
+            .build(
+                SharedString::from(format!("sidebar-service-{}-{}", of.id, service.path)),
+                p,
+            )
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .on_click(move |_, _, cx| {
+                let (project, held) = (project.clone().into(), held.clone());
+                app.update(cx, |s, cx| s.choose(Some(project), held, to.clone(), cx))
+            })
+            .into_any_element();
             rows.push(row);
         }
         // A long list is cut: the projects under it stay in reach.
         if let Some(words) = more_words(count, every) {
-            let icon = if every {
-                Icon::new(IconName::ChevronUp)
-            } else {
-                icons::chevron_down()
+            let icon = match every {
+                true => Icon::new(IconName::ChevronUp),
+                false => icons::chevron_down(),
             };
-            let id = project.id.clone();
+            let id = of.id.clone();
             let more = SidebarRow::new(icon, words, false)
-                .sub()
-                .build("sidebar-service-more", p)
+                .depth(depth)
+                .build(SharedString::from(format!("sidebar-service-more-{id}")), p)
+                .text_color(p.dim)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.all_services = (!every).then(|| id.clone());
                     cx.notify();
@@ -299,36 +319,7 @@ impl Sidebar {
                 .into_any_element();
             rows.push(more);
         }
-        self.group(SERVICES, rows, p, cx)
-    }
-
-    /// The menu behind the name of the chosen project: Rename, Services, and for a project the
-    /// user made, Remove from Argus. Each opens its sheet (`projects/manage.rs`).
-    fn project_menu(&self, cx: &App) -> Option<AnyElement> {
-        let state = self.state.read(cx);
-        if !matches!(state.place.section.rail(), Rail::Projects | Rail::Repository) {
-            return None;
-        }
-        let project = state.current_project()?;
-        let (app, id, made) = (self.state.clone(), project.id.clone(), project.made);
-        type Open = fn(&Entity<AppState>, &str, &mut Window, &mut App);
-        let menu = parts::icon_button("sidebar-project-menu", icons::more(), "Rename, services").dropdown_menu(
-            move |menu, _, _| {
-                let item = |name: &'static str, open: Open| {
-                    let (app, id) = (app.clone(), id.clone());
-                    PopupMenuItem::new(name).on_click(move |_, window, cx| open(&app, &id, window, cx))
-                };
-                let menu = menu
-                    .item(item("Rename", manage::open_rename))
-                    .item(item("Services", manage::open_services));
-                if made {
-                    menu.separator().item(item("Remove from Argus", manage::ask_remove))
-                } else {
-                    menu
-                }
-            },
-        );
-        Some(menu.into_any_element())
+        rows
     }
 
     /// The four parts of the workspace that is shown.
@@ -348,7 +339,8 @@ impl Sidebar {
                     workspace_icon(part),
                     part.label(),
                     place.workspace_shown() == Some(part),
-                );
+                )
+                .depth(1);
                 let line = match part {
                     // A dot for what was not read, a number for posts that name this person.
                     WorkspacePart::Chat => line
@@ -375,10 +367,10 @@ impl Sidebar {
             .collect()
     }
 
-    /// The Workspaces group: one row for each, the requests to join that wait for an admin, and
-    /// the two ways to another workspace under it. Nothing before the engine said which there
-    /// are, and with one that knows none.
-    fn workspace_groups(&self, p: &Palette, cx: &Context<Self>) -> Vec<AnyElement> {
+    /// One row for each workspace, the parts of the chosen one under it, the requests to join that
+    /// wait for an admin, and the two ways to another workspace. Nothing before the engine said
+    /// which there are, and with one that knows none.
+    fn workspaces(&self, p: &Palette, cx: &Context<Self>) -> Vec<AnyElement> {
         let state = self.state.read(cx);
         let data = self.team.read(cx);
         let Some(link) = data.link.clone().filter(|_| !data.older) else {
@@ -402,14 +394,20 @@ impl Sidebar {
             let project = state.project(&row.project_id).map(|project| project.name.as_str());
             let tip = workspace_tip(row, project, asked, unread);
             let app = self.state.clone();
-            let line = SidebarRow::new(icons::users(), row.name.clone(), shown.as_ref() == Some(&id))
-                .sub()
+            let here = shown.as_ref() == Some(&id);
+            let menu = here.then(|| team_page::workspace_menu("sidebar-workspace-menu", &self.team, row, p, cx));
+            let line = SidebarRow::new(icons::users(), row.name.clone(), false)
+                .holds(here)
+                .menu(menu)
                 .mark(dot.map(|color| parts::dot(color).flex_none().into_any_element()))
                 .build(SharedString::from(format!("sidebar-workspace-{id}")), p)
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .on_click(move |_, _, cx| app.update(cx, |s, cx| s.choose_workspace(id.clone(), cx)))
                 .into_any_element();
             rows.push(line);
+            if here {
+                rows.extend(self.workspace_rows(row, p, cx));
+            }
         }
         // A request of this computer: it is in no workspace yet, so the row leads to the page
         // that says all of how it stands. What it is stands here too: nobody looks for the
@@ -443,7 +441,6 @@ impl Sidebar {
                     .into_any_element(),
             };
             let line = SidebarRow::new(icons::users(), team_words::joining_name(joining).to_string(), false)
-                .sub()
                 .mark(Some(mark))
                 .note(link_words::in_short(joining))
                 .build(SharedString::from(format!("sidebar-joining-{}", joining.id)), p)
@@ -453,178 +450,74 @@ impl Sidebar {
                 .into_any_element();
             rows.push(line);
         }
-        let mut groups: Vec<AnyElement> = Vec::new();
-        groups.extend(self.group(WORKSPACES, rows, p, cx));
         // The project the user works in, when it has no workspace: the form begins with it.
         let project = state.chosen_project().filter(|id| data.row_of(id).is_none()).cloned();
         let way = |id: &'static str, icon: Icon, label: &'static str, tip: &'static str, ask: Ask| {
             let data = self.team.clone();
             SidebarRow::new(icon, label, false)
                 .build(id, p)
+                .text_color(p.dim)
                 .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
                 .on_click(move |_, window, cx| dialogs::open(ask.clone(), &data, window, cx))
                 .into_any_element()
         };
-        groups.push(way(
+        rows.push(way(
             "sidebar-workspace-new",
             icons::plus(),
             "New workspace",
             "Share a project with teammates",
             Ask::NewWorkspace { project },
         ));
-        groups.push(way(
+        rows.push(way(
             "sidebar-workspace-join",
             icons::link(),
             "Join with a link",
             "Ask to be let into a teammate's workspace",
             Ask::Join,
         ));
-        groups
+        rows
     }
 
-    /// The menu behind the name of the workspace that is shown.
-    fn workspace_menu(&self, p: &Palette, cx: &App) -> Option<AnyElement> {
-        if self.state.read(cx).place.section.rail() != Rail::Workspaces {
-            return None;
-        }
-        let row = self.team.read(cx).shown_row(cx)?.clone();
-        Some(team_page::workspace_menu(
-            "sidebar-workspace-menu",
-            &self.team,
-            &row,
-            p,
-            cx,
-        ))
-    }
-
-    /// The rows over the groups, and the groups.
-    fn rows(&self, p: &Palette, cx: &Context<Self>) -> (Vec<AnyElement>, Vec<AnyElement>) {
-        let state = self.state.read(cx);
-        let place = &state.place;
+    /// The rows of the place, in the order they stand.
+    fn rows(&self, p: &Palette, cx: &Context<Self>) -> Vec<AnyElement> {
+        let place = &self.state.read(cx).place;
+        // Settings begin with a group: no line over that one.
+        let first = Some(SettingsPage::GROUPS[0].0);
+        let group = |name: &'static str, rows: Vec<AnyElement>| {
+            v_flex()
+                .flex_none()
+                .gap(ROW_GAP)
+                .child(parts::group_label(name, Some(name) == first, p))
+                .children(rows)
+                .into_any_element()
+        };
         match place.section.rail() {
-            Rail::Projects => {
-                let chosen = state.chosen_project().map(|id| id.as_ref());
-                let board = self.board.read(cx);
-                let issues = match chosen {
-                    Some(id) => board.open_count(id),
-                    None => board.issues().iter().filter(|i| i.is_open()).count(),
-                };
-                let reviews = self.reviews.read(cx).reviews();
-                let reviews = reviews
-                    .iter()
-                    .filter(|r| chosen.is_none_or(|id| r.project_id == id))
-                    .count();
-                let live: i64 = match state.current_project() {
-                    Some(project) => project.running + project.waiting,
-                    None if chosen.is_some() => 0,
-                    None => state.projects_sorted().iter().map(|p| p.running + p.waiting).sum(),
-                };
-                let rows = ProjectPart::ALL.map(|part| {
-                    let row = SidebarRow::new(part_icon(part), part.label(), part == place.part);
-                    let row = match part {
-                        ProjectPart::Board => row.count(issues as i64),
-                        ProjectPart::Conversations => row.mark(live_words(live).map(|words| {
-                            div()
-                                .flex_none()
-                                .text_size(theme::LABEL)
-                                .text_color(p.dim)
-                                .font_features(theme::tabular())
-                                .child(words)
-                                .into_any_element()
-                        })),
-                        ProjectPart::Reviews => row.count(reviews as i64),
-                    };
-                    self.row(
-                        format!("part-{}", part.key()),
-                        row,
-                        move |at| at.show_part_from_sidebar(part),
-                        p,
-                    )
-                });
-                let rows: Vec<AnyElement> = rows.into();
-                let services = self.services(p, cx);
-                let groups = self.project_groups(true, services, |project| project.sessions, p, cx);
-                (rows, groups)
-            }
-            Rail::Repository => {
-                let worktrees = state.current_project().map_or(0, |project| project.worktrees);
-                let rows = RepoTab::ALL.map(|tab| {
-                    let row = SidebarRow::new(repo_icon(tab), tab.label(), tab == place.repo_tab);
-                    let row = match tab {
-                        RepoTab::Worktrees => row.count(worktrees),
-                        _ => row,
-                    };
-                    self.row(format!("repo-{}", tab.key()), row, move |at| at.show_repo(tab), p)
-                });
-                (
-                    rows.into(),
-                    self.project_groups(false, None, |project| project.worktrees, p, cx),
-                )
-            }
+            Rail::Projects => self.projects(p, cx),
+            Rail::Workspaces => self.workspaces(p, cx),
             Rail::Dashboard => {
-                let row = |page: Section| {
+                let row = |&page: &Section| {
                     let row = SidebarRow::new(page_icon(page), page.label(), page == place.section);
                     self.row(format!("page-{}", page.key()), row, move |at| at.section = page, p)
                 };
-                let (mut first, mut groups) = (Vec::new(), Vec::new());
-                for (name, pages) in Section::GROUPS {
-                    let rows = pages.iter().map(|&page| row(page));
-                    if name.is_empty() {
-                        first.extend(rows);
-                    } else {
-                        groups.push(
-                            v_flex()
-                                .flex_none()
-                                .gap(px(2.))
-                                .child(parts::group_label(name, p))
-                                .children(rows)
-                                .into_any_element(),
-                        );
+                let groups = Section::GROUPS.iter().flat_map(|(name, pages)| {
+                    let rows = pages.iter().map(row).collect::<Vec<_>>();
+                    match name.is_empty() {
+                        true => rows,
+                        false => vec![group(name, rows)],
                     }
-                }
-                (first, groups)
-            }
-            Rail::Workspaces => {
-                let shown = self.team.read(cx).shown_row(cx);
-                let rows = shown.map(|row| self.workspace_rows(row, p, cx)).unwrap_or_default();
-                (rows, self.workspace_groups(p, cx))
+                });
+                groups.collect()
             }
             Rail::Settings => {
-                let groups = SettingsPage::GROUPS.iter().map(|(name, pages)| {
-                    let rows = pages.iter().map(|&page| {
-                        let row = SidebarRow::new(settings::page_icon(page), page.label(), page == place.settings);
-                        self.row(format!("settings-{page:?}"), row, move |at| at.settings = page, p)
-                    });
-                    v_flex()
-                        .flex_none()
-                        .gap(px(2.))
-                        .child(parts::group_label(*name, p))
-                        .children(rows)
-                        .into_any_element()
-                });
-                (Vec::new(), groups.collect())
+                let row = |&page: &SettingsPage| {
+                    let row = SidebarRow::new(settings::page_icon(page), page.label(), page == place.settings);
+                    self.row(format!("settings-{page:?}"), row, move |at| at.settings = page, p)
+                };
+                let groups = SettingsPage::GROUPS.iter();
+                groups
+                    .map(|(name, pages)| group(name, pages.iter().map(row).collect()))
+                    .collect()
             }
-        }
-    }
-
-    /// The name at the top: the chosen project for the two icons that have one, the workspace
-    /// that is shown for theirs.
-    fn title(&self, cx: &App) -> SharedString {
-        let state = self.state.read(cx);
-        let rail = state.place.section.rail();
-        let project = || {
-            state
-                .current_project()
-                .map(|project| SharedString::from(project.name.clone()))
-        };
-        match rail {
-            Rail::Projects => project().unwrap_or_else(|| "All projects".into()),
-            Rail::Repository => project().unwrap_or_else(|| rail.label().into()),
-            Rail::Workspaces => match self.team.read(cx).shown_row(cx) {
-                Some(row) if !row.name.trim().is_empty() => row.name.clone().into(),
-                _ => rail.label().into(),
-            },
-            Rail::Dashboard | Rail::Settings => rail.label().into(),
         }
     }
 
@@ -660,10 +553,9 @@ impl Sidebar {
         Some(
             h_flex()
                 .id("sidebar-status")
-                .flex_none()
+                .size_full()
                 .pl(parts::status_inset())
-                .pr(px(20.))
-                .py(theme::MD)
+                .pr(theme::LG)
                 .gap(theme::SM)
                 .text_size(theme::LABEL)
                 .text_color(p.dim)
@@ -737,11 +629,8 @@ impl EngineNote {
 /// The widest the folder above a project is drawn; the rest is cut.
 const ABOVE_MOST: f32 = 84.;
 
-/// Whether the group `name` is folded: as the preferences say, and without a word of theirs
-/// only the deleted folders are.
-fn folded(kept: &BTreeMap<String, bool>, name: &str) -> bool {
-    kept.get(name).copied().unwrap_or(name == GONE)
-}
+/// Between two rows.
+const ROW_GAP: Pixels = px(2.);
 
 /// Where words that do not fit are cut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -875,28 +764,14 @@ fn project_tip(project: &Project) -> String {
     facts.join("\n")
 }
 
-/// "2 live" behind Conversations: the sessions that run or wait. Nothing for none.
-fn live_words(live: i64) -> Option<SharedString> {
-    (live > 0).then(|| format!("{} live", widgets::n(live)).into())
-}
-
 /// Icon of a button of the rail. No two places share one: the folder is a project's, the
 /// kanban square the board's, the pull request the reviews'.
 pub fn rail_icon(rail: Rail) -> Icon {
     match rail {
         Rail::Projects => icons::folder_kanban(),
-        Rail::Repository => icons::worktree(),
         Rail::Dashboard => icons::dashboard(),
         Rail::Workspaces => icons::users(),
         Rail::Settings => icons::settings(),
-    }
-}
-
-fn part_icon(part: ProjectPart) -> Icon {
-    match part {
-        ProjectPart::Board => icons::kanban(),
-        ProjectPart::Conversations => icons::messages(),
-        ProjectPart::Reviews => icons::pull_request(),
     }
 }
 
@@ -967,16 +842,6 @@ fn workspace_tip(row: &WorkspaceRow, project: Option<&str>, asked: Vec<String>, 
     lines.collect::<Vec<_>>().join("\n")
 }
 
-fn repo_icon(tab: RepoTab) -> Icon {
-    match tab {
-        RepoTab::Worktrees => icons::folder_tree(),
-        RepoTab::Branches => icons::git_branch(),
-        RepoTab::Changes => icons::file_diff(),
-        RepoTab::Tables => icons::table(),
-        RepoTab::Flame => icons::flame(),
-    }
-}
-
 fn page_icon(page: Section) -> Icon {
     match page {
         Section::Overview => icons::chart(),
@@ -994,11 +859,9 @@ impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::palette(cx);
         let rail = self.state.read(cx).place.section.rail();
-        let (rows, groups) = self.rows(&p, cx);
-        let title = self.title(cx);
-        let menu = self.project_menu(cx).or_else(|| self.workspace_menu(&p, cx));
-        let none = self.state.read(cx).projects_sorted().is_empty();
-        let note = (matches!(rail, Rail::Projects | Rail::Repository) && none)
+        let rows = self.rows(&p, cx);
+        let none = self.state.read(cx).open_projects().is_empty();
+        let note = (rail == Rail::Projects && none)
             .then(|| self.no_projects(cx))
             .flatten()
             .map(|text| {
@@ -1018,50 +881,22 @@ impl Render for Sidebar {
             .border_r_1()
             .border_color(p.sidebar_line)
             .text_color(p.sidebar_ink)
-            // The shell draws the window's buttons over this strip. It ends on a line, as the
-            // strip of the content beside it does, so the two lines meet.
-            .child(parts::title_strip().border_b_1().border_color(p.sidebar_line))
-            .child(
-                h_flex()
-                    .flex_none()
-                    .h(px(44.))
-                    .pt(theme::XS)
-                    .pb(theme::LG)
-                    .pr(px(if menu.is_some() { parts::SIDEBAR_EDGE } else { 20. }))
-                    .gap(theme::XS)
-                    .child(parts::sidebar_title(title, window).flex_1().min_w_0())
-                    .children(menu),
-            )
-            .when(!rows.is_empty(), |s| {
-                s.child(
-                    v_flex()
-                        .flex_none()
-                        .px(px(parts::SIDEBAR_EDGE))
-                        .pb(theme::XS)
-                        .gap(theme::XS)
-                        .children(rows),
-                )
-            })
+            .children(parts::lights_room(window))
             .child(
                 v_flex()
-                    .id(SharedString::from(format!("sidebar-groups-{rail:?}")))
+                    .id(SharedString::from(format!("sidebar-rows-{rail:?}")))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .px(px(parts::SIDEBAR_EDGE))
+                    .pt(theme::SM)
                     .pb(theme::LG)
-                    .gap(theme::XS)
-                    // Why no project is listed, over "New project".
+                    .gap(ROW_GAP)
+                    // Why no project is listed, over "Open a project".
                     .children(note)
-                    .children(groups),
+                    .children(rows),
             )
-            .children(status.map(|status| {
-                div()
-                    .flex_none()
-                    .border_t_1()
-                    .border_color(p.sidebar_line)
-                    .child(status)
-            }))
+            .children(status.map(|status| h_flex().flex_none().h(theme::TITLEBAR).child(status)))
     }
 }
 
@@ -1078,7 +913,7 @@ impl Sidebar {
         match (&state.projects, &state.projects_error) {
             (None, Some(error)) => Some(format!("The projects did not load: {error}").into()),
             (None, None) => None,
-            (Some(_), _) => Some("Folders you open in Codex show up here.".into()),
+            (Some(_), _) => None,
         }
     }
 }
@@ -1325,17 +1160,6 @@ mod tests {
     }
 
     #[test]
-    fn a_group_is_folded_as_the_preferences_say() {
-        let mut kept = BTreeMap::new();
-        // A file from before 0.7.0 says nothing: only the deleted folders are folded.
-        assert!(!folded(&kept, PROJECTS) && !folded(&kept, SERVICES));
-        assert!(folded(&kept, GONE));
-        kept.insert(SERVICES.to_string(), true);
-        kept.insert(GONE.to_string(), false);
-        assert!(folded(&kept, SERVICES) && !folded(&kept, GONE) && !folded(&kept, PROJECTS));
-    }
-
-    #[test]
     fn the_engine_is_spoken_of_only_while_there_is_something_to_say() {
         let update = |available, latest: Option<&str>| UpdateCheck {
             available,
@@ -1360,8 +1184,6 @@ mod tests {
         let wrong = EngineNote::from(Connection::Up, None, Some("settings.json: line 3"), Some(&newer)).unwrap();
         assert_eq!((wrong.lead, wrong.page), (Lead::Bad, Some(SettingsPage::Proxy)));
         let waits = EngineNote::from(Connection::Up, None, None, Some(&newer)).unwrap();
-        assert_eq!(live_words(0), None);
-        assert_eq!(live_words(2).as_deref(), Some("2 live"));
         assert_eq!((waits.lead, waits.page), (Lead::Update, Some(SettingsPage::Updates)));
         assert_eq!(waits.text, "Update to 0.6.1");
         let unnamed = EngineNote::from(Connection::Up, None, None, Some(&update(true, None))).unwrap();

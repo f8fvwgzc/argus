@@ -1,5 +1,5 @@
 //! The issue board (DESIGN.md section 8): contexts and issues of the connected projects in
-//! columns, and an issue as a page with its conversation. It is Projects > Board
+//! columns, and an issue as a page with its conversation. It is the tab Issues of a project
 //! (`ProjectPart::Board`), the place the app opens on: the board of the chosen project, or of all.
 //!
 //! - `data.rs`: [`BoardData`], the issues and contexts and every change to them.

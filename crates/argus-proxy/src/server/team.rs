@@ -357,7 +357,9 @@ impl argus_team::Host for Daemon {
     fn issue_branch(&self, project_id: &str, issue_id: &str) -> Option<String> {
         let record = self.usage.get_record(ISSUE_RECORD, issue_id).ok()??;
         let issue: Value = serde_json::from_str(&record.data).ok()?;
-        if issue["project_id"].as_str()? != project_id {
+        // The repository its work is in, where its project is a folder that holds it.
+        let repository = issue["repository"].as_str().filter(|id| !id.is_empty());
+        if repository.or_else(|| issue["project_id"].as_str())? != project_id {
             return None;
         }
         match issue["worktree"].as_str() {
@@ -618,6 +620,10 @@ mod tests {
                 "worked",
                 json!({ "project_id": "p1", "branch": "argus/12-cart", "worktree": "/somewhere/12-cart" }),
             ),
+            record(
+                "inside",
+                json!({ "project_id": "p1", "repository": "p3", "branch": "argus/3", "worktree": "/somewhere/3" }),
+            ),
         ];
         daemon.usage.put_records(&records).unwrap();
         let branch = |project: &str, issue: &str| argus_team::Host::issue_branch(&*daemon, project, issue);
@@ -625,6 +631,12 @@ mod tests {
         assert_eq!(branch("p1", "worked"), Some("argus/12-cart".to_string()));
         assert_eq!(branch("p2", "worked"), None, "an issue of another project");
         assert_eq!(branch("p1", "nope"), None);
+        assert_eq!(branch("p3", "inside"), Some("argus/3".to_string()));
+        assert_eq!(
+            branch("p1", "inside"),
+            None,
+            "its work is in a repository of the project"
+        );
     }
 
     #[test]

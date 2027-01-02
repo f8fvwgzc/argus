@@ -99,7 +99,7 @@ impl BranchesPage {
         div()
             .w_full()
             .h(px(220.))
-            .child(page::sentence(NONE_YET, WHAT_FOR.into(), new, p))
+            .child(page::sentence(NONE_YET, "".into(), new, p))
             .into_any_element()
     }
 }
@@ -184,7 +184,6 @@ impl Render for BranchesPage {
 
 /// What stands in the place of the rows while there is no branch.
 pub const NONE_YET: &str = "No branch yet";
-pub const WHAT_FOR: &str = "On a branch people and agents change code together. It can be in several repositories.";
 /// The name of the group of the branches that a member shares the way 0.8.0 does.
 pub const OLD: &str = "Shared with Argus 0.8.0";
 /// The name of the group of the files two members change at once.

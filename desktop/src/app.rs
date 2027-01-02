@@ -29,6 +29,7 @@ use crate::log::{self, info};
 use crate::state::{AppState, Connection, Rail, Section};
 use crate::tray::{Tray, TrayCommand};
 use crate::ui::chats::ChatData;
+use crate::ui::parts;
 use crate::ui::reviewer::ReviewData;
 use crate::ui::search::{self, SearchDown, SearchNextTab, SearchPreviousTab, SearchUp};
 use crate::ui::setup;
@@ -45,7 +46,6 @@ actions!(
         OpenSetup,
         Refresh,
         ShowProjects,
-        ShowRepository,
         ShowDashboard,
         ShowWorkspaces,
         NewChat,
@@ -153,7 +153,7 @@ fn window_options(title: &'static str, bounds: Bounds<Pixels>, min: gpui::Size<P
         titlebar: Some(TitlebarOptions {
             title: Some(title.into()),
             appears_transparent: true,
-            traffic_light_position: Some(point(px(20.), px(15.))),
+            traffic_light_position: Some(point(px(parts::LIGHTS.0), px(parts::LIGHTS.1))),
         }),
         window_background: WindowBackgroundAppearance::Opaque,
         focus: true,
@@ -314,10 +314,9 @@ pub fn run() {
             KeyBinding::new("cmd-w", CloseWindow, None),
             KeyBinding::new("cmd-r", Refresh, None),
             KeyBinding::new("cmd-,", OpenSettings, None),
-            KeyBinding::new("cmd-1", ShowProjects, None),
-            KeyBinding::new("cmd-2", ShowRepository, None),
-            KeyBinding::new("cmd-3", ShowDashboard, None),
-            KeyBinding::new("cmd-4", ShowWorkspaces, None),
+            KeyBinding::new("cmd-1", ShowDashboard, None),
+            KeyBinding::new("cmd-2", ShowProjects, None),
+            KeyBinding::new("cmd-3", ShowWorkspaces, None),
             KeyBinding::new("cmd-n", NewChat, None),
             KeyBinding::new("cmd-k", ToggleSearch, None),
             KeyBinding::new("up", SearchUp, Some(search::KEY_CONTEXT)),
@@ -343,7 +342,6 @@ pub fn run() {
             open_main_window(cx);
         });
         cx.on_action(|_: &ShowProjects, cx| show(Rail::Projects, cx));
-        cx.on_action(|_: &ShowRepository, cx| show(Rail::Repository, cx));
         cx.on_action(|_: &ShowDashboard, cx| show(Rail::Dashboard, cx));
         cx.on_action(|_: &ShowWorkspaces, cx| show(Rail::Workspaces, cx));
         cx.on_action(|_: &ToggleSidebar, cx| app_state(cx).update(cx, |s, cx| s.toggle_sidebar(cx)));
@@ -384,10 +382,9 @@ pub fn run() {
             Menu {
                 name: "View".into(),
                 items: vec![
-                    MenuItem::action("Projects", ShowProjects),
-                    MenuItem::action("Repository", ShowRepository),
                     MenuItem::action("Dashboard", ShowDashboard),
-                    MenuItem::action("Workspaces", ShowWorkspaces),
+                    MenuItem::action("Projects", ShowProjects),
+                    MenuItem::action("Team", ShowWorkspaces),
                     MenuItem::action("Settings", OpenSettings),
                     MenuItem::separator(),
                     MenuItem::action("Search…", ToggleSearch),

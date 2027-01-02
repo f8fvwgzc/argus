@@ -11,12 +11,16 @@
 //! folders looked at, so it is listed when Codex never worked there. Its
 //! stored id wins over the one its folder gives now, and it stays itself when
 //! the folder is gone. A stored name and stored services win for any project.
+//!
+//! Some of them are open ([`crate::stored::entries`]): the ones a person works with. An open
+//! project holds what lies in its folder, so the repositories in it are looked for and are in
+//! the list as well, also when Codex never worked in them.
 
 use crate::codex::{self, CodexConfig};
 use crate::git::{self, RefEntry, RepoOf, Status, WorktreeEntry};
 use crate::services::{self, Service};
 use crate::sessions::Session;
-use crate::stored::Stored;
+use crate::stored::{self, Stored};
 use crate::util::{base_name, canonical, par_map};
 use crate::Graph;
 use argus_core::stable_id;
@@ -60,6 +64,11 @@ pub(crate) struct Project {
     pub services: Vec<Service>,
     /// The user made it: it has a stored record of its own.
     pub made: bool,
+    /// It is open: one of those the user works with.
+    pub opened: bool,
+    /// Of an open project, the ids of what belongs to it: its own, and those of the projects
+    /// in its folder. Empty for any other one.
+    pub holds: Vec<String>,
 }
 
 impl Project {
@@ -191,13 +200,13 @@ struct Draft {
 }
 
 /// Build a snapshot. `resolve_cached` maps a folder to its resolution (the
-/// caller caches it); `sessions` are newest first; `stored` is what the user
+/// caller caches it); `sessions` are newest first; `records` are what the user
 /// made or named.
 pub(crate) fn build(
     home: &Path,
     sessions: &[Session],
     graphs: &[Graph],
-    stored: &[Stored],
+    records: &[Stored],
     resolve_cached: &(dyn Fn(&str) -> Resolved + Sync),
 ) -> Snapshot {
     let config = codex::read_config(home);
@@ -225,9 +234,20 @@ pub(crate) fn build(
     }
     // The folder of each project the user made, with the first that names it.
     let mut made: HashMap<&str, &Stored> = HashMap::new();
-    for s in stored.iter().filter(|s| s.made && !s.root.is_empty()) {
+    // One that was removed and whose folder is gone is nobody's business any more.
+    let there = |s: &&Stored| s.listed != Some(false) || Path::new(&s.root).is_dir();
+    for s in records.iter().filter(|s| s.made && !s.root.is_empty()).filter(there) {
         hints.entry(s.root.clone()).or_insert(None);
         made.entry(s.root.as_str()).or_insert(s);
+    }
+    // And the repositories in the folder of each open one.
+    let own = std::env::home_dir();
+    let entries: Vec<(&Stored, Vec<String>)> = stored::entries(records, own.as_deref())
+        .into_iter()
+        .map(|s| (s, repositories_in(&s.root, own.as_deref())))
+        .collect();
+    for folder in entries.iter().flat_map(|(_, found)| found) {
+        hints.entry(folder.clone()).or_insert(None);
     }
     let folders: Vec<String> = hints.keys().cloned().collect();
     let resolved = par_map(&folders, THREADS, |f| resolve_cached(f));
@@ -365,7 +385,7 @@ pub(crate) fn build(
         debug_assert_eq!(worktree_entries.len(), worktrees.len());
         let current_branch = worktrees.first().and_then(|w| w.entry.branch.clone());
         let id = d.id.clone().unwrap_or_else(|| id_of(&d.key));
-        let record = stored.iter().find(|s| s.id == id);
+        let record = records.iter().find(|s| s.id == id);
         let name = record
             .map(|s| s.name.clone())
             .filter(|name| !name.is_empty())
@@ -393,12 +413,33 @@ pub(crate) fn build(
             graph,
             services: Vec::new(),
             made: record.is_some_and(|s| s.made),
+            opened: false,
+            holds: Vec::new(),
         });
+    }
+    for (record, found) in &entries {
+        let by_id = projects.iter().position(|p| p.id == record.id);
+        let Some(at) = by_id.or_else(|| by_folder.get(&record.root).copied()) else {
+            continue;
+        };
+        let found: Vec<usize> = found.iter().filter_map(|f| by_folder.get(f).copied()).collect();
+        let held = held_by(&projects, at, &found, own.as_deref());
+        let open = &mut projects[at];
+        open.opened = true;
+        // One that a repository around it hides is a part of that one meanwhile.
+        for id in std::iter::once(open.id.clone()).chain(held).chain([record.id.clone()]) {
+            if !open.holds.contains(&id) {
+                open.holds.push(id);
+            }
+        }
     }
     // Each project's services: what is stored, else what its folder shows.
     let places: Vec<(Option<Vec<Service>>, &Project)> = kept.into_iter().zip(&projects).collect();
     let found = par_map(&places, THREADS, |(kept, p)| match kept {
-        Some(list) => list.iter().take(services::SERVICES_MAX).cloned().collect(),
+        Some(list) => {
+            let own = list.iter().filter(|s| !services::is_apart(Path::new(&p.root), &s.path));
+            own.take(services::SERVICES_MAX).cloned().collect()
+        }
         None if p.missing => Vec::new(),
         None => services::find(Path::new(&p.root)),
     });
@@ -418,6 +459,35 @@ pub(crate) fn build(
         by_folder,
         config,
     }
+}
+
+/// The folders of the repositories in the folder `root` of an open project. In a repository
+/// only other clones are meant: what has its `.git` elsewhere is a part of it.
+fn repositories_in(root: &str, home: Option<&Path>) -> Vec<String> {
+    let root = canonical(Path::new(root));
+    let is_one = root.join(".git").exists();
+    let found = crate::setup::inside(&root, home).into_iter();
+    let found = found.filter(|one| !is_one || one.root.join(".git").is_dir());
+    found.map(|one| one.root.to_string_lossy().into_owned()).collect()
+}
+
+/// The ids of the projects that belong to the open project at `at`, by their folders: those at
+/// `found`, and every other one that lies in its folder.
+fn held_by(projects: &[Project], at: usize, found: &[usize], home: Option<&Path>) -> Vec<String> {
+    let open = &projects[at];
+    let root = Path::new(&open.root);
+    if open.missing || crate::setup::is_wide(root, home) {
+        return Vec::new();
+    }
+    let lies_in = |p: &Project| crate::setup::is_part(Path::new(&p.root), root, home);
+    let mut held: Vec<&Project> = projects
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| *i != at && !p.missing && (found.contains(i) || lies_in(p)))
+        .map(|(_, p)| p)
+        .collect();
+    held.sort_by(|a, b| a.root.cmp(&b.root));
+    held.into_iter().map(|p| p.id.clone()).collect()
 }
 
 /// The graph the daemon keeps for a project: the one of its root, else one

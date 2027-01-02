@@ -1,11 +1,13 @@
 //! The sessions of a project and the views of its repository (DESIGN.md section 2, "Project view").
 //!
-//! - `sessions.rs`: [`SessionListView`], the list column of Conversations > Sessions: the sessions of
+//! - `sessions.rs`: [`SessionListView`], the list column of Chats > Sessions: the sessions of
 //!   the chosen project, or of every project.
 //! - `page.rs`: [`SessionPage`], what is beside it: a session's conversation.
-//! - `project.rs`: [`ProjectView`], the content of the Repository icon: a short header over
-//!   `worktrees.rs`, `branches.rs`, `review.rs` (the view called Changes), `tables.rs` or `profiles.rs`,
-//!   as the rows of the sidebar pick them.
+//! - `head.rs`: [`head::ProjectHead`], the name of the project with its menu and its tabs, over every
+//!   page of it.
+//! - `project.rs`: [`ProjectView`], the pages of a repository of the project: one row that says which
+//!   one, over `review.rs` (the view called Changes), `branches.rs`, `worktrees.rs`, `tables.rs` or
+//!   `profiles.rs`, as the tabs pick them.
 //! - `diff_pane.rs`: [`DiffPane`], changed files with the diff of the chosen one, for every page that has
 //!   some: Changes is one. It can follow changes that go on while one reads.
 //! - `git.rs`: [`git::GitView`], Commit, Push and Create pull request in Changes, with their sheets.
@@ -14,8 +16,8 @@
 //! - `profiles.rs`: [`ProfilesView`], the recorded profiles, with `flame.rs` (the layout of a flame graph)
 //!   and `flame_view.rs` (its canvas). `paint.rs`, `plain_table.rs` and `blank.rs` are shared by the two.
 //! - `lanes.rs`: the lane-graph algorithm (plain functions, no view).
-//! - `manage.rs`: the sheets of the sidebar that make a project of a folder, name it, set its services and
-//!   remove it from Argus. `service.rs`: the services of a monorepo, as the sidebar and the lists of
+//! - `manage.rs`: the sheets that open a folder as a project, give it a name, another folder or
+//!   services, and remove it from Argus; and the page while no project is open. `service.rs`: the services of a monorepo, as the sidebar and the lists of
 //!   sessions narrow to one of them.
 //! - `data.rs`: [`data::ProjectData`], the selected project's detail and commits, shared by the
 //!   views, the list and the sidebar; `fixtures.rs`: the debug-only `ARGUS_DESKTOP_FIXTURES=1` switch.
@@ -39,6 +41,7 @@ pub mod fixtures;
 pub mod flame;
 pub mod flame_view;
 pub mod git;
+pub mod head;
 pub mod lanes;
 pub mod manage;
 pub mod page;

@@ -55,7 +55,7 @@ pub(crate) const ROW: Pixels = px(36.);
 pub(crate) const HEADER_ROW: Pixels = px(32.);
 /// What the window shows besides the rows of the cohorts table, scrolled to it: the page's header,
 /// the title of the card and its button.
-const AROUND_COHORTS: f32 = 276.;
+const AROUND_COHORTS: f32 = 224.;
 
 // ------------------------------------------------------------------------------------------
 // Data: what the page computes per row (pure, tested below)
@@ -303,48 +303,19 @@ fn runs_in(r: &RuleRow) -> &str {
     if held && r.mode == "on" { "shadow" } else { &r.mode }
 }
 
-/// The help note above the rules table: its text and the byte ranges shown in bold
-/// (`off`, `shadow`, `on`), with the thresholds filled in like the page's `th_*` spans. The last
-/// sentence is for the narrower columns here.
-pub fn rules_note(th: &Thresholds) -> (String, Vec<Range<usize>>) {
-    let parts: [(String, bool); 15] = [
-        ("Each rule runs ".into(), false),
-        ("off".into(), true),
-        (", in ".into(), false),
-        ("shadow".into(), true),
-        (
-            " (what it would save is counted, the output is sent as it is) or ".into(),
-            false,
-        ),
-        ("on".into(), true),
-        (
-            ". A change applies to outputs seen from then on; outputs already sent keep their bytes. A lossy rule \
-             whose outputs are recovered (re-run, re-read) more than "
-                .into(),
-            false,
-        ),
-        (rate(Some(th.demote_above)), false),
-        (" of the time over at least ".into(), false),
-        (n(th.min_judged), false),
-        (" judged outputs moves to shadow by itself; below ".into(), false),
-        (rate(Some(th.healthy_below)), false),
-        (
-            " it is healthy. Counts are over the stored sessions of the last ".into(),
-            false,
-        ),
-        (th.window_days.to_string(), false),
-        (" days. Removed and Would save are tokens.".into(), false),
-    ];
-    let mut text = String::new();
-    let mut bold = Vec::new();
-    for (part, is_bold) in parts {
-        let start = text.len();
-        text.push_str(&part);
-        if is_bold {
-            bold.push(start..text.len());
-        }
-    }
-    (text, bold)
+/// What the modes of a rule mean, behind the name of the table, with the thresholds filled in.
+pub fn rules_note(th: &Thresholds) -> String {
+    format!(
+        "Each rule runs off, in shadow (what it would save is counted, the output is sent as it is) or on. A change \
+         applies to outputs seen from then on; outputs already sent keep their bytes. A lossy rule whose outputs are \
+         recovered (re-run, re-read) more than {} of the time over at least {} judged outputs moves to shadow by \
+         itself; below {} it is healthy. Counts are over the stored sessions of the last {} days. Removed and Would \
+         save are tokens.",
+        rate(Some(th.demote_above)),
+        n(th.min_judged),
+        rate(Some(th.healthy_below)),
+        th.window_days,
+    )
 }
 
 /// One row of the cohorts table, formatted.
@@ -788,7 +759,7 @@ pub struct RulesView {
     shown: Option<Arc<Status>>,
     facts: Vec<RuleFact>,
     lines: Vec<RuleLine>,
-    note: (String, Vec<Range<usize>>),
+    note: String,
     /// Mode changes not yet visible in a snapshot (rule id -> requested mode).
     pending: BTreeMap<SharedString, PendingMode>,
     /// The rule whose Re-enable is in flight.
@@ -818,7 +789,7 @@ impl RulesView {
             shown: None,
             facts: Vec::new(),
             lines: Vec::new(),
-            note: (String::new(), Vec::new()),
+            note: String::new(),
             pending: BTreeMap::new(),
             enabling: None,
             logged: None,
@@ -1071,13 +1042,10 @@ impl RulesView {
     }
 
     fn rules_pane(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let (note, bold) = self.note.clone();
-        let note = div().max_w(theme::READING_WIDTH).child(bold_ranges(note, bold));
         widgets::pane(p)
             .w_full()
             .flex_none()
-            .child(widgets::section_header("Shortening rules", None, p))
-            .child(cache::note(note, p))
+            .child(widgets::explained_header("Shortening rules", &self.note, None, p))
             .children(self.demotions(p, cx))
             .child(sheet::table_box("rules-all", &self.rules, TWO_LINES, cx))
             .into_any_element()
@@ -1087,11 +1055,7 @@ impl RulesView {
         widgets::pane(p)
             .w_full()
             .flex_none()
-            .child(widgets::section_header(
-                "Skeletons of first reads, by language and size (measured)",
-                None,
-                p,
-            ))
+            .child(widgets::section_header("Skeletons of first reads", None, p))
             .child(sheet::table_box("rules-cohorts-all", &self.cohorts, ROW, cx))
             .into_any_element()
     }
@@ -1320,7 +1284,7 @@ pub(crate) mod tests {
 
     #[test]
     fn note_fills_the_thresholds() {
-        let (text, bold) = rules_note(&Thresholds {
+        let text = rules_note(&Thresholds {
             min_judged: 200,
             demote_above: 0.15,
             healthy_below: 0.05,
@@ -1334,8 +1298,6 @@ pub(crate) mod tests {
              outputs moves to shadow by itself; below 5.0% it is healthy. Counts are over the stored sessions of \
              the last 30 days. Removed and Would save are tokens."
         );
-        let bold: Vec<&str> = bold.into_iter().map(|r| &text[r]).collect();
-        assert_eq!(bold, ["off", "shadow", "on"]);
     }
 
     #[test]

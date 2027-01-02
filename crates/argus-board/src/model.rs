@@ -300,6 +300,10 @@ pub(crate) struct Issue {
     /// The folder of the project it is about, relative to the project's; empty: none.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub service: String,
+    /// The project whose repository the work is in, where its own one is a folder that holds
+    /// it. Empty: its own.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub repository: String,
     /// The tasks of its plan, in their order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<PlanTask>,
@@ -316,6 +320,14 @@ pub(crate) struct Issue {
 }
 
 impl Issue {
+    /// The project whose repository the work is in.
+    pub(crate) fn works_in(&self) -> &str {
+        match self.repository.as_str() {
+            "" => &self.project_id,
+            repository => repository,
+        }
+    }
+
     /// The issue with the one thread of an old record in its place.
     pub(crate) fn with_old_thread(mut self) -> Issue {
         if let Some(id) = self.session_id.take() {

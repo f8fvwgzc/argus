@@ -1,29 +1,31 @@
-//! The rail: icons only, at the left edge of the main window, always there (DESIGN.md section 2).
+//! The rail: the places of the app, at the left edge of the main window, always there (DESIGN.md
+//! section 2).
 //!
 //! ```text
-//!  ● ●     the traffic lights are wider than the rail: its top stays empty
+//!  ● ● ●   in a window alone: the room of the three buttons of macOS; in full screen, where
+//!          there are none, the places begin at the top
+//!   ▦      Dashboard (⌘1)
+//!   ▥ •    Projects (⌘2): a dot while a run goes on in a project, or something waits for the user
+//!   ⚇ •    Team (⌘3): a dot while something waits for this person in a workspace (somebody wants
+//!          in, changes do not fit, a new post names them) or an own agent works; the tooltip
+//!          says it
 //!
-//!  ▥ •     Projects (⌘1): a dot while a run goes on in a project, or something waits for the user
-//!  ⑂       Repository (⌘2): the repository of the same chosen project
-//!  ▦       Dashboard (⌘3)
-//!  ⚇ •     Workspaces (⌘4): a dot while something waits for this person there (somebody wants in,
-//!          changes do not fit, a new post names them) or an own agent works; the tooltip says it
-//!          each has a tooltip that names it and its shortcut; the chosen one stands on the
-//!          surface with a light ring
-//!
-//!  ☾       light or dark: a moon while the app is light, a sun while it is dark; a click
+//!   ☾      light or dark: a moon while the app is light, a sun while it is dark; a click
 //!          changes the look at once and saves it as Settings > Appearance does
-//!  ⌕       the search (⌘K)
-//!  ⚙       Settings (⌘,)
-//!  •       the engine: green while it answers, amber while it starts, red when it is down
+//!   ⌕      the search (⌘K)
+//!   ⚙      Settings (⌘,)
+//!   •      the engine: green while it answers, amber while it starts, red when it is down
 //! ```
 //!
-//! A click on an icon opens what was open under it last ([`AppState::select_rail`]); the sidebar
-//! next to the rail lists that icon's rows (`sidebar.rs`).
+//! Icons alone: a tooltip names each. The rail is 48 px wide and each icon has 48 px of its
+//! height, which is the height of every bar of the window.
+//!
+//! A click on a place opens what was open under it last ([`AppState::select_rail`]); the sidebar
+//! next to the rail lists that place's rows (`sidebar.rs`).
 
 use gpui::{
     AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
 };
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Icon, h_flex, v_flex};
@@ -75,9 +77,8 @@ impl IconRail {
         }
     }
 
-    /// The places, from the top. Projects carries the dot the six icons of 0.5.5 had between
-    /// them: a session, an issue, a review or a chat is at work, or a chat waits for the user.
-    /// Workspaces has one while something waits for this person, or an own agent works there: the
+    /// The places, from the top. Projects has a dot while a session, an issue, a review or a chat
+    /// is at work, or a chat waits for the user. Team has one while something waits for this person, or an own agent works there: the
     /// numbers are in the status, which is asked for always; the names of those who want in are
     /// known while the workspaces are asked for.
     fn places(&self, p: &Palette, cx: &Context<Self>) -> Vec<AnyElement> {
@@ -134,8 +135,8 @@ impl IconRail {
             .collect()
     }
 
-    /// The engine's state as a dot; its tooltip says what the line at the sidebar's foot says.
-    /// A click opens the page of Settings that belongs to it.
+    /// The engine's state as a dot at the foot, on the line of the sidebar's foot; its tooltip says
+    /// what that line says. A click opens the page of Settings that belongs to it.
     fn engine(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
         let note = EngineNote::of(self.state.read(cx));
         let (color, words, page) = match note {
@@ -154,16 +155,12 @@ impl IconRail {
         h_flex()
             .id("rail-engine")
             .flex_none()
-            .w(px(parts::RAIL_BUTTON))
-            // The dot is small; what is clicked is as high as the smallest button.
-            .h(theme::BUTTON_SMALL)
+            .w_full()
+            .h(theme::TITLEBAR)
             .justify_center()
             .cursor_pointer()
             .tooltip(move |window, cx| Tooltip::new(words.clone()).build(window, cx))
-            .on_click(move |_, _, cx| {
-                // The window is open: it was clicked in.
-                state.update(cx, |s, cx| s.go(|at| at.show_settings(Some(page)), cx))
-            })
+            .on_click(move |_, _, cx| state.update(cx, |s, cx| s.go(|at| at.show_settings(Some(page)), cx)))
             .child(parts::dot(color))
             .into_any_element()
     }
@@ -199,7 +196,7 @@ impl Works {
         let (waits, works) = match rail {
             Rail::Projects => (self.waits, self.sessions || self.board || self.reviews || self.chats),
             Rail::Workspaces => (self.asked, self.agents),
-            Rail::Repository | Rail::Dashboard | Rail::Settings => (false, false),
+            Rail::Dashboard | Rail::Settings => (false, false),
         };
         match (waits, works) {
             (true, _) => Some(style::Live::NeedsYou),
@@ -210,51 +207,41 @@ impl Works {
 }
 
 impl Render for IconRail {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme::palette(cx);
         let places = self.places(&p, cx);
         let engine = self.engine(&p, cx);
-        let on_settings = self.state.read(cx).place.section.rail() == Rail::Settings;
         // What a click gives is what the button shows: a moon for dark, a sun for light. Its
         // tooltip reads the look when it opens: after a click the mouse is still on the button.
         let (look_icon, _) = look_button(theme::is_dark(cx));
         let says =
             |window: &mut Window, cx: &mut gpui::App| Tooltip::new(look_button(theme::is_dark(cx)).1).build(window, cx);
         let state = self.state.clone();
-        let look =
-            parts::rail_button_saying("rail-look", look_icon, false, says, None, &p).on_click(move |_, _, cx| {
-                // The opposite of what shows now, saved as the choice of Settings > Appearance.
-                let next = theme::appearance(cx).switched(theme::system_is_dark(cx));
-                state.update(cx, |s, cx| s.set_appearance(next, cx));
-            });
+        let look = parts::rail_button_saying("rail-look", look_icon, false, says, &p).on_click(move |_, _, cx| {
+            // The opposite of what shows now, saved as the choice of Settings > Appearance.
+            let next = theme::appearance(cx).switched(theme::system_is_dark(cx));
+            state.update(cx, |s, cx| s.set_appearance(next, cx));
+        });
         let search = parts::rail_button("rail-search", icons::search(), false, "Search (⌘K)", None, &p)
             .on_click(|_, _, cx| search::open(cx));
-        let state = self.state.clone();
-        let settings = parts::rail_button(
-            "rail-Settings",
-            rail_icon(Rail::Settings),
-            on_settings,
-            format!("{} ({})", Rail::Settings.label(), Rail::Settings.shortcut()),
-            None,
-            &p,
-        )
-        .on_click(move |_, _, cx| state.update(cx, |s, cx| s.select_rail(Rail::Settings, cx)));
+        let (rail, state) = (Rail::Settings, self.state.clone());
+        let on = state.read(cx).place.section.rail() == rail;
+        let words = format!("{} ({})", rail.label(), rail.shortcut());
+        let settings = parts::rail_button("rail-Settings", rail_icon(rail), on, words, None, &p)
+            .on_click(move |_, _, cx| state.update(cx, |s, cx| s.select_rail(rail, cx)));
         v_flex()
             .flex_none()
             .w(theme::RAIL_WIDTH)
             .h_full()
             .bg(p.rail)
-            .border_r_1()
-            .border_color(p.sidebar_line)
-            // The traffic lights; the shell draws the window's buttons after them.
-            .child(parts::title_strip())
+            .relative()
+            .children(parts::lights_room(window))
             .child(
                 v_flex()
                     .flex_1()
                     .min_h_0()
-                    .pl(parts::rail_inset())
-                    .pb(theme::MD)
-                    .gap(theme::XS)
+                    .w_full()
+                    .items_center()
                     .children(places)
                     .child(div().flex_1())
                     .child(look)
@@ -262,6 +249,7 @@ impl Render for IconRail {
                     .child(settings)
                     .child(engine),
             )
+            .child(parts::rail_line(window, &p))
     }
 }
 
@@ -311,7 +299,6 @@ mod tests {
         ];
         for works in each {
             assert_eq!(works.mark(Rail::Projects), Some(style::Live::Working), "{works:?}");
-            assert_eq!(works.mark(Rail::Repository), None);
             assert_eq!(works.mark(Rail::Dashboard), None);
             assert_eq!(works.mark(Rail::Workspaces), None);
             assert_eq!(works.mark(Rail::Settings), None);

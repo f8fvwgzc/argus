@@ -2240,6 +2240,46 @@ fn a_stored_chat_is_read_without_opening_it() {
         .contains("there is no chat none"));
 }
 
+/// A folder and a repository in it are asked for together.
+#[test]
+fn the_list_has_the_chats_of_several_projects() {
+    let test = Test::new();
+    let (root, web) = (test.dir.clone(), test.dir.join("web"));
+    std::fs::create_dir_all(&web).unwrap();
+    let one = |id: &str, root: &std::path::Path| argus_projects::ProjectInfo {
+        id: id.into(),
+        name: id.into(),
+        root: root.into(),
+        worktrees: vec![root.into()],
+        git: true,
+        ..Default::default()
+    };
+    *test.host.projects.lock().unwrap() = vec![one("p1", &root), one("p2", &web)];
+    let thread = |id: &str, cwd: &std::path::Path| {
+        json!({ "id": id, "name": null, "preview": id, "cwd": cwd, "createdAt": 5, "updatedAt": 9,
+                "originator": "codex_cli_rs", "source": "cli", "path": format!("/none/sessions/{id}.jsonl") })
+        .to_string()
+    };
+    let all = [
+        thread("a", &root.join("src")),
+        thread("b", "/elsewhere/app".as_ref()),
+        thread("w", &web.join("src")),
+    ];
+    test.write("list", &all.join(","));
+    let ids = |path: &str| -> Vec<Value> {
+        let list = test.get(path);
+        let threads = list["threads"].as_array().unwrap().iter();
+        threads.map(|thread| thread["id"].clone()).collect()
+    };
+    assert_eq!(ids("chat/threads?project=p1"), ["a"]);
+    assert_eq!(ids("chat/threads?project=p2"), ["w"]);
+    assert_eq!(ids("chat/threads?project=p1,p2"), ["a", "w"]);
+    // One that is gone by now is passed over; a folder that no project has is in neither.
+    assert_eq!(ids("chat/threads?project=p2,p9"), ["w"]);
+    assert_eq!(ids("chat/threads"), ["a", "b", "w"]);
+    assert!(test.try_call("GET", "chat/threads?project=p8,p9", Value::Null).is_err());
+}
+
 #[test]
 fn the_list_has_the_chats_of_a_project() {
     let test = Test::new();

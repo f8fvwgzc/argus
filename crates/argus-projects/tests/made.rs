@@ -197,7 +197,7 @@ fn services(list: &[(&str, &str)]) -> Value {
         .collect::<Vec<_>>())
 }
 
-const PROJECT_KEYS: [&str; 18] = [
+const PROJECT_KEYS: [&str; 20] = [
     "id",
     "name",
     "root",
@@ -216,6 +216,8 @@ const PROJECT_KEYS: [&str; 18] = [
     "graph",
     "services",
     "made",
+    "opened",
+    "holds",
 ];
 
 #[test]
@@ -236,7 +238,7 @@ fn a_project_made_inside_a_repository_is_the_one_the_list_has() {
     let before = b.list(&p);
     assert_eq!(before.len(), 1, "{before:?}");
     let id = before[0]["id"].as_str().unwrap().to_string();
-    assert_eq!(keys(&before[0]), PROJECT_KEYS, "the two new keys come last");
+    assert_eq!(keys(&before[0]), PROJECT_KEYS, "the newer keys come last");
     assert_eq!(
         (&before[0]["name"], &before[0]["made"]),
         (&json!("shop"), &json!(false))
@@ -280,7 +282,7 @@ fn a_project_made_inside_a_repository_is_the_one_the_list_has() {
     assert_eq!(held.len(), 1, "{held:?}");
     assert_eq!(
         serde_json::to_value(&held[0]).unwrap(),
-        json!({ "id": id, "name": "The shop", "root": repo, "services": null, "made": true }),
+        json!({ "id": id, "name": "The shop", "root": repo, "services": null, "made": true, "listed": true }),
         "the record as it is stored, a name that is not given again is kept"
     );
 
@@ -350,7 +352,7 @@ fn a_made_project_is_listed_without_a_codex_home() {
         assert_eq!(listed["projects"], json!([made]), "{}", home.display());
     }
 
-    // A name, then forgotten: only the record goes.
+    // A name, then removed: it is no open project any more, and nothing of it is lost.
     let named = b
         .call(&p, "PATCH", &format!("projects/{id}"), json!({ "name": "Notes" }))
         .unwrap();
@@ -359,12 +361,21 @@ fn a_made_project_is_listed_without_a_codex_home() {
         b.call(&p, "DELETE", &format!("projects/{id}"), Value::Null),
         Ok(json!({ "removed": true, "listed": false }))
     );
-    assert!(b.list(&p).is_empty() && b.shelf.held().is_empty());
-    assert_eq!(everything(&notes), untouched, "the folder is as it was");
+    let listed = b.list(&p);
     assert_eq!(
-        b.call(&p, "DELETE", &format!("projects/{id}"), Value::Null),
-        Err(format!("no such project: {id}"))
+        json!([listed.len(), listed[0]["opened"], listed[0]["holds"], listed[0]["name"]]),
+        json!([1, false, [], "Notes"])
     );
+    assert_eq!(everything(&notes), untouched, "the folder is as it was");
+    // Work noted for it later does not bring it back, opening its folder does.
+    b.with(|ctx| p.keep(ctx, &id)).unwrap();
+    assert_eq!(b.list(&p)[0]["opened"], false);
+    let again = b.make(&p, &notes, None);
+    assert_eq!(
+        json!([again["id"], again["name"], again["opened"], again["holds"]]),
+        json!([id, "Notes", true, [id]])
+    );
+    assert_eq!(b.shelf.held().len(), 1);
 }
 
 #[test]
@@ -420,11 +431,11 @@ fn a_name_and_services_are_set_for_any_project_and_found_again() {
     let refused = |method: &str, path: &str, body: Value| b.call(&p, method, path, body).unwrap_err();
     assert_eq!(
         refused("PATCH", &path, json!({})),
-        "give `name` or `services`: nothing else of a project can be set"
+        "give `name`, `services` or `root`: nothing else of a project can be set"
     );
     assert_eq!(
         refused("PATCH", &path, json!([])),
-        "the request needs a JSON object with `name` or `services`"
+        "the request needs a JSON object with `name`, `services` or `root`"
     );
     assert_eq!(refused("PATCH", &path, json!({ "name": 7 })), "`name` must be a text");
     assert_eq!(
@@ -450,20 +461,40 @@ fn a_name_and_services_are_set_for_any_project_and_found_again() {
     assert_eq!(refused("DELETE", "projects/0000", Value::Null), "no such project: 0000");
     assert_eq!(b.shelf.held(), held);
 
-    // Forgotten: the project stays, Codex worked there; its name is the folder's again.
+    // Removed: the list has it still, as Codex worked there, but it is no open project.
     assert_eq!(
         b.call(&p, "DELETE", &path, Value::Null),
-        Ok(json!({ "removed": true, "listed": true }))
+        Ok(json!({ "removed": true, "listed": false }))
     );
-    assert_eq!(json!([b.list(&p)[0]["id"], b.list(&p)[0]["name"]]), json!([id, "shop"]));
+    let row = b.list(&p)[0].clone();
+    assert_eq!(json!([row["id"], row["opened"], row["holds"]]), json!([id, false, []]));
     assert_eq!(
-        refused("DELETE", &path, Value::Null),
-        "nothing is stored of this project: it is listed because Codex worked in its folder or Argus has a graph of it"
+        b.call(&p, "DELETE", &path, Value::Null),
+        Ok(json!({ "removed": true, "listed": false }))
     );
-    // A name that is taken away again leaves no record behind.
-    b.call(&p, "PATCH", &path, json!({ "name": "Shop" })).unwrap();
+}
+
+#[test]
+fn a_name_that_is_taken_away_again_leaves_no_record() {
+    let b = Bench::with_home();
+    let shop = b.root.join("shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    b.session(1, &shop, &[]);
+    let p = Projects::new();
+    let row = b.list(&p)[0].clone();
+    assert_eq!(json!([row["opened"], row["holds"]]), json!([false, []]));
+    let path = format!("projects/{}", row["id"].as_str().unwrap());
+    let named = b.call(&p, "PATCH", &path, json!({ "name": "Shop" })).unwrap();
+    // Somebody who names a project works with it.
+    assert_eq!(
+        json!([named["project"]["name"], named["project"]["opened"]]),
+        json!(["Shop", true])
+    );
     let plain = b.call(&p, "PATCH", &path, json!({ "name": "" })).unwrap();
-    assert_eq!(plain["project"]["name"], "shop");
+    assert_eq!(
+        json!([plain["project"]["name"], plain["project"]["opened"]]),
+        json!(["shop", false])
+    );
     assert!(b.shelf.held().is_empty());
 }
 
@@ -626,9 +657,11 @@ fn a_folder_that_was_found_is_kept_as_it_is_once_work_is_noted_for_it() {
     let formerly = b.with(|ctx| p.formerly(ctx));
     assert_eq!(formerly.get(&lost), Some(&now));
     assert!(!formerly.contains_key(&kept) && !formerly.contains_key(&now));
-    // A repository has its id from git: nothing is stored of it.
+    // A repository has its id from git: what is stored says that it is an open project now.
     b.with(|ctx| p.keep(ctx, &now)).unwrap();
-    assert_eq!(b.shelf.held().len(), 1);
+    assert_eq!(b.shelf.held().len(), 2);
+    let open = b.list(&p).iter().filter(|x| x["opened"] == true).count();
+    assert_eq!(open, 2);
 }
 
 /// The id a session's folder has in `list`, by its root.
@@ -712,7 +745,8 @@ fn a_repository_that_git_does_not_open_keeps_what_is_noted_for_it() {
 #[test]
 fn a_project_over_another_folder_gets_the_name_it_is_known_by() {
     let b = Bench::new();
-    let (notes, shop) = (b.root.join("notes"), b.root.join("notes/shop"));
+    let (notes, shop) = (b.root.join("notes"), b.root.join("code/shop"));
+    std::fs::create_dir_all(&notes).unwrap();
     std::fs::create_dir_all(&shop).unwrap();
     std::fs::write(shop.join("readme.md"), "").unwrap();
     commit_all(&shop);
@@ -728,6 +762,23 @@ fn a_project_over_another_folder_gets_the_name_it_is_known_by() {
     b.with(|ctx| p.retire(ctx, old)).unwrap();
     assert_eq!(b.list(&p).len(), 1);
 
+    // A repository in the folder of an open project belongs to it, with its own name.
+    let within = b.root.join("code");
+    let code = b.make(&p, &within, None);
+    b.call(
+        &p,
+        "DELETE",
+        &format!("projects/{}", b.list(&p)[0]["id"].as_str().unwrap()),
+        Value::Null,
+    )
+    .unwrap();
+    let held = b.shelf.held().len();
+    b.make(&p, &within, None);
+    let member = b.with(|ctx| p.over(ctx, &shop, "Code")).unwrap();
+    assert_eq!(member.name, "Our shop");
+    assert_eq!(b.shelf.held().len(), held);
+    assert!(code["holds"].as_array().unwrap().contains(&json!(member.id)));
+
     // One that is listed is known by the name of its folder: another one's is not for it.
     let b = Bench::with_home();
     let clone = b.root.join("some-clone");
@@ -739,6 +790,236 @@ fn a_project_over_another_folder_gets_the_name_it_is_known_by() {
     let id = id_of_root(&b.list(&p), &clone).unwrap();
     let over = b.with(|ctx| p.over(ctx, &clone, "My plans")).unwrap();
     assert_eq!((over.id, over.name.as_str()), (id, "some-clone"));
+}
+
+/// A folder with two repositories, one of them further down, and things that are none.
+fn several(at: &Path) -> [PathBuf; 2] {
+    let repos = ["libs/ui", "web"].map(|name| at.join(name));
+    for repo in &repos {
+        std::fs::create_dir_all(repo).unwrap();
+        std::fs::write(repo.join("readme.md"), "").unwrap();
+        commit_all(repo);
+    }
+    for other in ["node_modules/left", ".cache/clone", "a/b/deep"] {
+        std::fs::create_dir_all(at.join(other)).unwrap();
+        git(&at.join(other), &["init", "-q"]);
+    }
+    std::fs::create_dir_all(at.join("notes")).unwrap();
+    repos
+}
+
+/// The rows of `list` that are open projects, by their roots.
+fn open_in(list: &[Value]) -> Vec<&str> {
+    let mut roots: Vec<&str> = list
+        .iter()
+        .filter(|x| x["opened"] == true)
+        .map(|x| x["root"].as_str().unwrap())
+        .collect();
+    roots.sort_unstable();
+    roots
+}
+
+#[test]
+fn an_open_folder_holds_the_repositories_in_it() {
+    let b = Bench::with_home();
+    let work = b.root.join("work");
+    let [ui, web] = several(&work);
+    b.session(1, &web, &[]);
+    b.session(2, &work.join("notes"), &[]);
+    b.session(3, &work, &[]);
+    b.session(4, &b.root.join("gone"), &[]);
+    let p = Projects::new();
+    // What Codex worked in is listed, and none of it is open.
+    let before = b.list(&p);
+    assert_eq!(before.len(), 4);
+    assert!(open_in(&before).is_empty());
+
+    let made = b.make(&p, &work, Some("Work"));
+    let list = b.list(&p);
+    let id = |root: &Path| json!(id_of_root(&list, root).unwrap());
+    assert_eq!(
+        made["holds"],
+        json!([id(&work), id(&ui), id(&work.join("notes")), id(&web)])
+    );
+    assert_eq!(open_in(&list), [work.to_str().unwrap()]);
+    // Codex never worked in this one: it was found.
+    let found = list.iter().find(|x| x["id"] == id(&ui)).unwrap();
+    assert_eq!(
+        json!([found["key_kind"], found["sessions"], found["current_branch"]]),
+        json!(["git", 0, "main"])
+    );
+    // It counts what was done anywhere in its folder, and shows it.
+    assert_eq!(json!([made["sessions"], made["key_kind"]]), json!([3, "folder"]));
+    let detail = b.get(&p, &format!("projects/{}", made["id"].as_str().unwrap()));
+    let whose: Vec<(&Value, &Value)> = detail["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (&s["id"], &s["project_id"]))
+        .collect();
+    assert_eq!(whose.len(), 3);
+    assert!(whose.contains(&(&json!("thread-1"), &id(&web))) && whose.contains(&(&json!("thread-3"), &id(&work))));
+
+    // One of its repositories can be a project of its own as well.
+    b.make(&p, &web, None);
+    let list = b.list(&p);
+    assert_eq!(open_in(&list), [work.to_str().unwrap(), web.to_str().unwrap()]);
+    let whole = list.iter().find(|x| x["name"] == "Work").unwrap();
+    assert!(whole["holds"].as_array().unwrap().contains(&id(&web)));
+}
+
+/// The sidebar has a row for each repository in a folder and for each service of the folder: what
+/// is both would stand there twice.
+#[test]
+fn a_repository_in_a_folder_is_not_one_of_its_services_as_well() {
+    let b = Bench::with_home();
+    let work = b.root.join("work");
+    let repos = several(&work);
+    let own = ["docs", "tools"].map(|name| work.join(name));
+    for folder in repos.iter().chain(&own) {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("package.json"), "{}").unwrap();
+    }
+    let p = Projects::new();
+    let made = b.make(&p, &work, None);
+    assert_eq!(made["services"], services(&[("docs", "docs"), ("tools", "tools")]));
+    assert_eq!(made["holds"].as_array().unwrap().len(), 3);
+
+    // A list from the time when it was one: 0.10.4 had no other row for it.
+    let mut before = serde_json::to_value(&b.shelf.held()[0]).unwrap();
+    before["services"] = services(&[("Docs", "docs"), ("Shop", "web")]);
+    let before: argus_projects::Stored = serde_json::from_value(before).unwrap();
+    b.with(|ctx| ctx.stored.put(&before)).unwrap();
+    let p = Projects::new();
+    let whole = b.list(&p).into_iter().find(|x| x["id"] == made["id"]).unwrap();
+    assert_eq!(whole["services"], services(&[("Docs", "docs")]));
+
+    let path = format!("projects/{}", made["id"].as_str().unwrap());
+    assert_eq!(
+        b.call(&p, "PATCH", &path, json!({ "services": [{ "path": "web" }] })),
+        Err("service 1: web is a repository of its own, it is listed beside the services".to_string())
+    );
+}
+
+#[test]
+fn a_record_from_before_says_whether_a_person_works_with_it() {
+    let b = Bench::with_home();
+    let work = b.root.join("work");
+    let [ui, web] = several(&work);
+    let alone = b.root.join("alone");
+    std::fs::create_dir_all(&alone).unwrap();
+    for (n, folder) in [&web, &alone].into_iter().enumerate() {
+        b.session(n as u32 + 1, folder, &[]);
+    }
+    let p = Projects::new();
+    let listed = b.list(&p);
+    let record = |root: &Path, data: Value| {
+        let mut data = data;
+        data["id"] =
+            json!(id_of_root(&listed, root)
+                .unwrap_or_else(|| format!("id-{}", root.file_name().unwrap().to_string_lossy())));
+        data["root"] = json!(root);
+        serde_json::from_value::<argus_projects::Stored>(data).unwrap()
+    };
+    // As 0.10.4 kept them: a folder that was made, a repository in it that was made for the
+    // work on an issue, and one that only has a name.
+    for one in [
+        record(&work, json!({ "made": true })),
+        record(&ui, json!({ "made": true })),
+        record(&alone, json!({ "name": "Alone" })),
+    ] {
+        b.with(|ctx| ctx.stored.put(&one)).unwrap();
+        assert!(!serde_json::to_string(&one).unwrap().contains("listed"));
+    }
+    let p = Projects::new();
+    assert_eq!(open_in(&b.list(&p)), [alone.to_str().unwrap(), work.to_str().unwrap()]);
+
+    // With the folder its repositories go as well, and they come back with it.
+    let id = id_of_root(&b.list(&p), &work).unwrap();
+    b.call(&p, "DELETE", &format!("projects/{id}"), Value::Null).unwrap();
+    assert_eq!(open_in(&b.list(&p)), [alone.to_str().unwrap()]);
+    // Nothing was stored of this one. The work that is noted for it does not bring it back.
+    let bare = id_of_root(&listed, &web).unwrap();
+    b.with(|ctx| p.keep(ctx, &bare)).unwrap();
+    assert_eq!(open_in(&b.list(&p)), [alone.to_str().unwrap()]);
+    let gone = b.with(|ctx| p.removed(ctx));
+    assert_eq!((gone.len(), gone.contains(&bare)), (3, true));
+    // Work that somebody notes for it now does: nobody would find the work.
+    b.with(|ctx| p.reopen(ctx, &bare)).unwrap();
+    assert_eq!(open_in(&b.list(&p)), [alone.to_str().unwrap(), web.to_str().unwrap()]);
+    let gone = b.with(|ctx| p.removed(ctx));
+    assert_eq!((gone.len(), gone.contains(&bare)), (2, false));
+    // In the folder that is opened again it is a part, as before.
+    let again = b.make(&p, &work, None);
+    assert_eq!(again["id"], json!(id));
+    assert_eq!(again["holds"].as_array().unwrap().len(), 3);
+    assert_eq!(open_in(&b.list(&p)), [alone.to_str().unwrap(), work.to_str().unwrap()]);
+    assert!(b.with(|ctx| p.removed(ctx)).is_empty());
+}
+
+#[test]
+fn a_project_gets_another_folder_and_stays_itself() {
+    let b = Bench::new();
+    let [first, second, third] = ["first", "second", "third"].map(|name| b.root.join(name));
+    for folder in [&first, &second, &third] {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("readme.md"), "").unwrap();
+    }
+    commit_all(&second);
+    let p = Projects::new();
+    let id = b.make(&p, &first, Some("Shop"))["id"].as_str().unwrap().to_string();
+    b.make(&p, &third, None);
+    let path = format!("projects/{id}");
+    let to = |root: &Path| b.call(&p, "PATCH", &path, json!({ "root": root }));
+    assert_eq!(to(&third), Err("the project third has this folder already".to_string()));
+    assert_eq!(
+        b.call(&p, "PATCH", &path, json!({ "root": "second" })),
+        Err("`root` must be an absolute path, got second".to_string())
+    );
+    std::fs::remove_dir_all(&first).unwrap();
+    let moved = to(&second).unwrap()["project"].clone();
+    assert_eq!(
+        json!([
+            moved["id"],
+            moved["name"],
+            moved["root"],
+            moved["key_kind"],
+            moved["missing"],
+            moved["opened"]
+        ]),
+        json!([id, "Shop", second, "git", false, true])
+    );
+    assert_eq!(b.list(&p).len(), 2);
+}
+
+#[test]
+fn a_folder_is_looked_at_before_it_is_a_project() {
+    let b = Bench::new();
+    let work = b.root.join("work");
+    let [_, web] = several(&work);
+    let p = Projects::new();
+    let look = |root: &Path| {
+        let query = format!("root={}", root.display());
+        b.with(|ctx| p.get(ctx, "projects/look", &query))
+            .map_err(|e| format!("{e:#}"))
+    };
+    let seen = look(&work).unwrap();
+    assert_eq!(
+        json!([seen["name"], seen["git"], seen["inside"], seen["opened"], seen["wide"]]),
+        json!(["work", false, [{ "name": "libs/ui", "on": "main" }, { "name": "web", "on": "main" }], null, false])
+    );
+    std::fs::create_dir_all(web.join("src")).unwrap();
+    let seen = look(&web.join("src")).unwrap();
+    assert_eq!(
+        json!([seen["root"], seen["git"], seen["around"], seen["inside"]]),
+        json!([web, true, true, []])
+    );
+    let id = b.make(&p, &web, None)["id"].clone();
+    assert_eq!(look(&web).unwrap()["opened"], id);
+    assert_eq!(
+        look(&b.root.join("nothing")),
+        Err(format!("{} does not exist", b.root.join("nothing").display()))
+    );
 }
 
 #[test]
@@ -800,9 +1081,12 @@ fn a_session_says_the_service_its_folder_is_in() {
             ("thread-4", "")
         ])
     );
-    let row = &detail["sessions"][0];
-    assert_eq!(keys(row).last(), Some(&"service"), "after the keys there were before");
-    assert_eq!(keys(row)[keys(row).len() - 2], "commits");
+    let row = keys(&detail["sessions"][0]);
+    assert_eq!(
+        row[row.len() - 3..],
+        ["commits", "project_id", "service"],
+        "after the keys there were before"
+    );
 
     // In the list of every project: after `project`, which was the last key.
     let all = b.get(&p, "sessions");
