@@ -274,7 +274,7 @@ impl Talk {
     pub(crate) fn chose(&self, provider: ProviderId) -> bool {
         let state = lock(&self.state);
         let mut picks = state.rows.iter().filter_map(|r| Some(&r.item.ran.as_ref()?.pick));
-        picks.any(|pick| pick.provider == provider && pick.is_named())
+        picks.any(|pick| pick.by() == provider && pick.is_named())
     }
 
     /// [`TeamBlock::seq`] of the last block of the team that a model read here: the
@@ -308,8 +308,8 @@ impl Talk {
                 (Kind::Team, _) => team = item.team.as_ref(),
                 (Kind::Run, Some(ran)) => {
                     // Over an API only the work goes on in one conversation.
-                    let is_kept = ran.pick.provider.is_cli() || item.text == Mode::Work.name();
-                    who = Some(ran).filter(|ran| !is_kept || Some(ran.pick.provider) != own);
+                    let is_kept = ran.pick.by().is_cli() || item.text == Mode::Work.name();
+                    who = Some(ran).filter(|ran| !is_kept || Some(ran.pick.by()) != own);
                 }
                 (Kind::Assistant, _) => {
                     let Some(ran) = who else { continue };

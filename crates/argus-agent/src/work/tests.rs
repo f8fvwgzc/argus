@@ -4,7 +4,7 @@
 use super::*;
 use crate::tests::messages::{self, claude, tool_use, CLAUDE};
 use crate::tests::support::{call, repository, say, think, turn, Got, Lab, Setup, Turn, MODEL};
-use argus_providers::{ProviderId, Use};
+use argus_providers::{Near, Nearby, ProviderId, Use};
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
@@ -549,6 +549,68 @@ fn old_outputs_go_all_at_once_when_a_request_has_grown_long() {
             &outputs[5][..60]
         );
     }
+}
+
+/// A model on this computer with a small window, which answers where the lab's provider does.
+struct Here(String);
+
+impl Nearby for Here {
+    fn models(&self) -> Vec<Near> {
+        vec![Near {
+            model: argus_providers::Model {
+                id: "local/small".into(),
+                name: "Small".into(),
+                effort: String::new(),
+                efforts: Vec::new(),
+            },
+            window: 12_288,
+        }]
+    }
+
+    fn address(&self) -> Option<String> {
+        Some(self.0.clone())
+    }
+}
+
+#[test]
+fn a_small_window_is_never_filled_by_what_was_read_and_no_limit_of_tokens_ends_it() {
+    let big = |name: &str| long(name).repeat(3);
+    let bench = Files::of(&["a", "b", "c", "d"].map(|name| (name, big(name))));
+    let read_at = |name: &str, size: i64| Turn::Items(vec![read(name)], [size, 0, 50]);
+    let turns = vec![
+        read_at("a", 2_000),
+        read_at("b", 5_000),
+        read_at("c", 8_000),
+        read_at("d", 9_000),
+        Api::Openai.turn("Done.", Vec::new()),
+    ];
+    let mut run = Run::new(Api::Openai, turns);
+    let address = run.lab.provider.base_url.strip_suffix("/v1").unwrap().to_string();
+    run.lab.host.providers().set_nearby(Here(address));
+    run.pick = Use {
+        provider: ProviderId::Codex,
+        model: "local/small".into(),
+        effort: String::new(),
+    };
+    // A limit that a provider's model would reach with the third request.
+    run.lab.post("reviewer", json!({ "max_tokens": 10_000 }));
+    let worked = run.does("Look.", None, &bench);
+    assert_eq!((worked.answer.as_deref(), worked.why.as_deref()), (Some("Done."), None));
+    let got = run.lab.provider.got();
+    assert_eq!(got.len(), 5);
+    for (n, one) in got.iter().enumerate() {
+        assert_eq!(one.json()["model"], "local/small");
+        let outputs = one.outputs();
+        // An output that is longer than its part of the window says so.
+        if let Some(last) = outputs.last() {
+            assert!(last.contains("characters more are left out."), "{n}: {last}");
+        }
+        let size: usize = outputs.iter().map(String::len).sum();
+        assert!(size < 3 * 12_288 * 3 / 4, "request {n} has {size} bytes of outputs");
+    }
+    let last = got[4].outputs();
+    assert!(last[0].starts_with("[Argus] This output was cut"), "{}", &last[0][..60]);
+    assert!(last[3].starts_with("d, "), "{}", &last[3][..60]);
 }
 
 #[test]

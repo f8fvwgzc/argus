@@ -26,28 +26,27 @@ type Choice = (Option<String>, String);
 fn usable(providers: &[Provider], default: Option<&Use>, work: Option<&str>) -> Option<Use> {
     let fits = |p: &&Provider| words::missing(p).is_none() && work.is_none_or(|w| p.can(w));
     let all = || providers.iter().filter(fits);
-    if let Some(pick) = default.filter(|d| all().any(|p| p.id == d.provider)) {
+    if let Some(pick) = default.filter(|d| all().any(|p| p.id == d.group())) {
         return Some(pick.clone());
     }
-    all().find_map(|p| match p.models.first() {
+    // A model of this computer is smaller: it is proposed when there is nothing else.
+    let (here, others): (Vec<_>, Vec<_>) = all().partition(|p| p.is_here());
+    others.into_iter().chain(here).find_map(|p| match p.models.first() {
         None if !p.is_cli() => None,
-        first => Some(Use {
-            provider: p.id.clone(),
-            model: first.map(|m| m.id.clone()).unwrap_or_default(),
-            effort: first.map(|m| m.effort.clone()).unwrap_or_default(),
-        }),
+        None => Some(p.choice("", "")),
+        Some(first) => Some(p.choice(&first.id, &first.effort)),
     })
 }
 
 /// What happens without a rule: work the default cannot do goes to another provider.
 fn no_rules(providers: &[Provider], default: Option<&Use>) -> &'static str {
-    let default = default.and_then(|d| providers.iter().find(|p| p.id == d.provider));
+    let default = default.and_then(|d| providers.iter().find(|p| p.id == d.group()));
     let lacks = |work: &str| default.is_some_and(|p| !p.can(work));
     if lacks("review") {
         "No rules yet: the default does everything except code reviews, which need an API."
     } else if lacks("work") {
         "No rules yet: the default does everything except changing files, which needs Codex or Claude."
-    } else if default.is_some_and(|p| !p.is_cli()) {
+    } else if default.is_some_and(|p| !p.is_cli() && !p.is_here()) {
         // The engine keeps it so: an API bills each request, and a run that changes files has many.
         "No rules yet: the default does everything, but Codex or Claude changes files while one of them is ready. \
          Add a rule to let this API change files."
@@ -63,7 +62,7 @@ fn set_work(rule: &mut Rule, work: Option<String>, providers: &[Provider], defau
         (rule.context, rule.status) = (None, None);
     }
     let can = |p: &Provider| work.as_deref().is_none_or(|w| p.can(w));
-    if !providers.iter().any(|p| p.id == rule.pick.provider && can(p))
+    if !providers.iter().any(|p| p.id == rule.pick.group() && can(p))
         && let Some(pick) = usable(providers, default, work.as_deref())
     {
         rule.pick = pick;

@@ -36,6 +36,7 @@ mod process;
 mod prompt;
 mod repeats;
 mod review;
+mod room;
 mod runtime;
 mod scope;
 mod session;

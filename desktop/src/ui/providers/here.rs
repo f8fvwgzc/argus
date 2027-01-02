@@ -1,4 +1,4 @@
-//! The models that run on this computer: the program that runs them, the ones Codex can use, the
+//! The models that run on this computer: the program that runs them, the ones that are set up, the
 //! ones other programs have installed, and the ones a click fetches.
 
 use std::sync::Arc;
@@ -251,7 +251,7 @@ impl Here {
         let about = if model.own {
             "Its file is deleted too. You can download it again here."
         } else {
-            "Codex can no longer use it. Its file stays where it is."
+            "Argus and Codex can no longer use it. Its file stays where it is."
         };
         overlay::Question::new(format!("Remove {}?", model.name))
             .text(about)
@@ -534,11 +534,14 @@ impl Here {
         std::iter::once(field).chain(served).collect()
     }
 
-    /// How a model is used in Codex.
+    /// How a model is used: by Argus's own agent, and in Codex by who wants that.
     fn how(&self, model: &LocalModel, p: &Palette, cx: &Context<Self>) -> AnyElement {
         let command = format!("codex -m {}", model.slug);
         let words = [
-            ("In Codex, choose it with ".to_string(), false),
+            (
+                "In an issue, choose it in the model menu: Argus's own agent works with it. In Codex: ".to_string(),
+                false,
+            ),
             ("/model".to_string(), true),
             (" or:".to_string(), false),
         ];

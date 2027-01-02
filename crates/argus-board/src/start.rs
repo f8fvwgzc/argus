@@ -419,7 +419,13 @@ impl Shared {
             let title = issue.tasks.get(place)?.title.clone();
             Some(Turn { place, title })
         });
-        let run = team::run_of(issue, pick.provider, mode, turn.as_ref().map(|turn| turn.place));
+        let run = team::run_of(issue, pick.by(), mode, turn.as_ref().map(|turn| turn.place));
+        // A talk about the work is told where it stands: that saves the model a look, and a small one
+        // from guessing.
+        let there = issue.worktree.as_deref().filter(|_| mode == Mode::Discuss);
+        let there = there.and_then(|path| checkout::worktree_of(&project, &host.data_dir(), path).ok());
+        let standing = there.and_then(|dir| argus_projects::after::standing(&dir, project.default_branch.as_ref()));
+        let branch = standing.as_ref().map(prompt::branch_of);
         let asked = Question {
             issue,
             notes: &notes,
@@ -428,8 +434,10 @@ impl Shared {
             brief: None,
             said: &[],
             only: turn.as_ref().map(|turn| turn.place),
+            branch: branch.as_deref(),
         };
         let talk = self.talks.of(&**host, &issue.id)?;
+        let local = pick.is_local();
         let task = Task {
             issue: issue.id.clone(),
             // Every run that comes here is one the user started: by a click, or by
@@ -453,8 +461,10 @@ impl Shared {
             },
             note: None,
             turn,
+            local,
+            typed: !message.trim().is_empty(),
         };
-        match (task.ran.pick.provider.is_cli(), mode) {
+        match (task.ran.pick.by().is_cli(), mode) {
             (true, _) => self.run_cli(host, slot, &project, asked, task),
             (false, Mode::Work) => self.run_own(host, slot, project, asked, task),
             (false, _) => self.ask_api(host, slot, &project, asked, task),
@@ -483,6 +493,15 @@ impl Shared {
             let trusted = argus_projects::trusts(&home, &task.dir) == Some(true);
             let own = argus_projects::own_model(&home, trusted.then_some(&*task.dir));
             named = own.0.is_some() || own.1.is_some();
+            if let (Some(model), true) = (&own.0, pick.model.is_empty()) {
+                // The conversation says who answers, not only that Codex's settings choose.
+                let real = argus_providers::Use {
+                    model: model.clone(),
+                    ..pick.clone()
+                };
+                task.ran.label = host.providers().describe(&real).1;
+                task.local = real.is_local();
+            }
             if thread.id.is_some() && version.is_none_or(|version| version >= KEEPS_MODEL) {
                 let was_named = thread.named.unwrap_or_else(|| task.talk.chose(pick.provider));
                 if !own_setting(&mut pick, own, was_named) {
@@ -534,13 +553,15 @@ impl Shared {
         mut task: Task,
     ) -> Result<()> {
         let pick = task.ran.pick.clone();
-        let mut thread = asked.issue.threads.get(&pick.provider).cloned().unwrap_or_default();
+        // With a model of this computer it has one of its own, and the thread that Codex has of the
+        // issue stays Codex's.
+        let mut thread = asked.issue.threads.get(&pick.by()).cloned().unwrap_or_default();
         if !thread.id.as_deref().is_some_and(|id| host.goes_on(id, &pick)) {
             thread = Default::default();
         }
         let brief = thread_brief(&**host, &slot, &project, &asked, thread.told.as_ref())?;
         let reads = thread.told.is_some();
-        let said = task.talk.said(thread.seen, reads.then_some(pick.provider));
+        let said = task.talk.said(thread.seen, reads.then_some(pick.by()));
         let asked = Question {
             brief: brief.as_ref().and_then(|brief| brief.text.as_deref()),
             said: &said,

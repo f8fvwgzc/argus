@@ -32,7 +32,7 @@ use repository::Tracked;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tools::Args;
 
@@ -63,6 +63,8 @@ pub struct Hands {
     write: bool,
     /// The agent is that of the user of this computer.
     own: bool,
+    /// The room of one answer, counted by [`text::room`].
+    answer: AtomicUsize,
     calls: AtomicU64,
     /// What git tracked when it was asked last.
     tracked: Mutex<Option<Arc<Tracked>>>,
@@ -140,6 +142,7 @@ impl Hands {
             began,
             write,
             own,
+            answer: AtomicUsize::new(text::ANSWER),
             calls: AtomicU64::new(0),
             tracked: Mutex::default(),
             changing: Mutex::default(),
@@ -149,6 +152,16 @@ impl Hands {
             hands.clear_parts()?;
         }
         Ok(hands)
+    }
+
+    /// Give answers of at most `bytes`, for a model that has no room for longer ones. They end at a
+    /// whole line and say how to go on, and what was not given does not count as read.
+    pub fn narrow(&self, bytes: usize) {
+        self.answer.store(bytes.min(text::ANSWER), Ordering::Relaxed);
+    }
+
+    fn answer(&self) -> usize {
+        self.answer.load(Ordering::Relaxed)
     }
 
     /// The same with the new files that an earlier turn left here, one that was cut: git does not

@@ -73,8 +73,10 @@ fn load(host: &dyn Host, thread: &str) -> Result<Option<(Stored, Vec<Value>)>> {
 impl Stored {
     /// Whether it is worth going on in with the model of `pick`.
     fn is_open(&self, host: &dyn Host, pick: &Use) -> bool {
-        let form = Form::from(pick.provider);
-        let is_warm = host.now().saturating_sub(self.last_at) < warm(form) && self.model == pick.model;
+        let form = Form::of(pick);
+        // A model of this computer may have to read it anew, which costs nobody anything.
+        let is_warm = pick.is_local() || host.now().saturating_sub(self.last_at) < warm(form);
+        let is_warm = is_warm && self.model == pick.model;
         Form::from(self.provider) == form && self.items > 0 && (is_warm || self.size <= SMALL)
     }
 }
@@ -107,10 +109,10 @@ impl Kept {
     pub(super) fn new(host: &dyn Host, pick: &Use, start: String) -> Kept {
         Kept {
             thread: format!("a-{}", new_id("work")),
-            form: Form::from(pick.provider),
+            form: Form::of(pick),
             items: Vec::new(),
             stored: Stored {
-                provider: pick.provider,
+                provider: pick.by(),
                 model: pick.model.clone(),
                 start,
                 last_at: host.now(),
@@ -124,7 +126,7 @@ impl Kept {
 
     /// The conversation `thread` to go on in with the model of `pick`. `None`: it is over.
     pub(super) fn again(host: &dyn Host, thread: &str, pick: &Use, start: String) -> Option<Kept> {
-        let form = Form::from(pick.provider);
+        let form = Form::of(pick);
         let found = load(host, thread).unwrap_or_else(|error| {
             eprintln!("argus: a conversation of the agent begins anew: {error:#}");
             None
@@ -135,7 +137,7 @@ impl Kept {
         }
         stored.retold |= stored.start != start;
         stored.start = start;
-        stored.provider = pick.provider;
+        stored.provider = pick.by();
         stored.model.clone_from(&pick.model);
         let mut kept = Kept {
             thread: thread.to_string(),

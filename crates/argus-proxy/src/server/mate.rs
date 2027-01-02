@@ -182,14 +182,14 @@ impl Daemon {
             let (name, model) = self.providers.describe(pick);
             // As its maker calls it, and as the members read it.
             match pick.provider {
-                ProviderId::Openai | ProviderId::Anthropic => format!("Argus agent · {model}"),
+                _ if !pick.by().is_cli() => format!("Argus agent · {model}"),
                 ProviderId::Claude if pick.is_named() => format!("Claude Code · {model}"),
                 ProviderId::Claude => "Claude Code".to_string(),
                 ProviderId::Codex if pick.is_named() => format!("{name} · {model}"),
-                ProviderId::Codex => name.to_string(),
+                _ => name.to_string(),
             }
         };
-        let route = self.providers.route(&argus_providers::Ask {
+        let ask = argus_providers::Ask {
             // A turn that only answers is work too: whoever answers looks into the repositories.
             work: argus_providers::Work::Work,
             project: "",
@@ -198,16 +198,22 @@ impl Daemon {
             status: None,
             own,
             name: &|_| None,
+        };
+        let route = self.providers.route_past_codex(&ask, || {
+            let home = argus_board::Host::codex_home(self);
+            argus_projects::own_model(&home, None).0
         });
         let not = |pick: Option<&Use>, reason: Reason| NotReady {
-            program: pick.map_or_else(String::new, |pick| word_of(pick.provider).to_string()),
+            program: pick.map_or_else(String::new, |pick| word_of(pick.by()).to_string()),
             label: pick.map(label).unwrap_or_default(),
             reason,
         };
         let pick = match (route.pick, route.error) {
             (Some(pick), None) => pick,
             (_, error) => {
-                let state = own.and_then(|own| self.state_of(own.provider));
+                let state = own
+                    .filter(|own| !own.is_local())
+                    .and_then(|own| self.state_of(own.provider));
                 let reason = match state.as_deref() {
                     Some("not_installed") => Reason::NotInstalled,
                     Some("not_signed_in") => Reason::NotSignedIn,
@@ -216,7 +222,7 @@ impl Daemon {
                 return Err(not(own, reason));
             }
         };
-        let cli = match pick.provider.is_cli() {
+        let cli = match pick.by().is_cli() {
             true => self.providers.cli(pick.provider).map(Some),
             // That it has a key was looked at with the route.
             false => Ok(None),
@@ -538,7 +544,7 @@ impl argus_mate::Host for Daemon {
 
     fn ready(&self, pick: Option<&Use>) -> Result<Ready, NotReady> {
         let chosen = self.program_for(pick)?;
-        let program = word_of(chosen.pick.provider).to_string();
+        let program = word_of(chosen.pick.by()).to_string();
         let not = |reason: Reason| NotReady {
             program: program.clone(),
             label: chosen.label.clone(),
@@ -638,7 +644,7 @@ impl argus_mate::Host for Daemon {
                 _ => return not_started("The work at the other computer did not begin.".to_string()),
             };
             let work = began.work.clone();
-            let made = self.key_for(&run.turn, began, chosen.pick.provider == ProviderId::Codex);
+            let made = self.key_for(&run.turn, began, chosen.pick.by() == ProviderId::Codex);
             let mcp = argus_board::Host::mcp_url(self);
             match (made, mcp) {
                 (Ok(made), Some(mcp)) => {

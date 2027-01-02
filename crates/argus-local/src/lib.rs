@@ -29,6 +29,7 @@ mod settings;
 mod tell;
 #[cfg(test)]
 mod tests;
+mod words;
 
 pub use ask::for_others;
 pub use settings::LOCAL;
@@ -116,6 +117,17 @@ impl Last {
             text.push_str(" It read only a part of the request: its own window is shorter than the one set here.");
         }
         text
+    }
+}
+
+/// Add `text` as the last words to the model. Servers want the user and the model in turns.
+fn add_words(body: &mut Value, text: &str) {
+    let Some(messages) = body["messages"].as_array_mut() else {
+        return;
+    };
+    match messages.last_mut().filter(|last| last["role"] == "user") {
+        Some(last) => last["content"] = json!(format!("{}\n\n{text}", last["content"].as_str().unwrap_or_default())),
+        None => messages.push(json!({ "role": "user", "content": text })),
     }
 }
 
@@ -249,6 +261,13 @@ impl Local {
         self.to_choose(answer, listed::of_provider)
     }
 
+    /// Those that are set up, for Argus's own agent.
+    pub fn near(&self) -> Vec<argus_providers::Near> {
+        let saved = lock(&self.saved);
+        let models = saved.models.iter().filter(|_| saved.on);
+        models.map(listed::near).collect()
+    }
+
     /// Those of a chat.
     pub fn of_chats(&self, answer: Value) -> Value {
         self.to_choose(answer, listed::of_chats)
@@ -329,7 +348,7 @@ impl Local {
         let first_word = turn.first_word.unwrap_or_else(Instant::now);
         let why = match end {
             Ok(()) => None,
-            Err(End::Gone | End::NoSummary) => return "the client left".into(),
+            Err(End::Gone | End::NoSummary | End::Forgot) => return "the client left".into(),
             Err(End::Why(why)) => {
                 let _ = turn.end(400, &telling.failed(&why));
                 Some(why)
@@ -467,6 +486,10 @@ impl Local {
                 Err(End::NoSummary) if !once_more => {
                     once_more = true;
                     without_tools(&mut body, model);
+                    telling.again();
+                }
+                Err(End::Forgot) => {
+                    add_words(&mut body, &words::look(&first.tools));
                     telling.again();
                 }
                 Err(End::NoSummary) => {
@@ -676,6 +699,9 @@ impl Local {
         if telling.lacks_summary() {
             return Err(End::NoSummary);
         }
+        if telling.forgot_its_tools() {
+            return Err(End::Forgot);
+        }
         let end = telling.end();
         turn.end(200, &end)
     }
@@ -684,6 +710,8 @@ impl Local {
 enum End {
     Gone,
     NoSummary,
+    /// The model said that it can do nothing, and it has tools.
+    Forgot,
     Why(Why),
 }
 
@@ -746,7 +774,11 @@ impl Turn<'_> {
             self.first_word.get_or_insert_with(Instant::now);
         }
         if events.is_empty() {
-            return Ok(());
+            // A model that thinks or writes a call for long says nothing to the client meanwhile.
+            return match self.heard.elapsed() >= STILL {
+                true => self.still(telling),
+                false => Ok(()),
+            };
         }
         self.heard = Instant::now();
         self.client.send(&events).map_err(|_| End::Gone)

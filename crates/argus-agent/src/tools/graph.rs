@@ -5,7 +5,7 @@
 use super::{Answer, Args, Bench};
 use crate::git::Repo;
 use crate::review::Mark;
-use crate::text::{one_line, PAGE_BYTES};
+use crate::text::one_line;
 use crate::ProjectInfo;
 use anyhow::{bail, Result};
 use serde_json::{json, Map, Value};
@@ -117,9 +117,9 @@ pub(super) fn ask(bench: &Bench, tool: &str, args: &Args) -> Result<Answer> {
     };
     let mut passed: Map<String, Value> = args.0.as_object().cloned().unwrap_or_default();
     passed.remove("repository");
-    passed.insert("budget".to_string(), json!(BUDGET));
+    passed.insert("budget".to_string(), json!(BUDGET.min(bench.page / 4)));
     let text = bench.graph(&root, tool, Value::Object(passed))?;
-    let text = crate::text::cut(&text, PAGE_BYTES);
+    let text = crate::text::cut(&text, bench.page);
     let note = format!(
         "{} Links marked inferred or unresolved are not certain; the others are static.",
         version_note(bench, &name, &root)
@@ -286,7 +286,7 @@ pub(super) fn find_consumers(bench: &Bench, args: &Args) -> Result<Answer> {
     if body.is_empty() {
         return Ok(Answer::plain(note).marked(Mark::Looked));
     }
-    let body = crate::text::cut(&body, PAGE_BYTES);
+    let body = crate::text::cut(&body, bench.page);
     let source = format!("who uses {}", one_line(&target, 80));
     Ok(bench.data(&source, &body, &note).marked(Mark::Looked))
 }

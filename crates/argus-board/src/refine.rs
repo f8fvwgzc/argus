@@ -16,7 +16,7 @@ use crate::run::Stopper;
 use crate::start::{check_length, cli_start, folder, is_named};
 use crate::{follow, tasks, Call, Host, Shared};
 use anyhow::{anyhow, bail, Result};
-use argus_providers::{ApiAsk, ProviderId};
+use argus_providers::ApiAsk;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -50,7 +50,7 @@ pub(crate) struct Refined {
     /// Why there is none, in words for the developer.
     pub error: Option<String>,
     /// Who answers.
-    pub by: ProviderId,
+    pub by: &'static str,
 }
 
 /// The right to end a rewriting that was begun: dropped before the model was asked, it is
@@ -102,7 +102,10 @@ impl Shared {
             files: Vec::new(),
             detail: String::new(),
             error: None,
-            by: pick.provider,
+            by: match pick.is_local() {
+                true => "local",
+                false => pick.provider.id(),
+            },
         };
         let number = self.runs.refine_begin(id, shown.clone())?;
         let mut begun = Begun {
@@ -111,7 +114,7 @@ impl Shared {
             number,
             asked: false,
         };
-        let (name, cli) = (pick.provider.name(), pick.provider.is_cli());
+        let (name, cli) = (pick.who(), pick.by().is_cli());
         let what = format!("issue {id}: the rewriting of a task");
         // What the model said, or why it said nothing; `None` when it was stopped.
         let answer: Box<dyn FnOnce() -> Option<Result<String, String>> + Send> = if cli {

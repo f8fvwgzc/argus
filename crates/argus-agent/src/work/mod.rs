@@ -53,6 +53,9 @@ pub trait Bench: Sync {
     /// Whether this tool changes something, or may: such a call runs alone and in its order.
     fn changes(&self, tool: &str) -> bool;
 
+    /// Give answers of about `bytes` at most, where a tool can: the model has room for no more.
+    fn narrow(&self, _bytes: usize) {}
+
     /// Whether a call came to what was wanted: a command can run and fail.
     fn went_well(&self, _tool: &str, _answer: &str) -> bool {
         true
@@ -66,7 +69,7 @@ pub trait Bench: Sync {
 pub fn work(host: &dyn Host, ask: WorkAsk, bench: &dyn Bench, hear: &mut dyn FnMut(Heard)) -> Worked {
     let offered = bench.tools();
     let has = |name: &str| offered.iter().any(|tool| tool["name"] == name);
-    let form = Form::from(ask.pick.provider);
+    let form = Form::of(&ask.pick);
     let mut head = Head {
         model: ask.pick.model.clone(),
         effort: ask.pick.effort.clone(),
@@ -93,7 +96,7 @@ pub fn work(host: &dyn Host, ask: WorkAsk, bench: &dyn Bench, hear: &mut dyn FnM
         kept::forget(host, ask.thread.as_deref());
         return ended(None, None);
     };
-    let provider = match host.providers().api(ask.pick.provider) {
+    let provider = match host.providers().api_for(&ask.pick) {
         Ok(provider) => provider,
         Err(error) => return ended(Some(kept.thread), Some(format!("{error:#}"))),
     };
@@ -111,11 +114,19 @@ pub fn work(host: &dyn Host, ask: WorkAsk, bench: &dyn Bench, hear: &mut dyn FnM
         hear,
         stop: Cancel::default(),
         until,
-        max_tokens: settings::max_tokens(&host.data_dir()),
+        max_tokens: match provider.window {
+            // Nobody pays for the tokens of a model of this computer.
+            Some(_) => u64::MAX,
+            None => settings::max_tokens(&host.data_dir()),
+        },
         tokens: Tokens::default(),
         requests: 0,
         steps: 0,
     };
+    if turn.provider.window.is_some() {
+        // What the tools write around their text has room too.
+        bench.narrow(turn.room().output * 9 / 10);
+    }
     let stop = turn.stop.clone();
     let (over, waits) = channel::<()>();
     let (end, late) = std::thread::scope(|scope| {

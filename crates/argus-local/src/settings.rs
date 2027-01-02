@@ -10,7 +10,7 @@ use std::path::Path;
 
 const FILE: &str = "local-models.json";
 /// How Codex and Argus tell a model of this computer from all others.
-pub const LOCAL: &str = "local/";
+pub const LOCAL: &str = argus_providers::LOCAL;
 const MODELS_MAX: usize = 50;
 const TEXT_MAX: usize = 1_000;
 

@@ -38,6 +38,19 @@ fn name(model: &Model) -> String {
 
 const ABOUT: &str = "An open-weight model that runs on this computer.";
 
+/// `model` for Argus's own agent.
+pub(crate) fn near(model: &Model) -> argus_providers::Near {
+    argus_providers::Near {
+        model: argus_providers::Model {
+            id: model.slug(),
+            name: model.name.clone(),
+            effort: "medium".into(),
+            efforts: levels(model).iter().map(|(level, _)| level.to_string()).collect(),
+        },
+        window: model.prompt().into(),
+    }
+}
+
 /// `model` among the models of a provider.
 pub(crate) fn of_provider(model: &Model) -> Value {
     json!(argus_providers::Model {

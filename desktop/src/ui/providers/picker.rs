@@ -106,12 +106,8 @@ fn entries(providers: &[Provider], works: &[&str], chosen: Option<&Use>) -> Vec<
     let mut out = Vec::new();
     for provider in providers.iter().filter(|p| works.iter().any(|w| p.can(w))) {
         let missing = words::missing(provider);
-        let current = chosen.filter(|c| c.provider == provider.id);
-        let use_of = |model: &str, effort: &str| Use {
-            provider: provider.id.clone(),
-            model: model.into(),
-            effort: effort.into(),
-        };
+        let current = chosen.filter(|c| c.group() == provider.id);
+        let use_of = |model: &str, effort: &str| provider.choice(model, effort);
         let mut picks: Vec<Use> = provider.models.iter().map(|m| use_of(&m.id, &m.effort)).collect();
         if provider.is_cli() {
             picks.push(use_of("", ""));
@@ -120,7 +116,8 @@ fn entries(providers: &[Provider], works: &[&str], chosen: Option<&Use>) -> Vec<
         picks.extend(current.filter(|c| picks.iter().all(|p| p.model != c.model)).cloned());
         let note = missing
             .or_else(|| picks.is_empty().then_some("No model yet"))
-            .or_else(|| (works.contains(&"work") && !provider.can("work")).then_some("Cannot change files"));
+            .or_else(|| (works.contains(&"work") && !provider.can("work")).then_some("Cannot change files"))
+            .or_else(|| provider.is_here().then_some("On this computer"));
         out.push(Entry::Provider {
             name: provider_name(&provider.id).into(),
             note: note.map(String::from),
@@ -143,7 +140,7 @@ fn entries(providers: &[Provider], works: &[&str], chosen: Option<&Use>) -> Vec<
 
 /// The levels the model of `pick` has, and the one it is used with when that is another.
 fn levels(providers: &[Provider], pick: &Use) -> Vec<String> {
-    let provider = providers.iter().find(|p| p.id == pick.provider);
+    let provider = providers.iter().find(|p| p.id == pick.group());
     let model = provider.and_then(|p| p.models.iter().find(|m| m.id == pick.model));
     with_current(model.map(|m| m.efforts.clone()).unwrap_or_default(), &pick.effort)
 }
@@ -202,7 +199,7 @@ impl Picker<'_> {
         let (label, tip) = match (self.chosen, &self.auto) {
             (Some(pick), _) => {
                 let model = words::model(self.providers, pick);
-                let who = provider_name(&pick.provider);
+                let who = provider_name(pick.group());
                 (model.clone(), format!("{who}: {}", words::label(self.providers, pick)))
             }
             (None, Some(auto)) => (auto.label.clone(), auto.why.join("\n")),
@@ -332,7 +329,7 @@ fn model_row(name: &str, level: &str, usable: bool, p: &Palette) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::providers::Model;
+    use crate::api::providers::{Model, ProvidersResponse};
 
     fn provider(id: &str, state: &str, can: &[&str], models: &[&str]) -> Provider {
         let model = |id: &&str| Model {
@@ -376,6 +373,47 @@ mod tests {
                 Entry::Model { name, .. } => format!("- {name}"),
             })
             .collect()
+    }
+
+    #[test]
+    fn the_models_of_this_computer_stand_under_argus_own_agent() {
+        let mut all = ProvidersResponse {
+            providers: four(),
+            here: Some(provider(
+                "local",
+                "ready",
+                &["discuss", "plan", "work", "review"],
+                &["local/qwen"],
+            )),
+            ..Default::default()
+        };
+        // Codex has it in its list too: there it would be worked with by Codex.
+        all.providers[0]
+            .models
+            .push(all.here.as_ref().unwrap().models[0].clone());
+        let all = all.with_here().providers;
+        let pick = all[0].choice("local/qwen", "low");
+        assert_eq!((pick.provider.as_str(), pick.group()), ("codex", "local"));
+        let rows = entries(&all, &["work"], Some(&pick));
+        let begins: Vec<String> = rows
+            .iter()
+            .take(4)
+            .map(|entry| match entry {
+                Entry::Provider { name, note } => format!("{name} ({})", note.as_deref().unwrap_or("")),
+                Entry::Model { name, chosen, .. } => format!("{name} {chosen}"),
+            })
+            .collect();
+        assert_eq!(
+            begins,
+            [
+                "Argus agent (On this computer)",
+                "LOCAL/QWEN true",
+                "Codex ()",
+                "LUNA false"
+            ]
+        );
+        assert_eq!(levels(&all, &pick), ["low", "high"]);
+        assert_eq!(words::label(&all, &pick), "LOCAL/QWEN · low");
     }
 
     #[test]

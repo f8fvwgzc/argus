@@ -18,6 +18,10 @@ use std::sync::{Arc, Mutex, Weak};
 /// Longest error, in characters.
 const ERROR_MAX: usize = 1_000;
 
+/// Why a run that was to work did not.
+const ONLY_WORDS: &str = "The model answered with words only: it ran no command and changed no file, so nothing was \
+done. Try again, or choose another model for this issue.";
+
 /// What a run is.
 pub(crate) struct Task {
     pub issue: String,
@@ -36,6 +40,10 @@ pub(crate) struct Task {
     pub block: Option<TeamBlock>,
     /// The run as the team is told of it.
     pub run: TeamRun,
+    /// An open-weight model on this computer does it.
+    pub local: bool,
+    /// The developer wrote a message for it: it can be a question, which words answer.
+    pub typed: bool,
 }
 
 /// The task of a queue that a run does: its place in the list, from 0, and its title when
@@ -91,8 +99,9 @@ impl Job {
         }
     }
 
+    /// In whose way it is done; the conversation is kept by it.
     pub(crate) fn provider(&self) -> ProviderId {
-        self.task.ran.pick.provider
+        self.task.ran.pick.by()
     }
 
     /// What Argus counted for the thread `id` until now.
@@ -218,14 +227,20 @@ impl Job {
             if !stopped && outcome.error.is_none() && self.task.mode == Mode::Plan {
                 outcome.error = self.save_plan(&**host, outcome.answer.as_deref()).err();
             }
-            outcome.error = outcome.error.map(|e| e.chars().take(ERROR_MAX).collect());
-            let ok = !stopped && outcome.error.is_none();
-            let ms = lock(&self.steps).end(&**host, ok, outcome.tokens, outcome.error.as_deref());
             // Nobody looks at the files of a run that was stopped: the daemon may be ending.
             let files = match self.task.mode {
                 Mode::Work if !stopped => checkout::changed_files(&self.task.dir),
                 _ => Vec::new(),
             };
+            // A small model at times tells how the work is done instead of doing it. Of a large one
+            // such an answer is right: what it was asked is there already.
+            let works = self.task.mode == Mode::Work && self.task.local && !self.task.typed;
+            if !stopped && outcome.error.is_none() && works && lock(&self.steps).used == 0 {
+                outcome.error = Some(ONLY_WORDS.to_string());
+            }
+            outcome.error = outcome.error.map(|e| e.chars().take(ERROR_MAX).collect());
+            let ok = !stopped && outcome.error.is_none();
+            let ms = lock(&self.steps).end(&**host, ok, outcome.tokens, outcome.error.as_deref());
             let changed = files.len();
             if !stopped && self.remember(&**host, &outcome, ms, files).is_err() {
                 eprintln!("argus: issue {}: its run could not be remembered", self.task.issue);
@@ -327,7 +342,7 @@ impl Job {
     fn save_plan(&self, host: &dyn Host, answer: Option<&str>) -> Result<(), String> {
         let plan: String = answer.unwrap_or("").trim().chars().take(BODY_MAX).collect();
         if plan.is_empty() {
-            return Err(format!("{} ended without a plan, ask again", self.provider().name()));
+            return Err(format!("{} ended without a plan, ask again", self.task.ran.pick.who()));
         }
         let save = |rows: &Rows, issue: &mut Issue| {
             issue.plan.clone_from(&plan);

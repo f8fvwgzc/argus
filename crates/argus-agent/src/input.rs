@@ -10,7 +10,7 @@
 //! it is for.
 
 use crate::{claude, openai};
-use argus_providers::ProviderId;
+use argus_providers::{ProviderId, Use};
 use serde_json::Value;
 
 /// What a call gets that was open when the daemon went away: a provider
@@ -92,6 +92,11 @@ impl From<ProviderId> for Form {
 }
 
 impl Form {
+    /// The form in which the model of `pick` is asked.
+    pub(crate) fn of(pick: &Use) -> Form {
+        Form::from(pick.by())
+    }
+
     pub(crate) fn user_message(self, text: &str) -> Value {
         match self {
             Form::Responses => openai::input::user_message(text),

@@ -23,7 +23,7 @@ pub(crate) fn start(slot: Slot, shared: &Arc<Shared>, host: &Arc<dyn Host>, task
 fn talk(job: &Job, host: &dyn Host, ask: ApiAsk) {
     let began = Instant::now();
     let cancel = ask.cancel.clone();
-    let name = ask.pick.provider.name();
+    let name = ask.pick.who();
     // A panic in the loop must not leave a run that never ends.
     let answer = catch_unwind(AssertUnwindSafe(|| host.ask(ask, &mut |heard| job.hear(heard))));
     let answer = answer.unwrap_or_else(|_| Err(anyhow!("the talk with the {name} failed unexpectedly, try again")));

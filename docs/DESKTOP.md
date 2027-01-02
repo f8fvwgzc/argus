@@ -907,7 +907,7 @@ conversation and no message box. After you approve it, the page is the conversat
 and the plan is behind a small chip in the strip. The steps, in their order:
 
 **1. Write the issue.** The title, the status, and the text: what should change, and how to check
-it. Title and text are saved when you leave the field. The card **What Codex gets** under the plan
+it. Title and text are saved when you leave the field. The card **What the agent gets** under the plan
 has the contexts, the service, the branch, and the folder, which is made when the work starts.
 
 **2. Make the plan.** The bar at the foot of the page has a line for your words to the model, the
@@ -1038,7 +1038,7 @@ line over the message box follows.
 
 #### When there is no repository yet
 
-The card **What Codex gets** says where the work will be done, as the folder is now:
+The card **What the agent gets** says where the work will be done, as the folder is now:
 
 - **Repository**: its folder and the branch it is on.
 - **Branch**: the name of the branch that the work will make, and the branch it starts from.
@@ -1151,7 +1151,7 @@ model: **Auto** follows your rules, and its tooltip says for each button which m
 and why. Choose another one and this issue keeps it.
 You can change the model in the middle of a conversation: the next one knows what was said. With
 **Codex's own setting** it is the model that Codex's settings name at that moment, also after a plan by
-another one. When they name none, Codex begins a conversation of its own again and is told everything.
+another one. When that is a [model on your own computer](#models-on-this-computer), Argus's own agent works with it. When they name none, Codex begins a conversation of its own again and is told everything.
 
 Before the model begins, the issue says what is prepared: "Reading the code" (only the first time,
 for up to 15 seconds) and "Making the worktree". **Stop** works then too, and puts your message back
@@ -1353,8 +1353,9 @@ page says so at the top, with what holds now. A damaged `providers.json` is copi
 
 ### Argus's own agent
 
-With a model of the **OpenAI API** or the **Anthropic API** Argus does the work itself, without Codex and without Claude
-Code. Its agent is small: some rules, ten tools and a loop, written in Rust inside Argus. It needs a key.
+With a model of the **OpenAI API**, of the **Anthropic API** or [on your own computer](#models-on-this-computer) Argus does
+the work itself, without Codex and without Claude Code. Its agent is small: some rules, ten tools and a loop, written in
+Rust inside Argus. The two APIs need a key. A model on your own computer needs none.
 
 **When it works**
 
@@ -1362,7 +1363,9 @@ Code. Its agent is small: some rules, ten tools and a loop, written in Rust insi
   or a rule for *Work* names one.
 - In a [workspace](TEAM.md): as your agent there, when you chose such a model in the dialog **My agent**. It can also work
   on the computer of a member who has the repository, like every other agent.
-- By itself when neither Codex nor Claude can do the work.
+- By itself when neither Codex nor Claude can do the work and an API can.
+- With a **model on your own computer** always: on the Board for questions, plans and work, for a review, and as your agent
+  in a workspace. That also holds when the choice is "Codex's own setting" and Codex is set to such a model.
 
 **What it does.** It lists, reads and searches files, changes, moves and deletes them, asks the graph, and runs commands
 such as a test, a type check or a build. It reads the `AGENTS.md` or `CLAUDE.md` of the repository. On the page of the
@@ -1387,7 +1390,11 @@ click on the board, and in a workspace Argus does it after the turn.
 
 These are ways in which it works. Nobody has measured yet what they save with a real provider.
 
-One turn uses at most as many tokens as Settings → **Code review** says for one review, 2,000,000 at first, and ends after
+**With a small window.** A model on your own computer has far less room than the models of the APIs. So its agent begins to
+leave out older outputs at three fifths of the window, and one output takes at most a sixth of it. Where text is missing, the
+model is told how to ask for a smaller part. Nobody pays for these tokens, so only the 120 requests and the time end a turn.
+
+With an API, one turn uses at most as many tokens as Settings → **Code review** says for one review, 2,000,000 at first, and ends after
 120 requests. Near the end the agent is told to finish what it has begun.
 
 **What holds it in.** It changes files only in its worktree, and never files that say what other agents may do
@@ -1400,7 +1407,7 @@ One turn uses at most as many tokens as Settings → **Code review** says for on
   but it does not reach a program that listened before, such as a database or Argus.
 - After at most 10 minutes it is stopped, and with it everything that it started.
 
-**What it does not have.** The page Chat works with Codex only. The agent has no search in the web, no pictures, and none
+**What it does not have.** The page Chat works with Codex only, also with a model on your own computer. The agent has no search in the web, no pictures, and none
 of your own MCP servers. On a computer that is not a Mac it runs no commands.
 
 **Not tried.** It was tried with programs that stand in for the servers of OpenAI and Anthropic, and never with the real
@@ -1408,9 +1415,10 @@ ones, because there was no key. When your first issue with it fails, the page of
 
 ### Models on this computer
 
-Codex can work with an open-weight model that runs on your own computer. Codex stays connected to Argus, on port 8787:
-there is no second address and nothing to change in Codex's settings. Argus holds no model itself. It asks a model server
-on this computer and gives Codex the answer in the form that Codex reads. Nothing of such a request goes to OpenAI.
+Argus can work with an open-weight model that runs on your own computer. [Argus's own agent](#arguss-own-agent) does the
+work with it: no Codex has to be installed, and no key is needed. Who wants to use such a model in Codex can do that too.
+Argus holds no model itself. It asks a model server on this computer, and its port 8787 stays the only address: for its own
+agent, and for Codex, in whose settings nothing changes. Nothing of such a request goes to OpenAI.
 
 Settings → **AI providers** → **Models on this computer**:
 
@@ -1427,10 +1435,14 @@ read, how much of that came from its cache, and how fast it wrote. When there wa
 that Docker, Ollama or LM Studio runs does not need llama.blood. Then the row of llama.blood says that it works and has
 nothing to do.
 
+**Use it in Argus.** In an issue, open the model menu. The model stands under **Argus agent**. You can also make it the
+default or choose it in a rule, further up on this page, and for your agent in a workspace. An issue whose model is
+"Codex's own setting" goes the same way when Codex is set to a model of this computer.
+
 **Use it in Codex.** In the terminal: `codex -m local/<name>`, the line that the card shows and can copy, or `/model` and the
 entry that ends with "(this computer)". The menu shows a new model within five minutes, `-m` works at once. With an API key
-Codex asks for no list of models, so there only `-m` works. In Argus it stands beside the other models of Codex: in a
-chat, in an issue and in a rule.
+Codex asks for no list of models, so there only `-m` works. On the page Chat it stands beside the other models of Codex,
+and Codex works with it there.
 
 **You have no model yet?** **Download one** offers Qwen3 in three sizes, from Qwen's own pages on Hugging Face (licence
 Apache 2.0). On a Mac with 16 GB of memory the card says:
@@ -1475,6 +1487,10 @@ tokens Argus leaves the list out for a model of this computer. Each skill still 
 write `$skill-name` in your message, and Codex adds its whole text. To switch the list and the note off for one start
 of Codex, add `-c skills.include_instructions=false`.
 
+**"Codex ran out of room in the model's context window".** Codex says that when its tools, its rules and what it has read
+fill the window of the model. Argus's own agent needs less room and leaves out older outputs in time, so use the model in
+an issue. For Codex a longer window helps: **Smaller form** leaves more memory for it.
+
 **What to expect**
 
 - Models that fit on a laptop are much weaker at coding than the large ones. They are good for questions and small changes.
@@ -1487,7 +1503,9 @@ of Codex, add `-c skills.include_instructions=false`.
   conversation cannot go on with a model of OpenAI.
 - It reads text only, no pictures. Argus's graph tools and the shorter output of commands work with it. What Argus changes
   in a request for OpenAI it does not do here, and such a request counts nowhere as saved.
-- Argus never gives work to such a model by itself.
+- Small models often write the call of a tool as plain text, or say that they cannot do anything. Argus runs such a call, and
+  asks once more when a model forgot its tools. When it still does nothing, the issue says so.
+- Argus never gives work to such a model by itself: you choose it, in Argus or in Codex's settings.
 
 **What still leaves this computer.** Codex itself may ask OpenAI for its list of models, a title or an automatic review. So
 this is not a Codex without a network.

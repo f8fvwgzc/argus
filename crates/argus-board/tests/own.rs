@@ -3,8 +3,8 @@
 
 mod common;
 
-use argus_board::{Item, Kind, OwnVisit, TeamAgent, TeamEvent, VisitEnd};
-use argus_providers::{Heard, ProviderId, Tokens, Use, WorkEnd, Worked};
+use argus_board::{Host, Item, Kind, OwnVisit, TeamAgent, TeamEvent, VisitEnd};
+use argus_providers::{Heard, Model, Near, Nearby, ProviderId, Tokens, Use, WorkEnd, Worked};
 use common::*;
 use serde_json::json;
 use std::sync::atomic::Ordering;
@@ -132,6 +132,93 @@ fn the_work_is_done_in_the_worktree_and_goes_on_in_its_conversation() {
     assert_eq!(ask.thread, None);
     for known in ["Known.", "Because of the tax.", "Done.", "Now the test", "And the docs"] {
         assert!(ask.prompt.contains(known), "{known}: {}", ask.prompt);
+    }
+}
+
+/// One model on this computer, as the engine has it.
+struct Here;
+
+impl Nearby for Here {
+    fn models(&self) -> Vec<Near> {
+        vec![Near {
+            model: Model {
+                id: "local/small-coder".into(),
+                name: "Small Coder".into(),
+                effort: String::new(),
+                efforts: Vec::new(),
+            },
+            window: 12_288,
+        }]
+    }
+
+    fn address(&self) -> Option<String> {
+        Some("http://127.0.0.1:1".into())
+    }
+}
+
+#[test]
+fn a_model_on_this_computer_works_with_argus_own_agent() {
+    let b = Bench::new();
+    b.host.providers().set_nearby(Here);
+    // Codex's own settings name it, and no Codex is there to run.
+    let config = b.host.codex_home().join("config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(config, "model = \"local/small-coder\"\n").unwrap();
+    *b.host.codex.lock().unwrap() = None;
+    let id = b.issue("Fix the total");
+    assert_eq!(
+        b.read(&id)["routes"]["work"]["error"],
+        json!(null),
+        "{}",
+        b.read(&id)["routes"]
+    );
+
+    // It tells how the work is done, and does nothing.
+    *b.host.own.lock().unwrap() = Arc::new(|_, _, hear| {
+        hear(says("t1", "You can fix it with an editor."));
+        answered("a-1", "You can fix it with an editor.")
+    });
+    b.run(&id, json!({ "mode": "work" }));
+    let ended = b.ended(&id);
+    assert_eq!(ended["run"]["state"], "failed");
+    let why = ended["run"]["error"].as_str().unwrap_or_default();
+    assert!(why.starts_with("The model answered with words only"), "{ended}");
+    let run = |b: &Bench| b.items(&id).into_iter().rfind(|item| item["kind"] == "run").unwrap();
+    assert!(run(&b).to_string().contains("Small Coder"), "{}", run(&b));
+
+    // It does it.
+    *b.host.own.lock().unwrap() = Arc::new(|dir, _, hear| {
+        std::fs::write(dir.join("new.rs"), "fn b() {}\n").unwrap();
+        hear(step("c1", "write_file", "new.rs", Some("Made new.rs.")));
+        hear(says("t2", "Done."));
+        answered("a-1", "Done.")
+    });
+    b.run(&id, json!({ "mode": "work" }));
+    let ended = b.ended(&id);
+    assert_eq!(ended["run"]["state"], "idle", "{ended}");
+    let asked = b.host.own_asked.lock().unwrap().clone();
+    assert!(asked.iter().all(|(_, ask)| ask.pick.model == "local/small-coder"));
+    assert_eq!((asked.len(), b.calls()), (2, 0), "Codex was started");
+
+    // Asked about its branch, it has the facts.
+    *b.host.api.lock().unwrap() = Arc::new(|_, hear| {
+        hear(says("m1", "On its own branch."));
+        Ok(argus_providers::Answer {
+            text: "On its own branch.".into(),
+            tokens: Tokens::default(),
+        })
+    });
+    b.discuss(&id, "Which branch do you push?");
+    let (ask, branch) = (
+        b.host.asked.lock().unwrap()[0].clone(),
+        ended["branch"].as_str().unwrap(),
+    );
+    assert!(ask.pick.is_local());
+    for known in [
+        format!("on its branch `{branch}`."),
+        "1 file changed and not committed. The branch is not pushed.".to_string(),
+    ] {
+        assert!(ask.prompt.contains(&known), "{known}: {}", ask.prompt);
     }
 }
 

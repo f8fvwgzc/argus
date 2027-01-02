@@ -67,7 +67,8 @@ fn company(provider: &Provider) -> &'static Company {
 
 impl ProvidersPage {
     pub(super) fn connections(&self, providers: &[Provider], p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let rows = providers.iter().map(|provider| {
+        // The models of this computer have a card of their own below, with its switch.
+        let rows = providers.iter().filter(|provider| !provider.is_here()).map(|provider| {
             let open = self.open.as_ref() == Some(&provider.id);
             v_flex()
                 .w_full()

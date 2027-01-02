@@ -871,6 +871,62 @@ fn a_summary_is_asked_for_twice_at_most() {
 }
 
 #[test]
+fn a_model_that_forgot_its_tools_is_asked_once_more() {
+    let request = json!({ "model": "local/one", "stream": true,
+        "tools": [{ "type": "function", "name": "exec_command", "parameters": { "type": "object" } }],
+        "input": [{ "role": "user", "content": "which branch is it?" }] });
+    let ask = |answers: &[&str], request: &Value| {
+        let answers: Vec<(u16, String)> = answers.iter().map(|text| (200, words(text))).collect();
+        let stand = Stand::with(&answers);
+        let (home, mut asker) = (Home::of(&stand), Asker::default());
+        home.local
+            .answer("local/one", request.to_string().as_bytes(), &mut asker);
+        let asked = lock(&stand.asked).clone();
+        (asker.got, asked)
+    };
+    let cannot = "I apologize for any confusion. As a language model AI, I don't have the capability to directly \
+                  interact with version control systems like Git or perform actions outside of generating responses \
+                  based on the input provided. My primary role is to assist with answering questions.";
+    let call = "```json\n{\"name\": \"exec_command\", \"arguments\": {\"cmd\": \"git branch\"}}\n```";
+
+    let (got, asked) = ask(&[cannot, call], &request);
+    assert!(
+        got.contains(r#""name":"exec_command""#) && got.contains("git branch"),
+        "{got}"
+    );
+    assert!(!got.contains("apologize") && !got.contains("```"), "{got}");
+    // The same words of the user, and one note behind them.
+    let first = asked[0]["messages"].as_array().unwrap();
+    let second = asked[1]["messages"].as_array().unwrap();
+    assert_eq!(first.len(), second.len());
+    let last = |messages: &[Value]| messages.last().unwrap()["content"].as_str().unwrap().to_string();
+    let more = last(second)[last(first).len()..].trim().to_string();
+    assert!(last(second).starts_with(&last(first)), "{}", last(second));
+    assert!(
+        more.contains("You are not only a chat.") && more.contains("Call `exec_command` now"),
+        "{more}"
+    );
+    assert_eq!(asked[0]["tools"], asked[1]["tools"]);
+
+    // It is asked twice and no more, and the person is told whose answer it is.
+    let (got, asked) = ask(&[cannot, cannot, call], &request);
+    assert_eq!(asked.len(), 2);
+    assert!(
+        got.contains("apologize") && got.contains("This answer is from local/one."),
+        "{got}"
+    );
+    // Without a tool that looks it has said the truth.
+    let mut bare = request.clone();
+    bare["tools"] = json!([]);
+    let (got, asked) = ask(&[cannot, call], &bare);
+    assert_eq!(asked.len(), 1);
+    assert!(
+        got.contains("apologize") && !got.contains("This answer is from"),
+        "{got}"
+    );
+}
+
+#[test]
 fn docker_is_told_again_when_it_forgot_the_window() {
     let no = json!({ "error": { "type": "exceed_context_size_error", "message": "the request exceeds it" } });
     let stand = Stand::with(&[(400, no.to_string()), (200, words("Hello"))]);

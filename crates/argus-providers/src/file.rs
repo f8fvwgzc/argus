@@ -49,6 +49,9 @@ pub(crate) struct Saved {
     anthropic: Connection,
     pub default: Option<Use>,
     pub rules: Vec<Rule>,
+    /// The models of this computer. They are set up elsewhere, and put in here to choose from.
+    #[serde(skip)]
+    pub(crate) near: Vec<crate::Near>,
 }
 
 impl Default for Saved {
@@ -65,6 +68,7 @@ impl Default for Saved {
                 effort: String::new(),
             }),
             rules: Vec::new(),
+            near: Vec::new(),
         }
     }
 }

@@ -37,6 +37,8 @@ pub(crate) struct Steps {
     /// The message or thought being written, with its id.
     text: Option<(Kind, String, Open)>,
     over: bool,
+    /// How many tools the model used.
+    pub used: usize,
 }
 
 impl Steps {
@@ -57,6 +59,7 @@ impl Steps {
             tools: HashMap::new(),
             text: None,
             over: false,
+            used: 0,
         };
         steps.change(host, steps.asked, |_| {});
         if let Some(team) = team {
@@ -85,6 +88,7 @@ impl Steps {
             tools: HashMap::new(),
             text: None,
             over: false,
+            used: 0,
         }
     }
 
@@ -140,6 +144,7 @@ impl Steps {
                     self.talk.change(open.seq, |item| item.args = item.args.take().or(args));
                 } else {
                     self.settle(host);
+                    self.used += 1;
                     let mut item = Item::new(Kind::Tool, "");
                     item.tool = Some(name);
                     item.args = args;

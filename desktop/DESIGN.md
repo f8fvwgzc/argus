@@ -1374,7 +1374,7 @@ An issue opens as a page in place of the board, not as a modal. Since 0.7.0 the 
 movement between them:
 
 - **Before approval** (`Issue::awaits_approval`: the issue has no worktree and no queue) the page **is the plan**:
-  head, text, the card "Plan" as a list of tasks, the card "What Codex gets", and one bar at the foot. There is
+  head, text, the card "Plan" as a list of tasks, the card "What the agent gets", and one bar at the foot. There is
   no conversation and no message box.
 - **The approval** is one click on "Approve and start". The plan goes up into a chip in the header, and the
   message box comes up from the bottom.
@@ -1457,7 +1457,7 @@ One reading column (at most 720 px) with one scroll, and under it the bar, which
     a plan says why in a red line: "The plan was not written." and the engine's reason ("The work did not
     start." for a start that failed).
   - A plan without tasks shows its text. Without a plan the card says "No plan yet".
-- Card **What Codex gets**: Contexts (add one, take one away, "New context…"), Service (a menu with "None", when
+- Card **What the agent gets**: Contexts (add one, take one away, "New context…"), Service (a menu with "None", when
   the project has services; once there is a worktree, only the parts of the repository it is in), Repository, Branch and Folder ("None yet"). Since 0.10.1 the two rows in the middle
   say what `GET board/issues/<id>/place` found: the folder and "on main", "None yet", "Not chosen yet", "Its folder
   is gone"; and "argus/3-sort-the-list from main, made when work starts", "Made once there is a repository", "Made
@@ -1630,7 +1630,7 @@ sheet of a task closes, the request goes out (`{"mode":"work","queue":true}` wit
 any; "Start" and "Start without a plan" send no `queue`), and the page turns into the conversation, before the
 engine has answered (`IssueView::take_off`, `conversation::Approval`).
 
-- **What flies where.** The card "Plan" and the card "What Codex gets" go up as ONE box into the chip of the
+- **What flies where.** The card "Plan" and the card "What the agent gets" go up as ONE box into the chip of the
   plan in the header (`motion::fly`). The box is drawn as the cards stood at the click, begins at the part of
   them that was in view (`issue::in_view`), has the ground of the page, radius 14 and a shadow, and gets smaller
   towards the chip. The cards in it keep their width and are cut at the box's edges, held at its left, so the

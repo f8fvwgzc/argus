@@ -38,7 +38,7 @@ argus-projects  projects, services, Codex sessions, git steps  -> core, usage
 argus-providers AI providers: settings, keys, models, routes     -> core, projects
 argus-board     issue board and its runs on every provider       -> core, store, projects, providers, memory
 argus-agent     Reviewer agent and the loop for an API provider  -> core, store, projects, providers, memory
-argus-local     open-weight models on this computer, for Codex   -> core, projects, providers
+argus-local     open-weight models on this computer              -> core, projects, providers
 argus-chat      chats with Codex through its own server          -> core, projects
 argus-skills    the skills of this computer, those that fit      -> nothing of Argus
 argus-team      workspaces: the link between computers, posts, branches -> core, store, projects
@@ -938,6 +938,12 @@ so a sign-in is seen soon.
 
 ## argus-local
 
+**Who works with them.** In a choice and in a record such a model is `{ provider: "codex", model: "local/…" }`, as since 0.10.2,
+so that an older Argus reads it. `Use::by()` says in whose way the work is done: for such a model as for the OpenAI API, so
+by Argus's own agent (argus-agent), which asks the daemon's own `/v1/responses`. `Providers::route_past_codex` also puts it in
+the place of "Codex's own setting" when Codex's `config.toml` names one. The daemon tells the providers which models there are
+and where it listens (`Nearby`). In `room.rs` of argus-agent the limits of a conversation follow from the window.
+
 Requests for the open-weight models of this computer (`docs/PROXY.md`, "Models on this computer"). The daemon gives it
 each request whose model begins with `local/`, and nothing of that goes to the provider. No database.
 
@@ -950,6 +956,7 @@ each request whose model begins with `local/`, and nothing of that goes to the p
 | `listed.rs` | The entry of a model in Codex's list, and in the lists of the chats and the Board |
 | `ask.rs` | A request of the Responses API as chat completions: items, tools, short instructions, what is cut when it is too long, the request for a summary. Own compaction items as plain words for every other model (`for_others`) |
 | `tell.rs` | The answer, piece by piece, as events of the Responses API |
+| `words.rs` | What a small model writes where it should call a tool: the call as text, or that it is only a language model |
 | `server.rs` | The process of llama.blood: started for a model, ended when it rests or Argus ends, one at a time. What a crash left behind is ended after a look at its program |
 | `lib.rs`, `api.rs` | One request from its beginning to its end; the calls of Argus.app |
 

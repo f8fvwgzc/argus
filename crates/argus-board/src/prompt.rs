@@ -8,6 +8,7 @@ use crate::quote;
 use crate::talk::Said;
 use crate::tasks;
 use argus_core::content_hash;
+use argus_projects::after::Standing;
 
 /// Longest input `codex exec` takes (`MAX_USER_INPUT_TEXT_CHARS` in its
 /// protocol crate), in characters. More is too much for the others as well.
@@ -170,6 +171,8 @@ pub(crate) struct Question<'a> {
     pub said: &'a [Said],
     /// The place of the one task to do in this run, for work that goes task by task.
     pub only: Option<usize>,
+    /// Where the work on its branch stands, for a talk about an issue that has one.
+    pub branch: Option<&'a str>,
 }
 
 /// A prompt, and what the thread knows once it has read it.
@@ -218,6 +221,10 @@ pub(crate) fn build(q: &Question, thread: &Thread) -> Prompt {
             Mode::Discuss => told_service.to_string(),
             Mode::Plan | Mode::Work => service.to_string(),
         },
+        branch: match q.branch {
+            Some(branch) => hash(branch),
+            None => before.map(|b| b.branch.clone()).unwrap_or_default(),
+        },
     };
     // Work always starts from the plan as it is now, also when the thread wrote
     // it itself: a long talk may have been compacted since.
@@ -232,6 +239,7 @@ pub(crate) fn build(q: &Question, thread: &Thread) -> Prompt {
             parts.extend(q.brief.map(String::from));
             parts.push(rules(q.mode).to_string());
             parts.extend(about(q));
+            parts.extend(q.branch.map(String::from));
         }
         Some(b) => {
             parts.extend(q.brief.map(String::from));
@@ -242,7 +250,8 @@ pub(crate) fn build(q: &Question, thread: &Thread) -> Prompt {
             if others || q.mode != Mode::Discuss || b.mode != Some(Mode::Discuss) {
                 parts.push(rules(q.mode).to_string());
             }
-            let changes = changes(b, &told, q.issue, q.notes);
+            let mut changes = changes(b, &told, q.issue, q.notes);
+            changes.extend(q.branch.filter(|_| b.branch != told.branch).map(String::from));
             if !changes.is_empty() {
                 parts.push(CHANGED.to_string());
                 parts.extend(changes);
@@ -303,6 +312,7 @@ pub(crate) fn build_whole(q: &Question) -> String {
     if q.mode != Mode::Discuss && !q.issue.service.is_empty() {
         parts.push(folder_of(&q.issue.service));
     }
+    parts.extend(q.branch.map(String::from));
     parts.push(rules(q.mode).to_string());
     let message = q.message.trim();
     if !message.is_empty() {
@@ -338,6 +348,40 @@ fn folder_of(service: &str) -> String {
             folder.replace('`', "'")
         ),
     }
+}
+
+/// What a talk about an issue is told of its branch. Without it a model has to look, and a small one
+/// guesses.
+pub(crate) fn branch_of(now: &Standing) -> String {
+    let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+    let plain = |name: &str| name.replace('`', "'");
+    let mut text = match now.branch.as_str() {
+        "" => {
+            "Git now: the current folder is the worktree of this issue, and no branch is checked out in it.".to_string()
+        }
+        branch => format!(
+            "Git now: the current folder is the worktree of this issue, on its branch `{}`.",
+            plain(branch)
+        ),
+    };
+    if let Some((base, commits)) = &now.since {
+        let commits = count(*commits, "commit");
+        text.push_str(&format!(" It has {commits} that `{}` does not have.", plain(base)));
+    }
+    text.push_str(&match now.open {
+        0 => " Everything in it is committed.".to_string(),
+        open => format!(" {} changed and not committed.", count(open, "file")),
+    });
+    text.push_str(&match &now.pushed {
+        None => " The branch is not pushed.".to_string(),
+        Some((there, 0)) => format!(" It is pushed to `{}`.", plain(there)),
+        Some((there, more)) => format!(
+            " It is pushed to `{}`, without the last {}.",
+            plain(there),
+            count(*more, "commit")
+        ),
+    });
+    text + " Runs on this issue leave their changes uncommitted: the developer commits and pushes them to this branch."
 }
 
 fn plan_of(issue: &Issue) -> String {
@@ -487,6 +531,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_talk_is_told_of_the_branch_once_and_again_when_it_changed() {
+        let issue = issue();
+        let mut now = Standing {
+            branch: "argus/12-fix-the-cache".into(),
+            since: Some(("origin/main".into(), 0)),
+            open: 3,
+            pushed: None,
+        };
+        let text = branch_of(&now);
+        assert_eq!(
+            text,
+            "Git now: the current folder is the worktree of this issue, on its branch `argus/12-fix-the-cache`. It has \
+             0 commits that `origin/main` does not have. 3 files changed and not committed. The branch is not pushed. \
+             Runs on this issue leave their changes uncommitted: the developer commits and pushes them to this branch."
+        );
+        let question = |branch| Question {
+            branch,
+            ..ask(&issue, &[], Mode::Discuss, "Which branch?")
+        };
+        let prompt = first(&question(Some(&text)));
+        assert!(prompt.text.contains(&format!(
+            "{ABOUT}\n\n{}\n\n{text}\n\n{MESSAGE}",
+            description(&issue.body)
+        )));
+        let thread = after(prompt.told);
+        let again = build(&question(Some(&text)), &thread);
+        assert_eq!(again.text, format!("{MESSAGE}\n\nWhich branch?\n"));
+
+        now.open = 0;
+        now.since = Some(("origin/main".into(), 1));
+        now.pushed = Some(("origin/argus/12-fix-the-cache".into(), 1));
+        let later = branch_of(&now);
+        assert!(later.contains("It has 1 commit that") && later.contains("Everything in it is committed."));
+        assert!(later.contains("`origin/argus/12-fix-the-cache`, without the last 1 commit."));
+        let prompt = build(&question(Some(&later)), &thread);
+        assert_eq!(
+            prompt.text,
+            format!("{CHANGED}\n\n{later}\n\n{MESSAGE}\n\nWhich branch?\n")
+        );
+        assert!(is_board_prompt(&prompt.text));
+        // Work is not told of it, and the thread still knows it afterwards.
+        let work = build(&ask(&issue, &[], Mode::Work, ""), &after(prompt.told.clone()));
+        assert!(!work.text.contains("Git now"));
+        assert_eq!(work.told.branch, prompt.told.branch);
+    }
+
     fn ask<'a>(issue: &'a Issue, notes: &'a [Context], mode: Mode, message: &'a str) -> Question<'a> {
         Question {
             issue,
@@ -496,6 +587,7 @@ mod tests {
             brief: None,
             said: &[],
             only: None,
+            branch: None,
         }
     }
 

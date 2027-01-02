@@ -7,7 +7,7 @@
 use crate::git::Change;
 use crate::review::{name_of, Finding, FindingState, Review};
 use crate::session::stored_reviews;
-use crate::text::{one_line, page, PAGE_BYTES};
+use crate::text::{one_line, page};
 use crate::tools::{is_no_answer, Answer, Args, Bench};
 use crate::Host;
 use anyhow::{bail, Result};
@@ -92,7 +92,7 @@ pub(crate) fn past_reviews(bench: &Bench, args: &Args) -> Result<Answer> {
         return Ok(Answer::plain("No earlier review matches."));
     }
     let body: String = found.iter().map(review_text).collect();
-    let body = page(&body.lines().collect::<Vec<_>>(), 1, PAGE_BYTES).text;
+    let body = page(&body.lines().collect::<Vec<_>>(), 1, bench.page).text;
     Ok(bench.data("earlier reviews", &body, "The code may have changed since."))
 }
 

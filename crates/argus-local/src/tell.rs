@@ -1,6 +1,7 @@
 //! The answer of a chat server, as the events of OpenAI's Responses API that Codex reads.
 
 use crate::ask::{called, Asked, SUMMARY};
+use crate::words;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -46,6 +47,8 @@ pub(crate) struct Telling<'a> {
     finish: Option<String>,
     pub used: Option<Used>,
     done: Vec<Value>,
+    /// The model was asked once more, because it had said that it can do nothing.
+    asked_again: bool,
 }
 
 /// A number that no other item of any conversation has.
@@ -79,6 +82,7 @@ impl<'a> Telling<'a> {
             finish: None,
             used: None,
             done: Vec::new(),
+            asked_again: false,
         }
     }
 
@@ -146,6 +150,25 @@ impl<'a> Telling<'a> {
         let words = self.summary().len();
         let calls = !self.calls.is_empty() || words < self.text.trim().len();
         self.asked.summary && words < if calls { A_SUMMARY } else { 1 }
+    }
+
+    /// The model has tools, and can read or write with them: what it writes may be a call.
+    fn has_tools(&self) -> bool {
+        !self.asked.tools.is_empty() && !self.asked.summary && !self.asked.json
+    }
+
+    /// The model called nothing and says that it can do nothing, and nobody has read it yet. True
+    /// once: what it says the second time is its answer.
+    pub(crate) fn forgot_its_tools(&mut self) -> bool {
+        let forgot = self.has_tools()
+            && !self.asked_again
+            && self.asked.tools.iter().any(|tool| tool.called == "exec_command")
+            && self.calls.is_empty()
+            && self.text.is_empty()
+            && !self.thinking
+            && words::forgot(&self.held);
+        self.asked_again |= forgot;
+        forgot
     }
 
     /// The model is asked again: what it said is forgotten. Nobody has read any of it.
@@ -229,7 +252,7 @@ impl<'a> Telling<'a> {
                         begins.starts_with(THINKS.0).then(|| self.held.len() - begins.len()),
                     )
                 }
-                false => return std::mem::take(&mut self.held),
+                false => return self.without_calls(end),
             };
             if let Some(at) = at {
                 self.thought += if self.thinking { at as u64 } else { 0 };
@@ -246,11 +269,39 @@ impl<'a> Telling<'a> {
             }
             let begins = self.held.trim_start();
             let waits = !end && mark.starts_with(begins);
-            return if waits {
-                String::new()
-            } else {
-                std::mem::take(&mut self.held)
+            return if waits { String::new() } else { self.without_calls(end) };
+        }
+    }
+
+    /// The held text that is no call of a tool and will not become one. Of an answer that begins as
+    /// if the model had no tools, nothing is given before its end.
+    fn without_calls(&mut self, end: bool) -> String {
+        if end || !self.has_tools() {
+            return std::mem::take(&mut self.held);
+        }
+        if self.text.is_empty() && (words::too_short(&self.held) || words::forgot(&self.held)) {
+            return String::new();
+        }
+        let starts = self.text.is_empty() || self.text.ends_with('\n');
+        let to = words::may_call(&self.held, starts).unwrap_or(self.held.len());
+        self.held.drain(..to).collect()
+    }
+
+    /// The calls that the model wrote as text at the end of its answer become calls.
+    fn calls_in(&mut self, text: &mut String) {
+        if !self.has_tools() || !self.calls.is_empty() {
+            return;
+        }
+        let starts = self.text.is_empty() || self.text.ends_with('\n');
+        if let Some((from, found)) = words::calls(text, starts, &self.asked.tools) {
+            text.truncate(from);
+            let call = |(at, (name, arguments))| Call {
+                at: at as u64,
+                id: String::new(),
+                name,
+                arguments,
             };
+            self.calls = found.into_iter().enumerate().map(call).collect();
         }
     }
 
@@ -277,7 +328,8 @@ impl<'a> Telling<'a> {
 
     /// The server has said all: the answer is closed.
     pub(crate) fn end(&mut self) -> Vec<u8> {
-        let rest = self.open_text(true);
+        let mut rest = self.open_text(true);
+        self.calls_in(&mut rest);
         let mut out = self.say(&rest);
         let cut = self.finish.as_deref() == Some("length");
         let calls = std::mem::take(&mut self.calls);
@@ -320,6 +372,11 @@ impl<'a> Telling<'a> {
             )),
             (true, _) => Some(format!("[The answer ends here because it had {most} tokens. {longer}]")),
             (false, true) if no_calls => Some("[The model gave an empty answer.]".to_string()),
+            (false, false) if no_calls && self.asked_again && words::forgot(&self.text) => Some(format!(
+                "[This answer is from {}. It has tools to look into your folder and was asked twice, but it called \
+                 none. Another model may do this better.]",
+                self.model
+            )),
             _ => None,
         }
     }
@@ -512,6 +569,44 @@ mod tests {
         json!({ "choices": [{ "index": 0, "delta": { "content": text } }] })
     }
 
+    #[test]
+    fn a_call_that_came_as_text_is_called_and_not_shown() {
+        let asked = asked();
+        let pieces: Vec<Value> = [
+            "I look at ",
+            "the branches.\n\n`",
+            "``json\n{\"na",
+            "me\": \"exec_command\", ",
+        ]
+        .into_iter()
+        .chain(["\"arguments\": {\"cmd\": ", "\"git branch\"}}\n", "```"])
+        .map(says)
+        .chain([ends("stop")])
+        .collect();
+        let events = told(&asked, &pieces);
+        let shown: String = events.iter().filter_map(|event| event["delta"].as_str()).collect();
+        assert_eq!(shown.trim_end(), "I look at the branches.");
+        let items: Vec<&Value> = events
+            .iter()
+            .filter(|event| event["type"] == "response.output_item.done")
+            .map(|event| &event["item"])
+            .collect();
+        assert_eq!(items[0]["content"][0]["text"], "I look at the branches.");
+        assert_eq!(
+            (&items[1]["type"], &items[1]["name"]),
+            (&json!("function_call"), &json!("exec_command"))
+        );
+        assert_eq!(items[1]["arguments"], r#"{"cmd":"git branch"}"#);
+        assert_eq!(items.len(), 2);
+
+        // Code and JSON of an answer come as they are, all of them.
+        let text = "Here it is:\n```json\n{\"name\": \"shop\"}\n```\nand\n```rust\nfn main() {}\n```\nDone.";
+        let pieces: Vec<Value> = text.split_inclusive(' ').map(says).chain([ends("stop")]).collect();
+        let events = told(&asked, &pieces);
+        let shown: String = events.iter().filter_map(|event| event["delta"].as_str()).collect();
+        assert_eq!(shown, text);
+    }
+
     fn ends(why: &str) -> Value {
         json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": why }] })
     }
@@ -554,7 +649,9 @@ mod tests {
     fn words_arrive_as_they_are_said() {
         let usage = json!({ "choices": [], "usage": { "prompt_tokens": 900, "completion_tokens": 7,
             "prompt_tokens_details": { "cached_tokens": 800 } } });
-        let events = told(&asked(), &[says("Hel"), says("lo"), ends("stop"), usage]);
+        // So much is looked at before the first word goes out.
+        let begins = "Hel".repeat(80);
+        let events = told(&asked(), &[says(&begins), says("lo"), ends("stop"), usage]);
         let want = [
             "created",
             "output_item.added",
@@ -564,11 +661,12 @@ mod tests {
             "completed",
         ];
         assert_eq!(kinds(&events), want);
-        assert_eq!(text_of(&events), "Hello");
+        let whole = format!("{begins}lo");
+        assert_eq!(text_of(&events), whole);
         let item = items(&events)[0];
         assert_eq!(
             (&item["role"], &item["content"][0]["text"]),
-            (&json!("assistant"), &json!("Hello"))
+            (&json!("assistant"), &json!(whole))
         );
         assert_eq!(item["id"], events[1]["item"]["id"]);
         let usage = &events[5]["response"]["usage"];

@@ -400,6 +400,9 @@ pub(crate) struct Told {
     /// and not written when it was told of none.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub service: String,
+    /// What the thread was last told of the branch; empty and not written before that.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub branch: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -801,6 +804,7 @@ mod tests {
             work_plan: "h5".into(),
             no_code: false,
             work_tasks: String::new(),
+            branch: String::new(),
             service: String::new(),
         };
         let thread = Thread {

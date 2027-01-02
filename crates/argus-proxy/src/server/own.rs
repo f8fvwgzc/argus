@@ -202,6 +202,13 @@ impl argus_agent::Bench for Tools<'_> {
         self.listed.clone()
     }
 
+    fn narrow(&self, bytes: usize) {
+        // The one at another member's computer has its own limit. What is too long is cut here.
+        if let At::Here(places) = &self.at {
+            places.iter().for_each(|place| place.hands.narrow(bytes));
+        }
+    }
+
     fn call(&self, tool: &str, args: &Value, stop: &AtomicBool) -> Result<String, String> {
         match (tool, &self.at) {
             (ASK_GRAPH, _) => self.graph(args.clone()),

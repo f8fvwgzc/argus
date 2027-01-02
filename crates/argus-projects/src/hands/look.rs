@@ -2,7 +2,7 @@
 
 use super::paths::{is_same_text, lines_with, path, shown, Names};
 use super::repository::{Kind, LIMIT};
-use super::text::{below, count, lines_of, number, room, Known, ANSWER, MARK, MAX_READ};
+use super::text::{below, count, lines_of, number, room, Known, MARK, MAX_READ};
 use super::tools::Args;
 use super::{Hands, Mask};
 use crate::commit::{holds_key, looks_secret};
@@ -201,7 +201,7 @@ impl Hands {
         let (mut told, mut used) = (0, room(&out));
         for line in lines.iter().take(limit) {
             used += room(line) + 2;
-            if used > ANSWER {
+            if used > self.answer() {
                 break;
             }
             out += line;
@@ -237,7 +237,7 @@ impl Hands {
             let shown = part(line, 0, LINE);
             let row = format!("{}\t{shown}\n", to + 1);
             used += room(&row);
-            if used > ANSWER {
+            if used > self.answer() {
                 break;
             }
             to += 1;
@@ -353,7 +353,7 @@ impl Hands {
                         String::new()
                     };
                     used += room(&title) + room(&row);
-                    if hits == limit || used > ANSWER {
+                    if hits == limit || used > self.answer() {
                         more = true;
                         break 'all;
                     }

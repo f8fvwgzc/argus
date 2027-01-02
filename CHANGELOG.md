@@ -1,5 +1,35 @@
 # Changelog
 
+## v0.10.9 (2027-01-02)
+
+**New: an open-weight model works with Argus's own agent, without Codex and without a key**
+
+- On an issue and in a workspace, a model on your own computer is now worked with by Argus's own small agent. Before, the
+  Board gave it to the Codex program. Codex's tools and the outputs it collects filled a small window, and it ended with
+  "Codex ran out of room in the model's context window".
+- It answers, plans, changes files, runs tests and reviews code. Codex need not be installed.
+- In the model menu these models stand under **Argus agent**. An issue for which you chose such a model before, or whose
+  Codex is set to one, goes this way by itself.
+- The agent keeps to the window of the model: long outputs are cut to a part of it, and older ones are left out in time.
+- **Who wants Codex keeps it:** `codex -m local/<name>` in the terminal and the page Chat work as before.
+- The card under the plan of an issue is now called **What the agent gets**, because it is not always Codex.
+
+**Fixed: a small model only talked instead of working**
+
+- A model that writes the call of a tool as text, as small ones often do: Argus now runs that call.
+- A model that says "as a language model I cannot …" although it has tools is told so, and asked once more.
+- A run that changes files and in which such a model used no tool is shown as failed, with the reason. Before, its task
+  was marked as done.
+- A question on an issue knows the branch now: its name, what is committed, what is not, and whether it is pushed.
+- The issue names the model that answers, also when Codex's own setting chose it.
+- A code review with a small window had no tool to report a finding and none to end, so it always failed. Now it has both,
+  and it reads files and diffs in pages that fit.
+
+**Tested**: 2,674 tests of the engine and 1,064 of the app. The Board ran with a stand-in for a small model with a
+window of 12,288 tokens, no Codex and no key: a question, a plan, a code review and two works, one of them with more
+reading than fits. Codex 0.180.0 was tried with the same stand-in. Not tried: a real open-weight model with Argus's
+own agent. Models that fit on a laptop stay weak at coding.
+
 ## v0.10.8 (2027-01-02)
 
 **New: a registry of your skills**

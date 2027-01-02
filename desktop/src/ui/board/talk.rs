@@ -50,7 +50,7 @@ fn opening(issue: &Issue) -> String {
     let running = issue.is_running();
     let work = issue.run.mode.as_deref().filter(|_| running).unwrap_or("discuss");
     let who = match &issue.run.pick {
-        Some(pick) if running => provider_name(&pick.provider),
+        Some(pick) if running => provider_name(pick.group()),
         _ => &issue.routes.of(work).provider,
     };
     match (running, who) {

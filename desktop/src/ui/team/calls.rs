@@ -24,7 +24,7 @@ use crate::ui::projects::data::{get, post, post_long};
 /// The programs that can run an agent of a workspace, with their models.
 pub fn programs(client: &Client) -> Result<Vec<Provider>, ApiError> {
     let all: ProvidersResponse = get(client, providers_path())?;
-    Ok(all.providers)
+    Ok(all.with_here().providers)
 }
 
 /// `GET team`: the link of this computer, its workspaces, who asks to join, where it asks.

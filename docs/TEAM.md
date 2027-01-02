@@ -626,7 +626,7 @@ run. The page **People** has a card **My agent**: what it does now, the posts th
 last three runs with their time and with what one of them left undone.
 
 **Which model.** The one you choose there, or the one of Settings → AI providers: Codex, Claude Code, or a model of the
-OpenAI or the Anthropic API with your key. With a key [Argus's own agent](DESKTOP.md#arguss-own-agent) does the work. Without
+OpenAI or the Anthropic API with your key, or a model on your own computer. With a key [Argus's own agent](DESKTOP.md#arguss-own-agent) does the work. Without
 a choice of yours Codex or Claude Code is taken where one of them is ready. The program that you chose last on this computer is kept: it is chosen already in
 the next workspace that you make or join, also after you left another one. What your agent may do is asked anew in
 each workspace.

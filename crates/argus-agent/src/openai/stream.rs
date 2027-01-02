@@ -55,9 +55,12 @@ fn wait_in_words(message: &str) -> Option<Duration> {
 /// One request. Errors are without the key.
 pub(crate) fn one_attempt(agent: &outbound::Client, provider: &Api, body: &str, send: &Sender<Message>) -> Attempt {
     let url = format!("{}/responses", provider.base_url);
-    let sent = agent
-        .to(&url)
-        .post(&url)
+    let mut ask = agent.to(&url).post(&url);
+    if provider.window.is_some() {
+        // This daemon adds nothing to what its own agent says.
+        ask = ask.header("X-Argus-Agent", "1");
+    }
+    let sent = ask
         .header("Authorization", provider.key.bearer())
         .header("Content-Type", "application/json")
         .header("Accept", "text/event-stream")
@@ -303,6 +306,7 @@ mod tests {
         let provider = Api {
             base_url: format!("http://{}", nobody.local_addr().unwrap()),
             key: Secret::parse("sk-test-0123456789").unwrap(),
+            window: None,
         };
         drop(nobody);
         let (send, _receive) = mpsc::channel();

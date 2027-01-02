@@ -174,6 +174,7 @@ impl ProviderData {
         }
         match answer {
             Ok(Fetch::Changed(all, hash)) => {
+                let all = Arc::new(Arc::unwrap_or_clone(all).with_here());
                 (self.all, self.hash, self.error) = (Some(all), hash, None);
                 cx.notify();
             }
@@ -217,7 +218,7 @@ impl ProviderData {
                 match answer {
                     Ok(all) => {
                         if this.sending == 0 {
-                            this.all = Some(Arc::new(all));
+                            this.all = Some(Arc::new(all.with_here()));
                         }
                         done(this, cx);
                     }

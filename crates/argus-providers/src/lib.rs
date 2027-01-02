@@ -9,6 +9,7 @@
 //! | `route` | who does the work, and why: a pure function |
 //! | `cli`, `catalog` | asking the CLIs and the APIs: version, sign-in, models |
 //! | `api` | the HTTP calls |
+//! | `near` | the models of this computer, which Argus's own agent asks |
 //! | `outbound` | the client of every call that leaves this computer: certificates and proxy |
 //! | `talk` | what a talk over an API is asked with and gives |
 //!
@@ -20,6 +21,7 @@ mod catalog;
 mod cli;
 mod file;
 mod model;
+mod near;
 pub mod outbound;
 mod route;
 mod secrets;
@@ -28,6 +30,7 @@ mod talk;
 pub use catalog::{anthropic_client, anthropic_error, http_error, read_text, unreachable};
 pub use cli::sign_in_command;
 pub use model::{Model, ProviderId, Rule, Use, Work};
+pub use near::{Near, Nearby, LOCAL};
 pub use route::{Ask, Route};
 pub use secrets::{write_private, Secret};
 pub use talk::{Answer, ApiAsk, Heard, NoAnswer, Tokens, WorkAsk, WorkEnd, Worked};
@@ -40,7 +43,7 @@ use model::State;
 use secrets::Keys;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How long what a look found holds.
@@ -65,6 +68,8 @@ pub struct Api {
     /// Without a trailing `/`.
     pub base_url: String,
     pub key: Secret,
+    /// Tokens that a request can have, of a model of this computer. Nobody is paid for it.
+    pub window: Option<u64>,
 }
 
 /// Where a key came from, as the API names it.
@@ -154,6 +159,7 @@ pub struct Providers {
     looks: Arc<Mutex<HashMap<ProviderId, Look>>>,
     /// Each with a lock of its own, held while the list is asked for.
     lists: Mutex<HashMap<ProviderId, Arc<Mutex<Option<List>>>>>,
+    near: OnceLock<Box<dyn Nearby>>,
 }
 
 /// A poisoned lock only means another thread panicked; the data is still whole.
@@ -186,6 +192,7 @@ impl Providers {
             kept: Mutex::new(Kept { saved, damage, keys }),
             looks: Arc::default(),
             lists: Mutex::default(),
+            near: OnceLock::new(),
         }
     }
 
@@ -193,13 +200,70 @@ impl Providers {
     /// nobody else knows where Codex is.
     pub fn route(&self, ask: &Ask) -> Route {
         // A copy, as `ask.name` is the caller's code: no lock is held for it.
-        let kept = lock(&self.kept).clone();
+        let mut kept = lock(&self.kept).clone();
+        kept.saved.near = self.near();
         route::route(ask, &kept.saved, &|id| self.standing(&kept, id).state)
+    }
+
+    /// [`Providers::route`] for work that Codex as it is set up may do: where the model of Codex's
+    /// settings, `set`, is one of this computer, Argus's own agent does the work with it.
+    pub fn route_past_codex(&self, ask: &Ask, set: impl FnOnce() -> Option<String>) -> Route {
+        let mut kept = lock(&self.kept).clone();
+        kept.saved.near = self.near();
+        let near = &kept.saved.near;
+        let set = (!near.is_empty()).then(set).flatten();
+        let set = set.filter(|set| near.iter().any(|near| near.model.id == *set));
+        let mut own = ask.own.cloned();
+        if let Some(set) = set {
+            let saved = &mut kept.saved;
+            let rules = saved.rules.iter_mut().map(|rule| &mut rule.pick);
+            let picks = rules.chain(&mut saved.default).chain(&mut own);
+            for pick in picks.filter(|pick| pick.provider == ProviderId::Codex && pick.model.is_empty()) {
+                pick.model.clone_from(&set);
+            }
+        }
+        let ask = Ask {
+            own: own.as_ref(),
+            ..*ask
+        };
+        route::route(&ask, &kept.saved, &|id| self.standing(&kept, id).state)
     }
 
     /// The provider's name and the choice in words: `Codex`, `GPT-6-Luna · high`.
     pub fn describe(&self, pick: &Use) -> (&'static str, String) {
-        (pick.provider.name(), route::label(&lock(&self.kept).saved, pick))
+        let mut saved = lock(&self.kept).saved.clone();
+        if pick.is_local() {
+            saved.near = self.near();
+        }
+        (pick.who(), route::label(&saved, pick))
+    }
+
+    /// Say who knows of the models of this computer. Once: a second call does nothing.
+    pub fn set_nearby(&self, nearby: impl Nearby + 'static) {
+        let _ = self.near.set(Box::new(nearby));
+    }
+
+    /// The models of this computer.
+    pub fn near(&self) -> Vec<Near> {
+        self.near.get().map(|near| near.models()).unwrap_or_default()
+    }
+
+    /// Where to ask for the model of `pick`.
+    pub fn api_for(&self, pick: &Use) -> Result<Api> {
+        if !pick.is_local() {
+            return self.api(pick.provider);
+        }
+        let near = self.near().into_iter().find(|near| near.model.id == pick.model);
+        let near =
+            near.ok_or_else(|| anyhow!("The model is not set up on this computer any longer. Choose another."))?;
+        let address = self.near.get().and_then(|near| near.address());
+        let address = address.ok_or_else(|| anyhow!("Argus is still starting. Try again."))?;
+        Ok(Api {
+            base_url: format!("{address}/v1"),
+            // Nobody asks for one here.
+            key: Secret::parse("argus-own-agent")?,
+            window: Some(near.window),
+        })
     }
 
     /// The CLI of `id` to run.
@@ -246,6 +310,7 @@ impl Providers {
         Ok(Api {
             base_url: kept.saved.base_url(id).to_string(),
             key: self.needed_key(kept, id)?,
+            window: None,
         })
     }
 

@@ -3,7 +3,7 @@
 use super::{Answer, Args, Bench};
 use crate::git::{clean_path, Change, DiffLine, Entry};
 use crate::review::Mark;
-use crate::text::{one_line, page, plural, PAGE_BYTES};
+use crate::text::{one_line, page, plural};
 use anyhow::{bail, Result};
 use std::collections::BTreeMap;
 
@@ -116,7 +116,7 @@ pub(crate) fn changes_text(bench: &Bench, from: usize) -> Result<(String, String
             if number < from {
                 continue;
             }
-            if text.len() > PAGE_BYTES {
+            if text.len() > bench.page {
                 let note = format!(
                     "{} of {total} files shown; call list_changes with from_file {number} for the rest.",
                     number - from
@@ -172,7 +172,7 @@ pub(super) fn read_diff(bench: &Bench, args: &Args) -> Result<Answer> {
             notes.push(format!("{path} is not a changed file; read_file shows it."));
             continue;
         };
-        let room = PAGE_BYTES.saturating_sub(body.len());
+        let room = bench.page.saturating_sub(body.len());
         if room < 400 {
             notes.push(format!("No room was left for {path}; ask for it again."));
             continue;
@@ -251,7 +251,7 @@ pub(super) fn read_file(bench: &Bench, args: &Args) -> Result<Answer> {
     if to < from && !lines.is_empty() {
         bail!("`end_line` is before `start_line`");
     }
-    let shown = page(&lines[..to], from, PAGE_BYTES);
+    let shown = page(&lines[..to], from, bench.page);
     let mut note = if lines.is_empty() {
         "The file is empty.".to_string()
     } else {
@@ -296,7 +296,7 @@ pub(super) fn search_code(bench: &Bench, args: &Args) -> Result<Answer> {
         let text = format!("No line of the {side} version matches.");
         return Ok(Answer::plain(text).marked(Mark::Looked));
     }
-    let shown = page(&found, 1, PAGE_BYTES / 2);
+    let shown = page(&found, 1, bench.page / 2);
     let mut note = format!("{} in the {side} version.", plural(found.len(), "matching line"));
     if shown.last < shown.total {
         note.push_str(&format!(
@@ -345,7 +345,7 @@ pub(super) fn history(bench: &Bench, args: &Args) -> Result<Answer> {
         0 => "",
         _ => "Uncommitted changes have no history; the line numbers are those of the last commit.",
     };
-    let page = page(&body.lines().collect::<Vec<_>>(), 1, PAGE_BYTES);
+    let page = page(&body.lines().collect::<Vec<_>>(), 1, bench.page);
     Ok(bench
         .data(&format!("history of {path}"), &page.text, note)
         .marked(Mark::Looked))

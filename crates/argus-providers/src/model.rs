@@ -135,14 +135,14 @@ impl Use {
 
     /// Refuse what cannot be, of any provider or for `work`.
     pub(crate) fn check(&self, work: Option<Work>) -> Result<()> {
-        let name = self.provider.name();
+        let name = self.who();
         if !self.model.is_empty() {
             check_model(&self.model)?;
         } else if !self.provider.is_cli() {
             bail!("choose a model of {name}");
         }
         check_effort(&self.effort)?;
-        match work.filter(|w| !self.provider.can().contains(w)) {
+        match work.filter(|w| !self.by().can().contains(w)) {
             Some(work) => bail!("{name} cannot {}", work.goal()),
             None => Ok(()),
         }

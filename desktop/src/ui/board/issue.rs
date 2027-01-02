@@ -1,7 +1,7 @@
 //! The page of one issue. It has three phases:
 //!
 //! - **Before the plan is approved** (no folder of its own, no queue): one reading column with
-//!   the title, the text, the card "Plan" and the card "What Codex gets" (contexts, service,
+//!   the title, the text, the card "Plan" and the card "What the agent gets" (contexts, service,
 //!   branch, folder). No conversation and no message box: the page is the plan. The card "Plan"
 //!   lists the tasks with a box each that says whether the task goes with the run, and one box
 //!   for all; a click on a task opens it in the sheet at the right (`task_sheet.rs`), where it is
@@ -9,7 +9,7 @@
 //!   plan, a slim line in the card says so and stops it; a run that failed says why. The bar at
 //!   the foot (`conversation.rs`) makes the plan and approves it.
 //! - **The approval**: a click on "Approve and start" turns the page into the conversation at
-//!   once, before the engine has answered. The card "Plan" and the card "What Codex gets" go up
+//!   once, before the engine has answered. The card "Plan" and the card "What the agent gets" go up
 //!   into a chip in the header as one box that gets smaller and fades (`ui/motion.rs`), once;
 //!   when it has arrived the message box comes up from the bottom edge. This plays only for a
 //!   start that was made with a click in this window: an issue that is opened in its work, and
@@ -1026,7 +1026,7 @@ impl IssueView {
             .child(div().flex_1().min_w_0().child(value))
     }
 
-    /// The card "What Codex gets": the contexts, the service, and where the work will be.
+    /// The card "What the agent gets": the contexts, the service, and where the work will be.
     fn gets_card(&self, issue: &Issue, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let left = |button: AnyElement| h_flex().child(button).into_any_element();
         let of_worktree = self.worktree_branch(issue, cx);
@@ -1045,12 +1045,12 @@ impl IssueView {
                 .border_t_1()
                 .border_color(p.hairline)
         });
-        Self::card(None, "What Codex gets", Vec::new(), p)
+        Self::card(None, "What the agent gets", Vec::new(), p)
             .children(rows)
             .into_any_element()
     }
 
-    /// The card "Plan" and the card "What Codex gets" under each other: what goes up into the
+    /// The card "Plan" and the card "What the agent gets" under each other: what goes up into the
     /// head when the plan is approved.
     fn plan_cards(&self, issue: &Issue, p: &Palette, cx: &mut Context<Self>) -> gpui::Div {
         v_flex()
@@ -1061,7 +1061,7 @@ impl IssueView {
     }
 
     /// The page of an issue before its plan is approved: title, text, the card "Plan" and the
-    /// card "What Codex gets". Title and text are edited in place.
+    /// card "What the agent gets". Title and text are edited in place.
     fn planning_head(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = theme::palette(cx);
         let Some(issue) = self.issue(cx).cloned() else {

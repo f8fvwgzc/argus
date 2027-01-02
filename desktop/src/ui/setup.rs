@@ -387,7 +387,7 @@ impl SetupView {
                 let answer = cx
                     .background_spawn(async move { client.get::<ProvidersResponse>(providers_path()) })
                     .await;
-                let found = answer.map(|a| a.providers).unwrap_or_default();
+                let found = answer.map(|a| a.with_here().providers).unwrap_or_default();
                 let settled = !found.is_empty() && found.iter().all(|p| p.state != "checking");
                 let shown = this.update(cx, |this, cx| {
                     this.providers = (!found.is_empty()).then_some(found);

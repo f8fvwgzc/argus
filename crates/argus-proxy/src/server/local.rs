@@ -40,6 +40,22 @@ impl Client for Reader {
     }
 }
 
+/// The models of this computer for Argus's own agent, which asks them at this daemon.
+pub(super) struct Near(pub Weak<Daemon>);
+
+impl argus_providers::Nearby for Near {
+    fn models(&self) -> Vec<argus_providers::Near> {
+        self.0
+            .upgrade()
+            .map(|daemon| daemon.local_models.near())
+            .unwrap_or_default()
+    }
+
+    fn address(&self) -> Option<String> {
+        self.0.upgrade()?.address()
+    }
+}
+
 impl Daemon {
     /// Answers `request`, whose body is `plain`, with the model `slug` of this computer.
     pub(super) fn answer_here(self: &Arc<Self>, request: Request, slug: &str, plain: &[u8], thread: Option<&str>) {
@@ -63,8 +79,15 @@ impl Daemon {
         if !path.trim_end_matches('/').ends_with("/responses") {
             return refuse(request, 400, "a model of this computer cannot do this");
         }
-        self.expect_graph_calls(plain, thread);
-        let named = self.with_skills(plain, thread);
+        // Argus's own agent has the tools and the skills of its turn already.
+        let is_own = request
+            .headers()
+            .iter()
+            .any(|header| header.field.equiv("X-Argus-Agent"));
+        if !is_own {
+            self.expect_graph_calls(plain, thread);
+        }
+        let named = (!is_own).then(|| self.with_skills(plain, thread)).flatten();
         let plain = named.as_deref().unwrap_or(plain);
         let mut reader = Reader {
             writer: request.into_writer(),

@@ -205,5 +205,38 @@
     "effort": "medium"
    }
   }
- ]
+ ],
+ "here": {
+  "id": "local",
+  "name": "Argus agent",
+  "kind": "local",
+  "can": [
+   "discuss",
+   "plan",
+   "work",
+   "review"
+  ],
+  "enabled": true,
+  "state": "ready",
+  "detail": "Argus's own agent works with them, without Codex",
+  "models": [
+   {
+    "id": "local/qwen3-4b",
+    "name": "Qwen3 4B",
+    "effort": "medium",
+    "efforts": [
+     "low",
+     "medium"
+    ]
+   },
+   {
+    "id": "local/gemma3",
+    "name": "ai/gemma3",
+    "effort": "medium",
+    "efforts": [
+     "medium"
+    ]
+   }
+  ]
+ }
 }

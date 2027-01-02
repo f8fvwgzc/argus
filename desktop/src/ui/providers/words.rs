@@ -66,7 +66,7 @@ pub fn line(provider: &Provider) -> String {
 /// The model of a choice: its name, its id when it is not one of the configured ones, or the
 /// CLI's own setting. Two providers can have a model of one name: then the provider is named too.
 pub fn model(providers: &[Provider], pick: &Use) -> String {
-    let who = provider_name(&pick.provider);
+    let who = provider_name(pick.group());
     if pick.model.is_empty() {
         return format!("{who}'s own setting");
     }
@@ -76,11 +76,11 @@ pub fn model(providers: &[Provider], pick: &Use) -> String {
             .find(|m| m.id == pick.model)
             .map(|m| m.label().to_string())
     };
-    let own = providers.iter().find(|p| p.id == pick.provider).and_then(known);
+    let own = providers.iter().find(|p| p.id == pick.group()).and_then(known);
     let name = own.unwrap_or_else(|| pick.model.clone());
     let twice = providers
         .iter()
-        .filter(|p| p.id != pick.provider)
+        .filter(|p| p.id != pick.group())
         .any(|p| p.models.iter().any(|m| m.label() == name));
     if twice { format!("{name} ({who})") } else { name }
 }

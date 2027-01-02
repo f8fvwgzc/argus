@@ -11,6 +11,7 @@ use crate::llm::{Client, Event, Failure, Reply, Unanswered};
 use crate::openai::input::cut_outputs;
 use crate::process::Cancel;
 use crate::review::ItemKind;
+use crate::room::Room;
 use crate::runtime::Halt;
 use crate::text::cut;
 use crate::Host;
@@ -26,14 +27,15 @@ const LAST_REQUESTS: u32 = 8;
 const LAST_TIME: Duration = Duration::from_secs(150);
 /// Calls that only read and run at the same time.
 const AT_ONCE: usize = 6;
-/// Input tokens of a request from which on older outputs are left out, all in one go: each
-/// time the provider reads the conversation anew.
-const LONG: u64 = 120_000;
-/// Bytes of the newest outputs that stay then. With less than twice as much the request is long
-/// for another reason, and the next one would have to be read anew as well.
-const STAYS: usize = 60_000;
-/// Characters of one output, and of an error. The tools have smaller limits of their own.
-const OUTPUT: usize = 60_000;
+/// From 120,000 tokens on older outputs are left out. With less than twice what stays in them the
+/// request is long for another reason, and the next one would have to be read anew as well. The
+/// tools have smaller limits of their own for one output.
+const USUAL: Room = Room {
+    long: 120_000,
+    stays: 60_000,
+    output: 60_000,
+};
+/// Characters of an error.
 const ERROR: usize = 4_000;
 /// A text that is being written is told again after so long.
 const TELL: Duration = Duration::from_millis(150);
@@ -137,7 +139,7 @@ impl Turn<'_> {
             if !reply.calls.is_empty() {
                 let outputs = self.answer(&reply.calls);
                 self.kept.push(self.host, self.kept.form.outputs(&outputs));
-                if self.kept.stored.size > LONG && self.outputs(seen) >= 2 * STAYS {
+                if self.kept.stored.size > self.room().long && self.outputs(seen) >= 2 * self.room().stays {
                     self.leave_out(seen);
                 }
                 continue;
@@ -162,6 +164,22 @@ impl Turn<'_> {
             self.say(EMPTY);
         }
         Err(Halt::Limit(format!("It had no answer after {REQUESTS} requests.")))
+    }
+
+    /// An output as the model gets it.
+    fn in_room(&self, text: &str) -> String {
+        let most = self.room().output;
+        let more = text.chars().count().saturating_sub(most);
+        let shorter = cut(text, most);
+        if more == 0 || self.provider.window.is_none() {
+            return shorter;
+        }
+        // It would take the first part for all of it.
+        format!("{shorter}\n[Argus] {more} characters more are left out. Ask for a smaller part: other lines, or a narrower search.")
+    }
+
+    pub(super) fn room(&self) -> Room {
+        Room::of(self.provider.window, USUAL)
     }
 
     fn say(&mut self, text: &str) {
@@ -243,10 +261,11 @@ impl Turn<'_> {
     /// Leave older outputs out of the first `seen` items. False when there is nothing to leave
     /// out any more.
     fn leave_out(&mut self, seen: usize) -> bool {
+        let stays = self.room().stays;
         let changed = match self.kept.form {
             Form::Responses => {
                 let items = &mut self.kept.items;
-                let changed = cut_outputs(items, seen, STAYS) || cut_outputs(items, seen, 0);
+                let changed = cut_outputs(items, seen, stays) || cut_outputs(items, seen, 0);
                 if changed {
                     self.kept.store_all(self.host);
                 }
@@ -254,7 +273,7 @@ impl Turn<'_> {
             }
             Form::Messages => {
                 let read = &self.kept.items[..seen];
-                let more = [STAYS, 0].map(|keep| clearable(read, keep));
+                let more = [stays, 0].map(|keep| clearable(read, keep));
                 let more = more.into_iter().find(|count| *count > self.kept.stored.cleared);
                 self.kept.stored.cleared = more.unwrap_or(self.kept.stored.cleared);
                 more.is_some()
@@ -320,7 +339,7 @@ impl Turn<'_> {
         let mut outputs = Vec::with_capacity(calls.len());
         for ((call, (id, name, args)), (result, took)) in calls.iter().zip(steps).zip(results) {
             let (text, ok) = match result {
-                Ok(text) => (cut(&text, OUTPUT), self.bench.went_well(&call.name, &text)),
+                Ok(text) => (self.in_room(&text), self.bench.went_well(&call.name, &text)),
                 Err(why) => (format!("Error: {}", cut(&why, ERROR)), false),
             };
             let text = match &call.args {

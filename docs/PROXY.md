@@ -834,6 +834,10 @@ A request whose `model` begins with `local/` is for an open-weight model on this
 server here with OpenAI's older chat completions, and writes the answer as the Responses API does. Codex 0.180.0 cannot use
 such a server directly: it refuses `wire_api = "chat"`. Argus is no model server itself.
 
+Two ask for them: **Argus's own agent**, which does the work on issues and in workspaces with such a model, and Codex, for who
+wants it. The agent asks at the same address with the header `X-Argus-Agent: 1`: then no skill is named and no graph call is
+awaited, as its turn has both.
+
 **Nothing of it goes to the provider.** That holds for every path, and for a model that was removed meanwhile, whose
 request gets an error with what to do. Only programs of this computer may ask, with the checks of
 [the page's API](#the-pages-api). The address of a model server is taken only when it is one of this computer
@@ -865,7 +869,10 @@ The lists in Argus's chats and on its Board have a new model at once.
 
 **What comes back** goes to Codex piece by piece: text, thinking, and each call of a tool once it is whole. A call of a tool
 that does not exist, or with broken arguments, goes to Codex too, and Codex answers the model with the error. A patch
-gets its first and last line where the model left them away. While the model is silent Argus sends something every 15
+gets its first and last line where the model left them away. A call that the model wrote as text, in `<tool_call>` or as a
+block of JSON with the name of a tool that it has, becomes a real call, and that text is not shown. An answer that begins
+with "as a language model" or the like, although there are tools, is not passed on: the model is asked once more, with a
+note behind your words that the tools are its own. While the model is silent Argus sends something every 15
 seconds, or Codex would give up; after 15 minutes without a word of the server Argus gives up.
 
 **What Argus leaves alone.** Such a request is not rewritten by the rules of this document, has no pack and no template,

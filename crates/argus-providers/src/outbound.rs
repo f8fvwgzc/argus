@@ -243,6 +243,7 @@ mod tests {
 
     fn api() -> crate::Api {
         crate::Api {
+            window: None,
             base_url: "https://api.example.com".to_string(),
             key: crate::Secret::parse("sk-test-000000000000").unwrap(),
         }

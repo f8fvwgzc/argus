@@ -3,7 +3,7 @@
 //! are candidates for the reviewer to judge, and the text says so.
 
 use crate::git::{Change, Repo};
-use crate::text::{one_line, PAGE_BYTES};
+use crate::text::one_line;
 use crate::tools::Bench;
 use crate::HostRef;
 use anyhow::Result;
@@ -49,7 +49,6 @@ const MOST_FILES: usize = 300;
 const MOST_BYTES: usize = 8 * 1024 * 1024;
 /// New functions and tables that are listed, the closest first.
 const MOST_LISTED: usize = 30;
-const LIST_BYTES: usize = PAGE_BYTES / 2;
 
 /// What stands before the list.
 pub(crate) const ABOUT: &str = "candidates: new functions and tables, each with the closest ones there were";
@@ -79,7 +78,7 @@ pub(crate) fn candidates(bench: &Bench) -> String {
         text.clone()
     };
     let (found, more) = there(found, text_of);
-    listed(found, more)
+    listed(found, more, bench.page / 2)
 }
 
 fn changed_files(bench: &Bench) -> Result<Vec<ChangedFile>> {
@@ -172,7 +171,8 @@ fn there(mut found: Vec<Nearby>, text_of: impl Fn(&str) -> Option<String>) -> (V
     (there, all - looked_at)
 }
 
-fn listed(mut found: Vec<(Nearby, Vec<Standing>)>, more: usize) -> String {
+/// The list in at most `room` bytes.
+fn listed(mut found: Vec<(Nearby, Vec<Standing>)>, more: usize, room: usize) -> String {
     let closest = |near: &[Standing]| near.iter().map(|s| s.old.likeness).fold(0.0, f64::max);
     found.sort_by(|(a, x), (b, y)| {
         let by_place = || (&a.file, a.line).cmp(&(&b.file, b.line));
@@ -192,7 +192,7 @@ fn listed(mut found: Vec<(Nearby, Vec<Standing>)>, more: usize) -> String {
             let (name, why) = (one_line(&s.old.name, 120), one_line(&s.old.why, 300));
             entry.push_str(&format!("  candidate: {name} at {}:{} ({why})\n", s.old.file, s.line));
         }
-        if text.len() + entry.len() > LIST_BYTES {
+        if text.len() + entry.len() > room {
             break;
         }
         text.push_str(&entry);
@@ -207,6 +207,7 @@ fn listed(mut found: Vec<(Nearby, Vec<Standing>)>, more: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text::PAGE_BYTES;
 
     fn new(name: &str, likeness: f64) -> Nearby {
         Nearby {
@@ -231,19 +232,19 @@ mod tests {
             (file == "shop/old.py").then(|| version.to_string())
         });
         assert_eq!(
-            listed(found.0, found.1),
+            listed(found.0, found.1, PAGE_BYTES / 2),
             "new function b at shop/new.py:7\n  candidate: old_b at shop/old.py:6 (wording 0.50)\n\
              new function a at shop/new.py:7\n  candidate: old_a at shop/old.py:3 (wording 0.50)\n"
         );
         let (none, more) = there(vec![new("a", 0.4)], |_| None);
-        assert_eq!(listed(none, more), "");
+        assert_eq!(listed(none, more, PAGE_BYTES / 2), "");
     }
 
     #[test]
     fn a_long_list_says_how_many_are_missing() {
         let many: Vec<Nearby> = (0..40).map(|_| new("a", 0.4)).collect();
         let (found, more) = there(many, |_| Some("def old_a():\n    pass\n".to_string()));
-        let text = listed(found, more);
+        let text = listed(found, more, PAGE_BYTES / 2);
         assert_eq!(text.matches("candidate:").count(), MOST_LISTED);
         assert!(text.ends_with("(10 more are left out)\n"), "{text}");
     }

@@ -10,16 +10,19 @@ wire! {
         pub providers: Vec<Provider>,
         pub default: Option<Use>,
         pub rules: Vec<Rule>,
+        /// The models of this computer, which Argus's own agent works with; `None` without any, and
+        /// from an engine before 0.10.9. [`ProvidersResponse::with_here`] puts it into `providers`.
+        pub here: Option<Provider>,
         /// Only when the stored settings or keys could not be read: what holds now, in sentences.
         pub settings_error: Option<String>,
     }
 
     /// One connection.
     pub struct Provider {
-        /// `"codex" | "claude" | "openai" | "anthropic"`.
+        /// `"codex" | "claude" | "openai" | "anthropic"`, and [`HERE`].
         pub id: String,
         pub name: String,
-        /// `"cli" | "api"`.
+        /// `"cli" | "api" | "local"`.
         pub kind: String,
         /// Kinds of work: `"discuss" | "plan" | "work" | "review"`.
         pub can: Vec<String>,
@@ -83,7 +86,52 @@ wire! {
     }
 }
 
+/// The id of the models of this computer among the providers.
+pub const HERE: &str = "local";
+/// How their names begin. In a choice they stand as models of Codex.
+const LOCAL: &str = "local/";
+
+impl ProvidersResponse {
+    /// With the models of this computer as a provider, before the others: whoever set them up
+    /// looks for them.
+    pub fn with_here(mut self) -> Self {
+        if let Some(here) = self.here.take() {
+            for provider in &mut self.providers {
+                provider.models.retain(|model| !model.id.starts_with(LOCAL));
+            }
+            self.providers.insert(0, here);
+        }
+        self
+    }
+}
+
+impl Use {
+    /// The provider under which the model stands in a menu.
+    pub fn group(&self) -> &str {
+        if self.model.starts_with(LOCAL) {
+            HERE
+        } else {
+            &self.provider
+        }
+    }
+}
+
 impl Provider {
+    /// A choice of the model `id`.
+    pub fn choice(&self, id: &str, effort: &str) -> Use {
+        let provider = if self.is_here() { "codex" } else { &self.id };
+        Use {
+            provider: provider.into(),
+            model: id.into(),
+            effort: effort.into(),
+        }
+    }
+
+    /// The models of this computer.
+    pub fn is_here(&self) -> bool {
+        self.id == HERE
+    }
+
     /// A program of the user's, not an API.
     pub fn is_cli(&self) -> bool {
         self.kind == "cli"
@@ -108,6 +156,7 @@ pub fn provider_name(id: &str) -> &str {
         "claude" => "Claude",
         "openai" => "OpenAI API",
         "anthropic" => "Anthropic API",
+        HERE => "Argus agent",
         other => other,
     }
 }

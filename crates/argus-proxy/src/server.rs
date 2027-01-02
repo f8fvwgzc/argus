@@ -2519,6 +2519,7 @@ impl Daemon {
             started: Instant::now(),
             started_unix: unix_now(),
         });
+        daemon.providers.set_nearby(local::Near(daemon.me.clone()));
         // A folder that went away, or one Argus no longer indexes (a folder
         // Codex keeps for itself), is dropped from the list, not an error.
         let mut left_out = false;

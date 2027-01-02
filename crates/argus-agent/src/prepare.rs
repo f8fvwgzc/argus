@@ -9,7 +9,7 @@ use crate::prompt::{first_message, First};
 use crate::review::{Scope, Stage, Target};
 use crate::runtime::Run;
 use crate::tools::{best_root, pull_text, Bench};
-use crate::{repeats, scope, Host, ProjectInfo};
+use crate::{repeats, room, scope, Host, ProjectInfo};
 use anyhow::{anyhow, bail, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -49,6 +49,7 @@ fn bench<'a>(run: &Run<'a>, scope: Scope, target: &Target, fence: String) -> Res
             _ => None,
         },
         fence,
+        page: room::page(run.provider.window),
         asked_by_user: false,
         cancel: run.cancel.clone(),
     })

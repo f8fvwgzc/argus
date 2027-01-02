@@ -1,7 +1,7 @@
 //! The HTTP calls (desktop/DESIGN.md section 10). No answer holds a key.
 
 use crate::file::Saved;
-use crate::{catalog, lock, secrets, Kept, KeySource, List, Model, ProviderId, Providers, LIST_HOLDS};
+use crate::{catalog, lock, near, secrets, Kept, KeySource, List, Model, ProviderId, Providers, LIST_HOLDS};
 use anyhow::{anyhow, bail, Result};
 use argus_core::terminal;
 use argus_projects::Call;
@@ -40,6 +40,7 @@ impl Providers {
         let kept = lock(&self.kept);
         let providers: Vec<Value> = ProviderId::ALL.iter().map(|id| self.provider(&kept, *id)).collect();
         let mut all = json!({ "providers": providers, "default": kept.saved.default, "rules": kept.saved.rules });
+        all["here"] = self.here();
         let damage = kept.damage.as_ref().map(|damage| &damage.text);
         let damage: Vec<&str> = damage
             .into_iter()
@@ -50,6 +51,25 @@ impl Providers {
             all["settings_error"] = json!(damage.join(" "));
         }
         all
+    }
+
+    /// The models of this computer in the form of a provider; null when none is set up. A choice
+    /// of one names the provider `codex`, see `near`.
+    fn here(&self) -> Value {
+        let models: Vec<Model> = self.near().into_iter().map(|near| near.model).collect();
+        if models.is_empty() {
+            return Value::Null;
+        }
+        json!({
+            "id": "local",
+            "name": near::AGENT,
+            "kind": "local",
+            "can": ProviderId::Openai.can(),
+            "enabled": true,
+            "state": "ready",
+            "detail": "Argus's own agent works with them, without Codex",
+            "models": models,
+        })
     }
 
     fn provider(&self, kept: &Kept, id: ProviderId) -> Value {

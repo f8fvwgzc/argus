@@ -169,13 +169,18 @@ pub(crate) fn first_message(bench: &Bench, first: &First) -> Result<String> {
         one_line(&scope.head_name, 250)
     );
     add("title and branches", &names);
-    add("pull request", first.pull.as_deref().unwrap_or(""));
+    let pull = first.pull.as_deref().unwrap_or("");
+    let pull = match bench.page < PAGE_BYTES {
+        true => cut(pull, bench.page / 2),
+        false => pull.to_string(),
+    };
+    add("pull request", &pull);
     add("commits, newest first", &commits_text(&commits));
     let (files, note) = changes_text(bench, 1)?;
     add("changed files", &files);
     add(
         "notes of earlier reviews and sessions, which may be out of date",
-        &cut(first.memory, PAGE_BYTES / 2),
+        &cut(first.memory, bench.page / 2),
     );
     add(repeats::ABOUT, first.candidates);
     if !first.candidates.is_empty() {

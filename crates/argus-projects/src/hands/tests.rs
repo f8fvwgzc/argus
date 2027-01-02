@@ -1034,6 +1034,35 @@ fn the_note_of_git_lfs_is_not_taken_for_the_file() {
 }
 
 #[test]
+fn a_model_with_little_room_gets_whole_lines_and_has_not_read_the_rest() {
+    let long: String = (1..=300).map(|n| format!("a line with the number {n}\n")).collect();
+    let lab = Lab::new(&[("a.txt", &long)]);
+    let hands = lab.hands(true);
+    hands.narrow(2_000);
+    let first = hands.does("read_file", json!({ "path": "a.txt" }));
+    assert!(first.len() < 2_200, "{}", first.len());
+    let next = first.rsplit("go on with `from` ").next().unwrap();
+    let next: usize = next.trim_end_matches(".\n").parse().unwrap();
+    assert!(first.contains(&format!("number {}\n", next - 1)) && !first.contains(&format!("number {next}\n")));
+    // It asked for 400 lines and has the first ones: the file is not replaced on that.
+    let whole = json!({ "path": "a.txt", "text": "all of it\n" });
+    hands.refuses("write_file", whole.clone());
+    let mut from = next;
+    while from <= 300 {
+        let more = hands.does("read_file", json!({ "path": "a.txt", "from": from }));
+        from += more.lines().filter(|line| line.contains('\t')).count();
+    }
+    hands.does("write_file", whole);
+    for (tool, args) in [
+        ("search_text", json!({ "text": "line" })),
+        ("show_changes", json!({ "path": "a.txt" })),
+    ] {
+        let said = hands.does(tool, args);
+        assert!(said.len() < 2_600, "{tool}: {}", said.len());
+    }
+}
+
+#[test]
 fn many_changed_lines_are_cut() {
     let lab = Lab::new(&[("a.txt", "one\n")]);
     let hands = lab.hands(true);

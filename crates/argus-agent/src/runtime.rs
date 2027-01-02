@@ -11,6 +11,7 @@ use crate::openai::input::cut_outputs;
 use crate::process::Cancel;
 use crate::prompt::{ANSWER_REMINDER, EMPTY_REMINDER, FINISH_REMINDER, LIMIT_REMINDER};
 use crate::review::{Item, ItemKind, RunState};
+use crate::room::Room;
 use crate::session::Session;
 use crate::steps::{answer, Rows};
 use crate::tools::Bench;
@@ -25,10 +26,13 @@ use std::time::Instant;
 const MAX_STEPS: usize = 120;
 /// Steps before that limit at which the agent is told to finish.
 const LAST_STEPS: usize = 10;
-/// Input tokens of a request from which on older tool outputs are cut.
-const CUT_AT: u64 = 200_000;
-/// Bytes of the newest outputs such a cut leaves.
-const KEEP_OUTPUTS: usize = 120_000;
+/// Input tokens of a request from which on older tool outputs are cut, and the bytes of the newest
+/// ones that such a cut leaves. The tools have limits of their own for one output.
+const USUAL: Room = Room {
+    long: 200_000,
+    stays: 120_000,
+    output: usize::MAX,
+};
 
 /// One run of the agent: a review, or the answer to a message.
 pub(crate) struct Run<'a> {
@@ -139,7 +143,7 @@ impl<'a> Run<'a> {
                 if answered.finished && !self.chat && self.close() {
                     return Ok(said);
                 }
-                if self.session.with_state(|s| s.private.size) > CUT_AT {
+                if self.session.with_state(|s| s.private.size) > self.room().long {
                     self.cut(seen);
                 }
                 continue;
@@ -218,6 +222,10 @@ impl<'a> Run<'a> {
             self.say(text);
         }
         true
+    }
+
+    fn room(&self) -> Room {
+        Room::of(self.provider.window, USUAL)
     }
 
     /// Stop before a request that would go past a limit, and say in time that
@@ -340,9 +348,10 @@ impl<'a> Run<'a> {
     /// Cut old tool outputs among the first `seen` items, all in one go: each
     /// cut makes the provider read the conversation anew.
     fn cut(&mut self, seen: usize) -> bool {
+        let keep = self.room().stays;
         match self.form {
             Form::Responses => {
-                let changed = cut_outputs(&mut self.input, seen, KEEP_OUTPUTS) || cut_outputs(&mut self.input, seen, 0);
+                let changed = cut_outputs(&mut self.input, seen, keep) || cut_outputs(&mut self.input, seen, 0);
                 if changed {
                     self.session.store_input(self.host.get(), 0, &self.input);
                 }
@@ -351,7 +360,7 @@ impl<'a> Run<'a> {
             Form::Messages => {
                 let read = &self.input[..seen];
                 self.session.change(self.host.get(), |s| {
-                    let more = [KEEP_OUTPUTS, 0].map(|keep| clearable(read, keep));
+                    let more = [keep, 0].map(|keep| clearable(read, keep));
                     let more = more.into_iter().find(|n| *n > s.private.cleared);
                     s.private.cleared = more.unwrap_or(s.private.cleared);
                     more.is_some()

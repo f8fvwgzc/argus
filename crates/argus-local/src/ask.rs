@@ -26,7 +26,23 @@ const TOOLS_PART: usize = 4;
 /// Bytes of a token, where code and English words are counted.
 pub(crate) const LOOSE: f64 = 3.6;
 
-const FIRST: [&str; 5] = ["exec_command", "write_stdin", "shell_command", "shell", "apply_patch"];
+/// Codex's, and the first ones of Argus's own agent: for work, and for a review, which has no end
+/// without the last one.
+const FIRST: [&str; 13] = [
+    "exec_command",
+    "write_stdin",
+    "shell_command",
+    "shell",
+    "apply_patch",
+    "read_file",
+    "edit_file",
+    "write_file",
+    "run_command",
+    "list_changes",
+    "read_diff",
+    "report_finding",
+    "finish_review",
+];
 /// Tools that a model which reads only text, and is one alone, can do nothing with, and those
 /// that few servers have anything for.
 const LEFT_OUT: [&str; 5] = [
@@ -878,6 +894,37 @@ mod tests {
         let all = "<permissions instructions>long</permissions instructions>\nMy rule: be kind.\n\
                    <skills_instructions>\nMany</skills_instructions>";
         assert_eq!(without_lists(all).trim(), "My rule: be kind.");
+    }
+
+    #[test]
+    fn a_review_keeps_the_tools_that_end_it() {
+        let tool =
+            |name: &str| json!({ "type": "function", "name": name, "description": "x".repeat(900), "parameters": {} });
+        let offered = [
+            "list_changes",
+            "read_diff",
+            "read_file",
+            "search_code",
+            "history",
+            "pr_info",
+            "ci_checks",
+            "deployments",
+            "report_finding",
+            "update_finding",
+            "finish_review",
+        ];
+        let (_, kept) = tools(&offered.map(tool), 3_000, false);
+        let names: Vec<&str> = kept.iter().map(|tool| tool.name.as_str()).collect();
+        for name in [
+            "list_changes",
+            "read_diff",
+            "read_file",
+            "report_finding",
+            "finish_review",
+        ] {
+            assert!(names.contains(&name), "{name} is not in {names:?}");
+        }
+        assert!(names.len() < offered.len());
     }
 
     #[test]

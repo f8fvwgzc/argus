@@ -149,6 +149,38 @@ pub fn local(worktree: &Path, default: Option<&(String, String)>) -> Local {
     }
 }
 
+/// Where the work in a worktree stands: what a question about its branch is answered from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Standing {
+    /// Empty when no branch is checked out.
+    pub branch: String,
+    /// The ref it is compared with (`origin/main`), and the commits since then.
+    pub since: Option<(String, usize)>,
+    /// Files that differ from the last commit.
+    pub open: usize,
+    /// The branch at the remote, and the commits that are not there yet. `None`: it was not pushed,
+    /// as far as this repository knows. Nobody is asked.
+    pub pushed: Option<(String, usize)>,
+}
+
+/// Where the work in `worktree` stands, `None` when git cannot say. `default` as in [`local`].
+pub fn standing(worktree: &Path, default: Option<&(String, String)>) -> Option<Standing> {
+    commit(worktree, "HEAD")?;
+    let text = |args: &[&str]| git::text(worktree, args).map(|text| text.trim().to_string());
+    let branch = text(&["symbolic-ref", "--short", "-q", "HEAD"]).unwrap_or_default();
+    let behind = |name: &str| text(&["rev-list", "--count", &format!("{name}..HEAD")])?.parse().ok();
+    let base = default.and_then(|default| base_ref(worktree, default));
+    let pushed = (!branch.is_empty()).then(|| format!("origin/{branch}"));
+    Some(Standing {
+        since: base.and_then(|(name, _)| behind(&name).map(|count| (name, count))),
+        open: crate::checkout::changed_files(worktree).len(),
+        pushed: pushed
+            .filter(|name| commit(worktree, name).is_some())
+            .and_then(|name| behind(&name).map(|count| (name, count))),
+        branch,
+    })
+}
+
 /// The newest pull request of `branch` in the repository of `dir`, open or not,
 /// as `gh` at `gh` finds it within `limit`. `None` without one, and whenever `gh`
 /// cannot say: nobody is signed in, there is no remote, the network is away, it
@@ -296,6 +328,36 @@ mod tests {
 
     fn changes(files: usize, added: i64, removed: i64) -> Option<Changes> {
         Some(Changes { files, added, removed })
+    }
+
+    #[test]
+    fn where_the_work_stands_is_read_without_a_change() {
+        let place = Place::new();
+        let main = ("main".to_string(), "main".to_string());
+        std::fs::write(place.work.join("new.txt"), "x\n").unwrap();
+        let before = place.state();
+        let now = standing(&place.work, Some(&main)).unwrap();
+        assert_eq!(place.state(), before);
+        let want = Standing {
+            branch: "work".into(),
+            since: Some(("main".into(), 0)),
+            open: 1,
+            pushed: None,
+        };
+        assert_eq!(now, want);
+
+        place.commit(&place.work, "new.txt", "y\n");
+        let tip = git(&place.work, &["rev-parse", "HEAD"]);
+        git(&place.repo, &["update-ref", "refs/remotes/origin/work", &tip]);
+        place.commit(&place.work, "new.txt", "z\n");
+        let now = standing(&place.work, Some(&main)).unwrap();
+        assert_eq!((now.since, now.open), (Some(("main".into(), 2)), 0));
+        assert_eq!(now.pushed, Some(("origin/work".into(), 1)));
+
+        git(&place.work, &["checkout", "-q", "--detach"]);
+        let now = standing(&place.work, None).unwrap();
+        assert_eq!((now.branch.as_str(), now.since, now.pushed), ("", None, None));
+        assert_eq!(standing(&place.work.join("none"), None), None);
     }
 
     #[test]

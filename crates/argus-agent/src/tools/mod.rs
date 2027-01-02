@@ -21,7 +21,6 @@ use crate::github::GitHub;
 use crate::memory;
 use crate::process::Cancel;
 use crate::review::{Mark, Scope};
-use crate::text::PAGE_BYTES;
 use crate::{HostRef, ProjectInfo};
 use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
@@ -46,6 +45,8 @@ pub(crate) struct Bench<'a> {
     /// The folder whose graph and memory belong to this review.
     pub graph_root: Option<PathBuf>,
     pub fence: String,
+    /// Bytes of one answer, by whole lines.
+    pub page: usize,
     /// The user wrote the message this run answers: only then may a convention
     /// or a decision be remembered, so that no text under review can plant one.
     pub asked_by_user: bool,
@@ -80,8 +81,8 @@ impl Bench<'_> {
         let mut body = body.trim_end_matches('\n');
         // The tools page their answers; this holds for what they did not expect.
         let mut cut = "";
-        if body.len() > PAGE_BYTES + PAGE_BYTES / 4 {
-            let end = (0..=PAGE_BYTES).rev().find(|i| body.is_char_boundary(*i)).unwrap_or(0);
+        if body.len() > self.page + self.page / 4 {
+            let end = (0..=self.page).rev().find(|i| body.is_char_boundary(*i)).unwrap_or(0);
             body = &body[..end];
             cut = "The rest is cut: ask for less at once. ";
         }

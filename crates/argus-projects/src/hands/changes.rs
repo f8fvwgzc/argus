@@ -2,7 +2,7 @@
 
 use super::paths::{path, shown};
 use super::repository::Compared;
-use super::text::{count, number, room, ANSWER};
+use super::text::{count, number, room};
 use super::tools::Args;
 use super::{Hands, Mask};
 use crate::commit::looks_secret;
@@ -95,7 +95,7 @@ impl Hands {
                 ));
             };
             let mut out = format!("{}\n", title(row));
-            if !self.lines(&compared, row, ANSWER, mask, &mut out)? {
+            if !self.lines(&compared, row, self.answer(), mask, &mut out)? {
                 out += "There is more, which has no room here. Read the file with read_file.\n";
             }
             return Ok(out);
@@ -116,7 +116,7 @@ impl Hands {
                 ),
             };
             let row = format!("{}{lines}\n", title(row));
-            if room(&out) + room(&row) > ANSWER {
+            if room(&out) + room(&row) > self.answer() {
                 break;
             }
             named += 1;
@@ -126,7 +126,7 @@ impl Hands {
             out += &format!("The list is cut: {} more are not in it.\n", number(rows.len() - named));
         }
         // The lines of those that have room, as the next question is for them.
-        let mut left = ANSWER.saturating_sub(room(&out));
+        let mut left = self.answer().saturating_sub(room(&out));
         for (at, row) in rows.iter().enumerate() {
             let mut one = format!("\n{}\n", title(row));
             if !self.lines(&compared, row, left, mask, &mut one)? || room(&one) > left {

@@ -4,6 +4,7 @@
 use crate::catalog::claude_name;
 use crate::file::Saved;
 use crate::model::State;
+use crate::near::LOCAL;
 use crate::{ProviderId, Rule, Use, Work};
 use anyhow::{bail, Result};
 use serde::Serialize;
@@ -54,6 +55,16 @@ impl Route {
 
 /// `GPT-6-Luna · high`: a choice as the user reads it.
 pub(crate) fn label(saved: &Saved, pick: &Use) -> String {
+    if pick.is_local() {
+        let model = saved.near.iter().map(|near| &near.model).find(|m| m.id == pick.model);
+        let name = model.map_or(&pick.model[LOCAL.len()..], |model| &model.name);
+        // With one level there is nothing to tell.
+        let levels = model.is_some_and(|model| model.efforts.len() > 1) && !pick.effort.is_empty();
+        return match levels {
+            true => format!("{name} · {}", pick.effort),
+            false => name.to_string(),
+        };
+    }
     let known = saved.of(pick.provider).models.iter().find(|m| m.id == pick.model);
     let model = match known {
         Some(model) => model.name.clone(),
@@ -78,6 +89,14 @@ struct Missing {
 /// What `pick` lacks for `work`; `None` when it can run.
 fn missing(saved: &Saved, state: &dyn Fn(ProviderId) -> State, work: Work, pick: &Use) -> Option<Missing> {
     let id = pick.provider;
+    if pick.is_local() {
+        let is_there = saved.near.iter().any(|near| near.model.id == pick.model);
+        return (!is_there).then(|| Missing {
+            what: format!("The model {} is not set up on this computer", label(saved, pick)),
+            fix: Some(format!("Set it up in {PAGE}")),
+            untouched: false,
+        });
+    }
     let because = |what: &str, fix: Option<String>| {
         Some(Missing {
             what: format!("{} {what}", id.name()),
@@ -158,7 +177,7 @@ pub(crate) fn route(ask: &Ask, saved: &Saved, state: &dyn Fn(ProviderId) -> Stat
     let lacks = |pick: &Use| missing(saved, state, ask.work, pick);
     let shown = |pick: &Use, why: String| Route {
         pick: Some(pick.clone()),
-        provider: pick.provider.name().to_string(),
+        provider: pick.who().to_string(),
         label: label(saved, pick),
         why,
         error: None,
@@ -190,6 +209,9 @@ pub(crate) fn route(ask: &Ask, saved: &Saved, state: &dyn Fn(ProviderId) -> Stat
     // A default that can never do this work is no default for it. Neither is
     // the one Argus starts with, Codex as it is set up, where there is no Codex.
     let has_default = saved.default.as_ref().is_some_and(|d| {
+        if d.is_local() {
+            return true;
+        }
         let absent = d.model.is_empty() && state(d.provider) == State::NotInstalled;
         d.provider.can().contains(&ask.work) && !absent && !waits_for_a_cli(ask.work, d)
     });
@@ -211,7 +233,10 @@ pub(crate) fn route(ask: &Ask, saved: &Saved, state: &dyn Fn(ProviderId) -> Stat
         provider: String::new(),
         label: String::new(),
         why: String::new(),
-        error: Some(nothing_usable(ask.work, &passed, !has_default)),
+        error: Some(match only_near(ask.work, saved).filter(|_| !has_default) {
+            Some(error) => error,
+            None => nothing_usable(ask.work, &passed, !has_default),
+        }),
     }
 }
 
@@ -271,6 +296,16 @@ fn nothing_usable(work: Work, passed: &[Missing], all: bool) -> String {
         Some((missing, fix)) => format!("No model is ready to {}: {}. {fix}.", work.goal(), missing.what),
         None => nothing_set_up(work),
     }
+}
+
+/// The same where a model of this computer could do it, which Argus does not choose by itself.
+fn only_near(work: Work, saved: &Saved) -> Option<String> {
+    let near = saved.near.first()?;
+    Some(format!(
+        "No model is chosen to {}. Choose {} in {PAGE}.",
+        work.goal(),
+        near.model.name
+    ))
 }
 
 fn nothing_set_up(work: Work) -> String {

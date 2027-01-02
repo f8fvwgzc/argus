@@ -3,7 +3,7 @@
 use super::{Answer, Args, Bench};
 use crate::github::{log_tail, Bucket, Check, Deployment, GitHub, Pull};
 use crate::review::Mark;
-use crate::text::{cut, one_line, page, plural, PAGE_BYTES};
+use crate::text::{cut, one_line, page, plural};
 use anyhow::Result;
 
 /// Failed jobs whose log is read, and the last lines kept of each.
@@ -84,7 +84,7 @@ pub(super) fn ci_checks(bench: &Bench) -> Result<Answer> {
         body.push_str(&format!("\n## End of the log of {}\n", one_line(&check.name, 120)));
         match github.failed_log(check) {
             Ok(log) => {
-                let room = (PAGE_BYTES / MAX_LOGS).min(PAGE_BYTES.saturating_sub(body.len()));
+                let room = (bench.page / MAX_LOGS).min(bench.page.saturating_sub(body.len()));
                 body.push_str(&page(&log_tail(&log, LOG_LINES), 1, room).text);
             }
             Err(e) => body.push_str(&format!("not available: {e:#}\n")),

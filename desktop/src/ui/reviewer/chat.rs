@@ -586,7 +586,7 @@ impl ReviewChatView {
                 effort: review.effort.clone(),
             };
             let label = providers::words::label(self.data.read(cx).providers.read(cx).list(), &pick);
-            let text = match provider_name(&review.provider) {
+            let text = match provider_name(pick.group()) {
                 "" => label,
                 who => format!("{who} · {label}"),
             };

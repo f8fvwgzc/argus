@@ -6,7 +6,7 @@
 #![cfg(unix)]
 
 use argus_projects::Call;
-use argus_providers::{Ask, ProviderId, Providers, Use, Work};
+use argus_providers::{Ask, Model, Near, Nearby, ProviderId, Providers, Use, Work};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::Write;
@@ -243,12 +243,13 @@ fn the_first_answer_has_the_shape_of_the_contract() {
     let home = Home::new();
     let open = home.open();
     let all = open.get("providers");
-    assert_eq!(keys(&all), ["providers", "default", "rules"]);
+    assert_eq!(keys(&all), ["providers", "default", "rules", "here"]);
     assert_eq!(
         all["default"],
         json!({ "provider": "codex", "model": "", "effort": "" })
     );
     assert_eq!(all["rules"], json!([]));
+    assert_eq!(all["here"], Value::Null, "no model of this computer is set up");
     assert_eq!(
         all["providers"][0],
         json!({
@@ -1006,7 +1007,7 @@ fn a_key_never_goes_to_another_host_when_the_settings_are_lost() {
     );
     // With its address it is used again, and what was saved is no longer damaged.
     let all = open.post("providers/openai", json!({ "base_url": "https://gateway.example/v1" }));
-    assert_eq!(keys(&all), ["providers", "default", "rules"]);
+    assert_eq!(keys(&all), ["providers", "default", "rules", "here"]);
     assert_eq!(home.open().0.api(ProviderId::Openai).unwrap().key.expose(), KEY);
 
     // A key from before addresses were kept: nobody knows its host, not even
@@ -1058,4 +1059,82 @@ fn an_address_that_cannot_be_saved_leaves_the_key() {
     assert_eq!(open.0.api(ProviderId::Openai).unwrap().key.expose(), KEY);
     let file = std::fs::read_to_string(home.data().join("secrets.json")).unwrap();
     assert!(file.contains(KEY), "the key is still stored");
+}
+
+/// One model on this computer, as the daemon knows it.
+struct Here;
+
+impl Nearby for Here {
+    fn models(&self) -> Vec<Near> {
+        vec![Near {
+            model: Model {
+                id: "local/qwen".into(),
+                name: "Qwen".into(),
+                effort: "medium".into(),
+                efforts: vec!["low".into(), "medium".into()],
+            },
+            window: 12_288,
+        }]
+    }
+
+    fn address(&self) -> Option<String> {
+        Some("http://127.0.0.1:8787".into())
+    }
+}
+
+#[test]
+fn a_model_of_this_computer_needs_no_program_and_no_key() {
+    let home = Home::new();
+    let open = home.open();
+    let pick = Use {
+        provider: ProviderId::Codex,
+        model: "local/qwen".into(),
+        effort: "low".into(),
+    };
+    let to = |work| {
+        let own = Some(&pick);
+        open.0.route(&Ask { own, ..ask(work) })
+    };
+    let missing = to(Work::Discuss).error.unwrap();
+    assert!(missing.contains("not set up on this computer"), "{missing}");
+
+    open.0.set_nearby(Here);
+    // Codex is not installed, and no key is there. It reviews as well, which Codex does not.
+    for work in [Work::Discuss, Work::Plan, Work::Work, Work::Review] {
+        let route = to(work);
+        assert_eq!((route.error, route.pick.as_ref()), (None, Some(&pick)));
+        assert_eq!(
+            (route.provider.as_str(), route.label.as_str()),
+            ("Argus agent", "Qwen · low")
+        );
+    }
+    assert_eq!(pick.by(), ProviderId::Openai);
+    let api = open.0.api_for(&pick).unwrap();
+    assert_eq!(
+        (api.base_url.as_str(), api.window),
+        ("http://127.0.0.1:8787/v1", Some(12_288))
+    );
+    let here = &open.get("providers")["here"];
+    assert_eq!(
+        (&here["id"], &here["models"][0]["id"]),
+        (&json!("local"), &json!("local/qwen"))
+    );
+
+    // Nobody chose one: it is not taken by itself, and said that it is there.
+    let none = open.0.route(&ask(Work::Plan));
+    assert!(none.pick.as_ref().is_none_or(|pick| !pick.is_local()), "{none:?}");
+
+    // Codex as it is set up, with this model in its settings: it is not Codex that works then,
+    // and need not be installed.
+    let past = |set: Option<&str>| {
+        let set = set.map(String::from);
+        open.0.route_past_codex(&ask(Work::Work), || set)
+    };
+    let own = past(Some("local/qwen"));
+    assert_eq!(own.error, None);
+    assert_eq!((own.provider.as_str(), own.label.as_str()), ("Argus agent", "Qwen"));
+    assert!(own.pick.unwrap().is_local());
+    for set in [None, Some("gpt-6-luna"), Some("local/gone")] {
+        assert_eq!(past(set).provider, none.provider, "{set:?}");
+    }
 }

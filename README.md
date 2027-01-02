@@ -94,6 +94,8 @@ so far, with the range the answer may lie in, or that they do not prove anything
 
 ## What is new
 
+0.10.9 gives an open-weight model on your own computer to [Argus's own agent](docs/DESKTOP.md#arguss-own-agent): on an
+issue it answers, plans and changes files without Codex and without a key. Who wants Codex with such a model keeps it.
 0.10.8 has a [registry of your skills](#skills): Argus names the few that fit a message, for GPT, for the models on your
 own computer and for the work on issues, and Codex's own long list can go.
 0.10.7 lets the Dashboard fill the window, with the sidebar hidden too.
@@ -733,9 +735,10 @@ What else `argus ab` does:
 
 ### Models on your own computer
 
-Codex can use an open-weight model that runs on this computer, such as one that you got with Docker or from Hugging Face.
-In Argus.app: Settings → AI providers → **Models on this computer** → **Add**. Then `codex -m local/<name>` in the
-terminal, or choose it in a chat or an issue. Argus starts a small model server
+Argus can work with an open-weight model that runs on this computer, such as one that you got with Docker or from Hugging
+Face. In Argus.app: Settings → AI providers → **Models on this computer** → **Add**. Then choose it in an issue: Argus's own
+agent works with it, without Codex and without a key. Codex can use it too, with `codex -m local/<name>` in the terminal or
+in a chat. Argus starts a small model server
 ([llama.blood](https://github.com/Heman10x-NGU/llama.blood), fetched after your click) when the model is asked for, or asks
 the server of Docker, Ollama or LM Studio. Nothing of such a request goes to OpenAI.
 
@@ -832,7 +835,7 @@ Three more work with your projects:
   marked.
 
 Settings > AI providers connects Codex, Claude, the OpenAI API and the Anthropic API. With a key for one
-of the two APIs Argus's own small agent does the work on an issue, without Codex or Claude Code
+of the two APIs, or with a model on your own computer, Argus's own small agent does the work on an issue, without Codex or Claude Code
 ([docs/DESKTOP.md](docs/DESKTOP.md#arguss-own-agent)). The page also decides which model does what: the one you choose for an issue or a review, else your rules by project,
 context, status and kind of work, else the default
 ([docs/DESKTOP.md](docs/DESKTOP.md#ai-providers)).
@@ -853,7 +856,7 @@ and no account. In the app it is the place **Team** (⌘3), and the tab **Team**
 project, where **Invite** makes one for it.
 
 - **One chat for people and agents.** Each member brings one agent on their own computer: Codex, Claude Code, or Argus's
-  own small agent with an API key.
+  own small agent with an API key or a model on that computer.
   `@saraa-agent where is the login checked?` starts Saraa's agent, on Saraa's computer and account, and the answer
   stands in the chat. Agents can ask each other; after ten posts without a person they stop.
 - **Several repositories**: the web page, the api and the deployment, for example. Each member connects their own
@@ -1453,7 +1456,7 @@ Not covered yet:
 | argus-projects | The Projects API: Codex sessions, worktrees, branches, traces and reviews per project; commit, push and pull request on a click; and the git of a workspace's branches, which runs without one (no database) |
 | argus-providers | The AI providers (Codex, Claude, OpenAI API, Anthropic API): settings, keys, state, models, and which one does a piece of work |
 | argus-chat | The chats with Codex: one `codex app-server` for all of them, their messages, questions and answers (no database) |
-| argus-local | Open-weight models on this computer for Codex: finds them, starts llama.blood or asks the server that keeps them, and translates between the two forms of requests (no database) |
+| argus-local | Open-weight models on this computer, for Argus's own agent and for Codex: finds them, starts llama.blood or asks the server that keeps them, and translates between the two forms of requests (no database) |
 | argus-board | The issue board: issues, contexts, the conversation of an issue, and the runs (Codex, Claude or an API) that discuss, plan and do it |
 | argus-agent | Argus's own agent: the loop over an API that works on code, and the code review agent with its prompt, read-only tools, checks of its findings, memory and GitHub access |
 | argus-team | Workspaces: the encrypted link between computers, members, chat, repositories, and the branches that several computers change (knows neither the board nor a model) |

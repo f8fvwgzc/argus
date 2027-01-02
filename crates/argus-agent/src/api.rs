@@ -285,10 +285,14 @@ impl Api {
         if running >= MAX_RUNNING {
             bail!("{MAX_RUNNING} reviews are running; stop one or wait until one is done");
         }
+        let provider = host.providers().api_for(&pick)?;
         Ok(Ready {
             project,
-            max_tokens: settings::max_tokens(&host.data_dir()),
-            provider: host.providers().api(pick.provider)?,
+            max_tokens: match provider.window {
+                Some(_) => u64::MAX,
+                None => settings::max_tokens(&host.data_dir()),
+            },
+            provider,
             pick,
         })
     }
@@ -378,7 +382,7 @@ impl Api {
             host: HostRef::Shared(host.clone()),
             client: self.client.clone(),
             session: session.clone(),
-            form: Form::from(ready.pick.provider),
+            form: Form::of(&ready.pick),
             provider: ready.provider,
             head: Head {
                 model: ready.pick.model,

@@ -8,6 +8,7 @@ use crate::llm::Client;
 use crate::process::Cancel;
 use crate::prompt::READING;
 use crate::review::{Item, ItemKind, Private, Review, Scope, Target};
+use crate::room;
 use crate::runtime::{Halt, Run};
 use crate::session::Session;
 use crate::text::new_id;
@@ -84,7 +85,7 @@ fn start_of(heard: &Heard) -> Option<(String, Heard)> {
 pub(crate) fn ask(host: &dyn Host, ask: ApiAsk, hear: &mut dyn FnMut(Heard)) -> Result<Answer> {
     let project = host.projects().into_iter().find(|p| p.id == ask.project_id);
     let project = project.ok_or_else(|| anyhow!("there is no such project"))?;
-    let provider = host.providers().api(ask.pick.provider)?;
+    let provider = host.providers().api_for(&ask.pick)?;
     let cancel = Cancel::from(ask.cancel);
     let repo = Repo::new(&ask.root, cancel.clone());
     let host = host.shared().map_or(HostRef::Borrowed(host), HostRef::Shared);
@@ -108,16 +109,20 @@ pub(crate) fn ask(host: &dyn Host, ask: ApiAsk, hear: &mut dyn FnMut(Heard)) -> 
         pull: None,
         github: Err("there is no pull request here".to_string()),
         fence: id,
+        page: room::page(provider.window),
         asked_by_user: true,
         cancel: cancel.clone(),
     };
     let mut run = Run {
-        max_tokens: settings::max_tokens(&host.get().data_dir()),
+        max_tokens: match provider.window {
+            Some(_) => u64::MAX,
+            None => settings::max_tokens(&host.get().data_dir()),
+        },
         host,
         client: Arc::new(Client::new()),
         session,
         project,
-        form: Form::from(ask.pick.provider),
+        form: Form::of(&ask.pick),
         head: Head {
             model: ask.pick.model,
             effort: ask.pick.effort,
