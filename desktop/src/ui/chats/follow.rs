@@ -118,6 +118,11 @@ impl Follow {
         self.turn().last().map(|i| i.at).filter(|at| *at > 0)
     }
 
+    /// The turn that runs has nothing but the message yet.
+    pub fn has_no_words(&self) -> bool {
+        self.turn().all(|i| matches!(i.kind.as_str(), "user" | "note"))
+    }
+
     /// The conversation says itself why the last turn failed.
     pub fn ends_with_error(&self) -> bool {
         let last = self.items.iter().rfind(|i| i.kind != "run");
@@ -219,6 +224,22 @@ mod tests {
             tool: Some(tool.into()),
             ..item(seq, rev, "", running)
         }
+    }
+
+    #[test]
+    fn a_turn_has_no_words_until_the_agent_says_or_does_something() {
+        let row = |seq, kind: &str| ReviewItem {
+            kind: kind.into(),
+            ..item(seq, seq, "", false)
+        };
+        let mut follow = Follow::default();
+        let before = vec![row(1, "user"), row(2, "assistant"), row(3, "run"), row(4, "user")];
+        follow.take(answer("running", "e1", 4, before));
+        assert!(follow.has_no_words(), "the answer above belongs to the turn before");
+        follow.take(answer("running", "e1", 5, vec![row(5, "note")]));
+        assert!(follow.has_no_words());
+        follow.take(answer("running", "e1", 6, vec![row(6, "tool")]));
+        assert!(!follow.has_no_words());
     }
 
     #[test]

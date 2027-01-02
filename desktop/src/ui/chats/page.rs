@@ -591,7 +591,7 @@ impl ChatPage {
             row()
                 .text_color(p.dim)
                 .child(busy_dots("chat-busy", p))
-                .child("Working")
+                .child(words::busy(chat.is_own(), self.known.has_no_words()))
                 .children(time.map(|ms| {
                     div()
                         .flex_none()

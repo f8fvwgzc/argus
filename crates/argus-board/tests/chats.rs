@@ -187,7 +187,9 @@ fn a_chat_reads_in_the_folder_and_goes_on_in_its_conversation() {
     assert_eq!((dir, ask.thread.as_deref()), (&b.repo(), None));
     assert!(ask.prompt.starts_with("<argus_context>") && ask.prompt.ends_with("What is in a.rs?\nSay it."));
     assert!(
-        ask.prompt.contains("change nothing") && !ask.prompt.contains("was said"),
+        ask.prompt.contains("You can write code")
+            && ask.prompt.contains("stay as they are")
+            && !ask.prompt.contains("was said"),
         "{}",
         ask.prompt
     );
@@ -208,6 +210,51 @@ fn a_chat_reads_in_the_folder_and_goes_on_in_its_conversation() {
     let ask = b.host.own_asked.lock().unwrap()[1].1.clone();
     assert_eq!((ask.thread.as_deref(), ask.prompt.as_str()), (Some("a-1"), "And b.rs?"));
     assert_eq!(page(&b, &id)["thread"]["tokens"]["input"], 1_800);
+}
+
+#[test]
+fn a_greeting_gets_no_code_and_the_first_question_after_it_does() {
+    let b = bench();
+    *b.host.brief.lock().unwrap() = Some("<argus_context>\nKnown.\n</argus_context>".into());
+    b.host.open_threads.lock().unwrap().push("a-1".into());
+    let id = begin(&b, json!({ "project_id": "p1", "text": "Can you write a code?" }));
+    page(&b, &id);
+    for text in ["Hello?", "What is in a.rs?", "thanks"] {
+        send(&b, &id, json!({ "text": text }));
+        page(&b, &id);
+    }
+    let asked = b.host.own_asked.lock().unwrap().clone();
+    let prompts: Vec<&str> = asked.iter().map(|(_, ask)| ask.prompt.as_str()).collect();
+    for (prompt, text) in prompts.iter().zip(["Can you write a code?", "Hello?"]) {
+        assert!(
+            !prompt.contains("Known.") && prompt.contains("use no tools") && prompt.ends_with(text),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("You are a coding agent") && prompt.len() < 600,
+            "{prompt}"
+        );
+    }
+    // The same conversation, which was told nothing of the project yet.
+    assert_eq!(asked[2].1.thread.as_deref(), Some("a-1"));
+    assert!(
+        prompts[2].starts_with("<argus_context>") && prompts[2].contains("You can write code"),
+        "{}",
+        prompts[2]
+    );
+    assert!(!prompts[2].contains("was said"), "it is above: {}", prompts[2]);
+    assert_eq!(prompts[3], "thanks");
+
+    // One that begins anew after a greeting still knows what was said.
+    call(&b, "POST", &format!("chat/{id}/compact"), Value::Null).unwrap();
+    send(&b, &id, json!({ "text": "Can you help me?" }));
+    page(&b, &id);
+    let ask = b.host.own_asked.lock().unwrap().last().unwrap().1.clone();
+    assert!(
+        ask.prompt.contains("What is in a.rs?") && ask.prompt.contains("use no tools"),
+        "{}",
+        ask.prompt
+    );
 }
 
 #[test]

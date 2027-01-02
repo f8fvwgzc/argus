@@ -871,8 +871,10 @@ The lists in Argus's chats and on its Board have a new model at once.
 that does not exist, or with broken arguments, goes to Codex too, and Codex answers the model with the error. A patch
 gets its first and last line where the model left them away. A call that the model wrote as text, in `<tool_call>` or as a
 block of JSON with the name of a tool that it has, becomes a real call, and that text is not shown. An answer that begins
-with "as a language model" or the like, although there are tools, is not passed on: the model is asked once more, with a
-note behind your words that the tools are its own. While the model is silent Argus sends something every 15
+with "as a language model I cannot …" or the like, although there are tools, is not passed on: the model is asked once
+more, with a note behind your words that the tools are its own. "I cannot write code" is treated the same way, with a note
+that it can. Only an answer that may begin so waits for its first 240 characters; any other is passed on at once. This is
+done for Codex and for Argus's own agent. While the model is silent Argus sends something every 15
 seconds, or Codex would give up; after 15 minutes without a word of the server Argus gives up.
 
 **What Argus leaves alone.** Such a request is not rewritten by the rules of this document, has no pack and no template,

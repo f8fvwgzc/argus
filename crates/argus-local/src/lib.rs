@@ -36,6 +36,7 @@ pub use settings::LOCAL;
 
 use argus_core::programs;
 use argus_providers::outbound::{self, in_turns};
+use argus_providers::Spent;
 use ask::{asked, Asked, LOOSE};
 use gguf::Head;
 use serde_json::{json, Value};
@@ -158,6 +159,8 @@ pub struct Local {
     http: outbound::Client,
     heads: Mutex<Heads>,
     last: Mutex<Option<Last>>,
+    /// What each model took for its answers, by its id.
+    spent: Mutex<HashMap<String, Spent>>,
     tried: Mutex<Option<api::Tried>>,
     getting: Mutex<Option<Arc<get::Getting>>>,
     /// For files of other computers; `http` asks only this one.
@@ -200,6 +203,7 @@ impl Local {
             }),
             heads: Mutex::default(),
             last: Mutex::default(),
+            spent: Mutex::default(),
             tried: Mutex::default(),
             getting: Mutex::default(),
             web: outbound::client(|config| {
@@ -349,7 +353,7 @@ impl Local {
         let first_word = turn.first_word.unwrap_or_else(Instant::now);
         let why = match end {
             Ok(()) => None,
-            Err(End::Gone | End::NoSummary | End::Forgot) => return "the client left".into(),
+            Err(End::Gone | End::NoSummary | End::Forgot(_)) => return "the client left".into(),
             Err(End::Why(why)) => {
                 let _ = turn.end(400, &telling.failed(&why));
                 Some(why)
@@ -371,17 +375,32 @@ impl Local {
             *tried = None;
         }
         drop(tried);
+        let (waited, wrote) = (first_word - begun, first_word.elapsed());
+        if why.is_none() {
+            let mut spent = lock(&self.spent);
+            let spent = spent.entry(model.id.clone()).or_default();
+            spent.answers += 1;
+            spent.waited += waited;
+            spent.wrote += wrote;
+            spent.output += used.output;
+        }
         *lock(&self.last) = Some(Last {
             id: model.id.clone(),
             model: model.name.clone(),
             at: Instant::now(),
             used,
-            waited: first_word - begun,
-            wrote: first_word.elapsed(),
+            waited,
+            wrote,
             asked: turn.asked,
             why: why.map(|why| why.text().to_string()),
         });
         told
+    }
+
+    /// What the model with this `slug` took for its answers since the daemon began.
+    pub fn spent(&self, slug: &str) -> Option<Spent> {
+        let id = slug.strip_prefix(argus_providers::LOCAL)?;
+        lock(&self.spent).get(id).copied()
     }
 
     /// The version of llama.blood at `path`, or why it does not run here.
@@ -489,8 +508,8 @@ impl Local {
                     without_tools(&mut body, model);
                     telling.again();
                 }
-                Err(End::Forgot) => {
-                    add_words(&mut body, &words::look(&first.tools));
+                Err(End::Forgot(cannot)) => {
+                    add_words(&mut body, &words::told(cannot, &first.tools));
                     telling.again();
                 }
                 Err(End::NoSummary) => {
@@ -700,8 +719,8 @@ impl Local {
         if telling.lacks_summary() {
             return Err(End::NoSummary);
         }
-        if telling.forgot_its_tools() {
-            return Err(End::Forgot);
+        if let Some(cannot) = telling.forgot_its_tools() {
+            return Err(End::Forgot(cannot));
         }
         let end = telling.end();
         turn.end(200, &end)
@@ -711,8 +730,8 @@ impl Local {
 enum End {
     Gone,
     NoSummary,
-    /// The model said that it can do nothing, and it has tools.
-    Forgot,
+    /// The model said that it cannot do what it can.
+    Forgot(words::Cannot),
     Why(Why),
 }
 

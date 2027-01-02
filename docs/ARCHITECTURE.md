@@ -956,7 +956,7 @@ each request whose model begins with `local/`, and nothing of that goes to the p
 | `listed.rs` | The entry of a model in Codex's list, and in the lists of the chats and the Board |
 | `ask.rs` | A request of the Responses API as chat completions: items, tools, short instructions, what is cut when it is too long, the request for a summary. Own compaction items as plain words for every other model (`for_others`) |
 | `tell.rs` | The answer, piece by piece, as events of the Responses API |
-| `words.rs` | What a small model writes where it should call a tool: the call as text, or that it is only a language model |
+| `words.rs` | What a small model writes where it should call a tool: the call as text, or that it is only a language model; and that it says it cannot write code |
 | `server.rs` | The process of llama.blood: started for a model, ended when it rests or Argus ends, one at a time. What a crash left behind is ended after a look at its program |
 | `lib.rs`, `api.rs` | One request from its beginning to its end; the calls of Argus.app |
 
@@ -1147,7 +1147,7 @@ The issues of a project, their contexts, and the runs of a model on them
 | `lib.rs`, `model.rs`, `rows.rs` | The endpoints, the checks of what they are given, the records |
 | `tasks.rs` | The tasks of a plan: read from its last section, written for the model that works on them |
 | `route.rs`, `start.rs`, `prompt.rs` | Which model does a run, what it is told (brief, issue, what was said since with another provider) and where it works |
-| `chats.rs`, `chats/turn.rs` | Chats with Argus's own agent (`desktop/DESIGN.md` section 14): their records, endpoints and turns |
+| `chats.rs`, `chats/turn.rs`, `chats/light.rs` | Chats with Argus's own agent (`desktop/DESIGN.md` section 14): their records, endpoints and turns; which messages name nothing, and so go without code of the project |
 | `cli.rs`, `codex.rs`, `claude.rs`, `events.rs` | How each CLI is called, and its output lines read as one kind of event |
 | `run.rs`, `follow.rs`, `ask.rs` | The runs that are going on and their stop (a CLI's process with its family: `family.rs` of `argus-core`), following a CLI's run, asking an API through `Host::ask` |
 | `steps.rs`, `talk.rs`, `job.rs` | The run as rows of the issue's conversation, and what is kept at its end: the answer, the plan, the thread, the episode; for a run of the queue, the mark of its task and the start of the next one |

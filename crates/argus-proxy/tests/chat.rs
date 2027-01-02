@@ -388,12 +388,14 @@ fn a_model_of_this_computer_answers_in_chats_without_codex() {
     let said: Vec<&str> = items(&done).iter().map(|item| text(&item["text"])).collect();
     assert_eq!(said, ["What does a.rs do?", "It warms the cache.", "discuss"]);
     assert_eq!(done["thread"]["tokens"]["context"], 700);
+    let pace = text(&items(&done)[2]["why"]);
+    assert!(pace.starts_with("first words after ") && pace.ends_with(" s"), "{pace}");
     assert!(done["thread"]["tokens"]["window"].as_u64() > Some(700), "{done}");
     {
         let asked = asked.lock().unwrap();
         let sent = asked[0].to_string();
         assert!(
-            sent.contains("What does a.rs do?") && sent.contains("change nothing"),
+            sent.contains("What does a.rs do?") && sent.contains("files stay as they are"),
             "{sent}"
         );
         assert!(!sent.contains("\"write_file\""), "it can only read: {sent}");

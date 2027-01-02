@@ -122,6 +122,13 @@ impl Steps {
         &self.talk
     }
 
+    /// What stands behind the other facts in the row of the turn, which comes with its end.
+    pub(crate) fn pace(&mut self, pace: String) {
+        if let Some(ran) = self.ends.as_mut().and_then(|row| row.ran.as_mut()) {
+            ran.why = pace;
+        }
+    }
+
     /// Add a note to the developer, unless it was made before and still holds.
     pub(crate) fn note(&mut self, host: &dyn Host, note: &str) {
         if self.over || self.talk.noted(note) {

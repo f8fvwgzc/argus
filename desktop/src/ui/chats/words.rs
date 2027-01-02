@@ -65,6 +65,15 @@ pub fn agent(own: bool) -> &'static str {
     if own { "Argus agent" } else { "Codex" }
 }
 
+/// What is said while a turn runs. A model of this computer can need a minute until its first word.
+pub fn busy(own: bool, no_words: bool) -> &'static str {
+    if own && no_words {
+        "The model loads and reads"
+    } else {
+        "Working"
+    }
+}
+
 /// The accesses of a chat.
 pub fn accesses(own: bool) -> &'static [Access] {
     if own { &OWN_ACCESS } else { &ACCESS }
@@ -464,6 +473,12 @@ mod tests {
 
     fn ids(chats: &[Thread]) -> Vec<&str> {
         chats.iter().map(|t| t.id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_model_of_this_computer_is_waited_for_in_other_words() {
+        assert_eq!(busy(true, true), "The model loads and reads");
+        assert_eq!([busy(true, false), busy(false, true)], ["Working"; 2]);
     }
 
     #[test]

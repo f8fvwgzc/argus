@@ -6,6 +6,23 @@ use serde_json::Value;
 
 /// So many bytes of an answer are looked at before its first word is passed on.
 const OPENING: usize = 240;
+/// How an answer can begin that says it cannot. Any other goes to the reader with its first word:
+/// a small model can need ten seconds for the whole [`OPENING`].
+const DOUBTFUL: [&str; 13] = [
+    "i ",
+    "i'",
+    "as a",
+    "sorry",
+    "apolog",
+    "unfortunately",
+    "my ",
+    "hello",
+    "hi",
+    "thank",
+    "while ",
+    "no",
+    "to be ",
+];
 /// How an answer begins whose model forgot that it has tools.
 const FORGOT: [&str; 9] = [
     "as a language model",
@@ -18,13 +35,36 @@ const FORGOT: [&str; 9] = [
     "i don't have direct access to your",
     "i cannot directly access your",
 ];
+/// How it says no.
+const NOT: [&str; 9] = [
+    "cannot", "can't", "can not", "don't", "do not", "unable", "not able", "just a", "only",
+];
 /// What runs a command, for Codex and for Argus's own agent.
 const RUNS: [&str; 4] = ["exec_command", "run_command", "shell_command", "shell"];
 const MARKS: [(&str, &str); 2] = [("<tool_call>", "</tool_call>"), ("<tools>", "</tools>")];
 const FENCE: &str = "```";
 
+/// What a model says that it cannot, though it can.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cannot {
+    /// Look into the folder, run a command.
+    Look,
+    /// Write code.
+    Code,
+}
+
 /// What a model is told that has `tools` and said that it can do nothing.
-pub(crate) fn look(tools: &[Tool]) -> String {
+pub(crate) fn told(cannot: Cannot, tools: &[Tool]) -> String {
+    match cannot {
+        Cannot::Look => look(tools),
+        Cannot::Code => "You are a coding agent, and you can write code of every kind. Do now what the user's last \
+                         message asks. Code goes into your answer, or into a file where you have a tool that changes \
+                         files."
+            .to_string(),
+    }
+}
+
+fn look(tools: &[Tool]) -> String {
     let has = |name: &str| tools.iter().any(|tool| tool.called == name);
     let how = match RUNS.into_iter().find(|name| has(name)) {
         Some(runs) => format!(
@@ -39,16 +79,59 @@ pub(crate) fn look(tools: &[Tool]) -> String {
     )
 }
 
-/// Whether `text`, the beginning of an answer, says that the model cannot do a thing.
-pub(crate) fn forgot(text: &str) -> bool {
+/// The beginning of `text`, as it is compared.
+fn opening(text: &str) -> String {
     let begins: String = text.trim_start().chars().take(OPENING).collect();
-    let begins = begins.to_lowercase().replace('\u{2019}', "'");
-    FORGOT.iter().any(|words| begins.contains(words))
+    begins.to_lowercase().replace('\u{2019}', "'")
+}
+
+/// What `text`, the beginning of an answer, says that the model cannot do.
+pub(crate) fn forgot(text: &str) -> Option<Cannot> {
+    let begins = opening(text);
+    if refuses_code(&begins) {
+        return Some(Cannot::Code);
+    }
+    // "As an AI I can write code" is an answer.
+    let says_no = NOT.iter().any(|words| begins.contains(words));
+    (says_no && FORGOT.iter().any(|words| begins.contains(words))).then_some(Cannot::Look)
+}
+
+/// "I cannot generate or write code." That it cannot change a file may be true.
+fn refuses_code(begins: &str) -> bool {
+    let of_itself = |before: &str| {
+        let before = before.trim_end();
+        ["i", "i am", "i'm"].iter().any(|who| {
+            let rest = before.strip_suffix(who);
+            rest.is_some_and(|rest| !rest.ends_with(|c: char| c.is_alphanumeric()))
+        })
+    };
+    let no = [
+        "cannot",
+        "can't",
+        "can not",
+        "unable to",
+        "not able to",
+        "don't have the ability to",
+        "do not have the ability to",
+    ];
+    no.iter().any(|no| {
+        begins.match_indices(no).any(|(at, _)| {
+            let rest = &begins[at + no.len()..];
+            let rest = rest.split(['.', '!', '?', ';', '\n', ',']).next().unwrap_or_default();
+            let has = |words: &[&str]| rest.split_whitespace().take(8).any(|word| words.contains(&word));
+            of_itself(&begins[..at])
+                && has(&["write", "generate", "create", "produce"])
+                && has(&["code"])
+                && !has(&["file", "files"])
+        })
+    })
 }
 
 /// Whether more of the beginning is needed to tell.
 pub(crate) fn too_short(text: &str) -> bool {
-    text.trim_start().len() < OPENING
+    let begins = opening(text);
+    let doubtful = |words: &str| begins.starts_with(words) || words.starts_with(begins.as_str());
+    text.trim_start().len() < OPENING && DOUBTFUL.iter().any(|words| doubtful(words))
 }
 
 /// Where in `text` a call may begin: a line with one of the marks, with a fence that JSON follows,
@@ -132,6 +215,42 @@ fn named(call: Value, tools: &[Tool]) -> Option<(String, String)> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn what_a_model_says_it_cannot_is_told_from_an_answer() {
+        for code in [
+            "I am sorry but i cannot generate or write code. my primary function is to analyze",
+            "I'm sorry, but I can\u{2019}t write code for you.",
+            "Sorry, I am unable to create any code here.",
+            "As an AI, I do not have the ability to write code.",
+        ] {
+            assert_eq!(forgot(code), Some(Cannot::Code), "{code}");
+        }
+        let look = "As a language model AI, I don't have the capability to directly interact with Git";
+        assert_eq!(forgot(look), Some(Cannot::Look));
+        for answer in [
+            "Yes, I can write code. What should it do?",
+            "As an AI coding assistant I can write code for you. What should it do?",
+            "I cannot change files in this chat. Here is the code for src/a.rs:",
+            "I cannot write code into files here, but this is it:",
+            "You cannot write code before the import.",
+            "I have the ability to write code of every kind.",
+            "I can't find a test that covers it. The code is in a.rs.",
+        ] {
+            assert_eq!(forgot(answer), None, "{answer}");
+        }
+    }
+
+    #[test]
+    fn only_an_answer_that_may_say_no_waits_for_more() {
+        for doubtful in ["", "I", " I am", "As an", "Sor", "Unfortunately, the", "Hello! I", "\n"] {
+            assert!(too_short(doubtful), "{doubtful}");
+        }
+        for answer in ["Yes", "The cache", "It warms", "Here is", "```rust\n", "In a.rs"] {
+            assert!(!too_short(answer), "{answer}");
+        }
+        assert!(!too_short(&"I see. ".repeat(40)));
+    }
+
     fn tools() -> Vec<Tool> {
         let tool = |called: &str, name: &str| Tool {
             called: called.into(),
@@ -214,11 +333,11 @@ mod tests {
             "I\u{2019}m sorry, but as an AI language model I can't run commands.",
             "I don't have direct access to your repository.",
         ] {
-            assert!(forgot(text), "{text}");
+            assert!(forgot(text).is_some(), "{text}");
         }
         for text in ["The branch is `main`.", "As a last step I ran the tests.", ""] {
-            assert!(!forgot(text), "{text}");
+            assert!(forgot(text).is_none(), "{text}");
         }
-        assert!(!forgot(&format!("{} as an ai", "word ".repeat(80))));
+        assert!(forgot(&format!("{} as an ai I cannot", "word ".repeat(80))).is_none());
     }
 }

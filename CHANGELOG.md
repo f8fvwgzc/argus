@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.10.11 (2027-01-02)
+
+**Fixed: a small model answered "I cannot write code", and needed minutes for a small question**
+
+- In a chat with **Read only**, the rules for a model on your own computer said only what it may not do. A small model took
+  that as "I cannot generate or write code". Now they say that it writes code into its answer, and that only the files of
+  the project stay as they are. To let it change files, choose **Work in a worktree**.
+- A model that still says it cannot write code, or that it is only a language model, is told that it can, and asked once
+  more. This works for Argus's own agent too. Before, it worked only for Codex.
+- A message that names nothing, such as "Can you write a code?" or a greeting, goes to such a model without code of the
+  project. Argus used to look up the words "write" and "code" in the project and send what it found. The code comes with
+  the first message that is about something.
+- In a project that was just opened, such a message no longer waits for the first reading of the code. That took up to 15
+  seconds. A question about the code still waits, 15 seconds at most, because the model then finds the place at once.
+- The first words of an answer are shown at once when they cannot become such a refusal. Before, a local model had to
+  write 240 characters first.
+
+**New: you see what takes the time**
+
+- Until the first word, the chat says **The model loads and reads**. Under each answer stands after how many seconds the
+  first words came and how many tokens a second the model wrote.
+
+**Tested**: 2,693 tests of the engine and 1,069 of the app. Argus ran with a program that stands in for a small model, and
+without Codex. In Argus's own repository, "Can you write a code?" now sends 5,015 characters in a chat with Read only, and
+8,070 in one that works in a worktree, where it sent 13,461 before. Right after the project was opened, the request goes
+out after 1 second instead of 15.8. A real Qwen2.5-Coder with 7 billion parameters has answered in a chat of 0.10.10. How
+many seconds such a model saves with this version was not measured.
+
 ## v0.10.10 (2027-01-02)
 
 **New: a chat with a model on your own computer runs with Argus's own agent, without Codex and without a key**

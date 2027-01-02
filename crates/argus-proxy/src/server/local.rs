@@ -54,6 +54,10 @@ impl argus_providers::Nearby for Near {
     fn address(&self) -> Option<String> {
         self.0.upgrade()?.address()
     }
+
+    fn spent(&self, id: &str) -> Option<argus_providers::Spent> {
+        self.0.upgrade()?.local_models.spent(id)
+    }
 }
 
 impl Daemon {

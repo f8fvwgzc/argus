@@ -931,6 +931,42 @@ fn a_model_that_forgot_its_tools_is_asked_once_more() {
 }
 
 #[test]
+fn a_model_that_says_it_cannot_write_code_is_told_that_it_can() {
+    // As Argus's own agent asks in a chat that only reads.
+    let request = json!({ "model": "local/one", "stream": true,
+        "tools": [{ "type": "function", "name": "read_file", "parameters": { "type": "object" } }],
+        "input": [{ "role": "user", "content": "Write a function that adds." }] });
+    let ask = |answers: &[&str]| {
+        let answers: Vec<(u16, String)> = answers.iter().map(|text| (200, words(text))).collect();
+        let stand = Stand::with(&answers);
+        let (home, mut asker) = (Home::of(&stand), Asker::default());
+        home.local
+            .answer("local/one", request.to_string().as_bytes(), &mut asker);
+        let asked = lock(&stand.asked).clone();
+        (asker.got, asked, home.local.spent("local/one").unwrap())
+    };
+    let cannot = "I am sorry, but I cannot generate or write code. My primary function is to analyze and provide \
+                  information based on the existing codebase.";
+    let can = "fn add(a: i64, b: i64) -> i64 { a + b }";
+    let (got, asked, spent) = ask(&[cannot, can]);
+    assert!(got.contains("fn add") && !got.contains("sorry"), "{got}");
+    let last = asked[1]["messages"].as_array().unwrap().last().unwrap()["content"].clone();
+    let last = last.as_str().unwrap();
+    assert!(
+        last.starts_with("Write a function that adds.") && last.contains("you can write code of every kind"),
+        "{last}"
+    );
+    assert!(!last.contains("Call "), "{last}");
+    assert_eq!(spent.answers, 1, "the person got one");
+    let (got, asked, _) = ask(&[cannot, cannot, can]);
+    assert_eq!(asked.len(), 2);
+    assert!(
+        got.contains("sorry") && got.contains("Another model may do this better."),
+        "{got}"
+    );
+}
+
+#[test]
 fn docker_is_told_again_when_it_forgot_the_window() {
     let no = json!({ "error": { "type": "exceed_context_size_error", "message": "the request exceeds it" } });
     let stand = Stand::with(&[(400, no.to_string()), (200, words("Hello"))]);

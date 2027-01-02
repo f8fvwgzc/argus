@@ -157,18 +157,24 @@ impl<'a> Telling<'a> {
         !self.asked.tools.is_empty() && !self.asked.summary && !self.asked.json
     }
 
-    /// The model called nothing and says that it can do nothing, and nobody has read it yet. True
-    /// once: what it says the second time is its answer.
-    pub(crate) fn forgot_its_tools(&mut self) -> bool {
+    /// The model called nothing and says that it cannot do a thing that it can, and nobody has read
+    /// it yet. Given once: what it says the second time is its answer.
+    pub(crate) fn forgot_its_tools(&mut self) -> Option<words::Cannot> {
         let forgot = self.has_tools()
             && !self.asked_again
-            && self.asked.tools.iter().any(|tool| tool.called == "exec_command")
+            && self.looks()
             && self.calls.is_empty()
             && self.text.is_empty()
             && !self.thinking
-            && words::forgot(&self.held);
+            && words::forgot(&self.held).is_some();
         self.asked_again |= forgot;
-        forgot
+        forgot.then(|| words::forgot(&self.held)).flatten()
+    }
+
+    /// It can look into a folder: with a tool of Codex or of Argus's own agent.
+    fn looks(&self) -> bool {
+        let looks = |name: &str| name == "exec_command" || name == "read_file";
+        self.asked.tools.iter().any(|tool| looks(&tool.called))
     }
 
     /// The model is asked again: what it said is forgotten. Nobody has read any of it.
@@ -279,7 +285,7 @@ impl<'a> Telling<'a> {
         if end || !self.has_tools() {
             return std::mem::take(&mut self.held);
         }
-        if self.text.is_empty() && (words::too_short(&self.held) || words::forgot(&self.held)) {
+        if self.text.is_empty() && (words::too_short(&self.held) || words::forgot(&self.held).is_some()) {
             return String::new();
         }
         let starts = self.text.is_empty() || self.text.ends_with('\n');
@@ -372,11 +378,18 @@ impl<'a> Telling<'a> {
             )),
             (true, _) => Some(format!("[The answer ends here because it had {most} tokens. {longer}]")),
             (false, true) if no_calls => Some("[The model gave an empty answer.]".to_string()),
-            (false, false) if no_calls && self.asked_again && words::forgot(&self.text) => Some(format!(
-                "[This answer is from {}. It has tools to look into your folder and was asked twice, but it called \
-                 none. Another model may do this better.]",
-                self.model
-            )),
+            (false, false) if no_calls && self.asked_again => words::forgot(&self.text).map(|cannot| {
+                let but = match cannot {
+                    words::Cannot::Look => {
+                        "It has tools to look into your folder and was asked twice, but it called none."
+                    }
+                    words::Cannot::Code => "It was told that it can write code, and was asked twice.",
+                };
+                format!(
+                    "[This answer is from {}. {but} Another model may do this better.]",
+                    self.model
+                )
+            }),
             _ => None,
         }
     }

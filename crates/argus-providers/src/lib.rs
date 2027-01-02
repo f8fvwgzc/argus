@@ -30,7 +30,7 @@ mod talk;
 pub use catalog::{anthropic_client, anthropic_error, http_error, read_text, unreachable};
 pub use cli::sign_in_command;
 pub use model::{Model, ProviderId, Rule, Use, Work};
-pub use near::{Near, Nearby, LOCAL};
+pub use near::{Near, Nearby, Spent, LOCAL};
 pub use route::{Ask, Route};
 pub use secrets::{write_private, Secret};
 pub use talk::{Answer, ApiAsk, Heard, NoAnswer, Tokens, WorkAsk, WorkEnd, Worked};
@@ -246,6 +246,11 @@ impl Providers {
     /// The models of this computer.
     pub fn near(&self) -> Vec<Near> {
         self.near.get().map(|near| near.models()).unwrap_or_default()
+    }
+
+    /// What the model `id` of this computer took for its answers so far.
+    pub fn spent(&self, id: &str) -> Option<Spent> {
+        self.near.get()?.spent(id)
     }
 
     /// Where to ask for the model of `pick`.

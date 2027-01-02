@@ -6,6 +6,7 @@
 //! The agent reads in the folder that was chosen. It changes files only in a worktree: that of the
 //! chat, made with the first message that lets it, or the chosen folder when it is one already.
 
+mod light;
 mod turn;
 
 use crate::model::Mode;

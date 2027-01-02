@@ -1,7 +1,7 @@
 //! One turn of Argus's own agent in a chat: the folder it works in, what it is told, and what came
 //! of it. It runs on a thread of its own, so the page shows the message at once.
 
-use super::{is_same, repository, Chat, FULL, LAST_MAX, SHORTER};
+use super::{is_same, light, repository, Chat, FULL, LAST_MAX, SHORTER};
 use crate::own::{whole, OwnTurn, LIMIT};
 use crate::run::Refused;
 use crate::start::INDEX_WAIT;
@@ -10,7 +10,7 @@ use crate::talk::Talk;
 use crate::{lock, prompt, BriefAsk, Host, ProjectInfo, Shared};
 use anyhow::{bail, Result};
 use argus_projects::{checkout, one_line};
-use argus_providers::{Tokens, WorkAsk, WorkEnd, Worked};
+use argus_providers::{Spent, Tokens, WorkAsk, WorkEnd, Worked};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,18 +29,23 @@ const CHANGED: &str = "What you changed for it is in this worktree. See it with 
 
 const READS: &str = "\
 Answer the developer's message. Look up in the code what you need, and answer with facts from it, naming files and \
-functions. You can only read here: change nothing. When the message asks for a change, say what you would change, and \
-that the developer can allow it with the button under the message box.";
+functions. You can write code: when the message asks for some, put all of it into your answer. Only the files of the \
+project stay as they are in this chat. When one should change, show the code for it and name the file, and say that the \
+developer can let you change files with the button under the message box.";
 const WRITES: &str = "\
 Do what the developer's message asks. A question only needs an answer. For a change, change the files with your tools \
 instead of writing down what should be done. You work in a git worktree that is there for this chat alone. Leave every \
 change uncommitted: the developer looks at it first.";
+const TALKS: &str = "\
+Answer the developer's message in one or two short sentences, and use no tools: it names nothing to look up or to change. \
+You are a coding agent. You can explain this project, find things in it and write code of every kind. When you are asked \
+whether you can, say yes and ask what it is to be.";
 
 /// What the turn came to.
 struct Done {
     worked: Worked,
-    /// The folder it worked in and whether it was told to write, when it began at all.
-    told: Option<bool>,
+    /// What its conversation was told that it may do, when it began at all.
+    told: Option<Option<bool>>,
 }
 
 /// Start the turn. `steps` has the message and is what shows of it.
@@ -63,6 +68,8 @@ pub(super) fn start(
             steps: &steps,
             talk: &talk,
             cancel: &cancel,
+            spent: Some(host.providers().spent(&chat.pick.model).unwrap_or_default()),
+            model: chat.pick.model.clone(),
         };
         // A panic must not leave a turn that never ends.
         let done = catch_unwind(AssertUnwindSafe(|| turn.run(chat, &text)));
@@ -85,6 +92,9 @@ struct Turn<'a> {
     steps: &'a Mutex<Steps>,
     talk: &'a Talk,
     cancel: &'a Arc<AtomicBool>,
+    /// The model, and what it had taken before this turn.
+    model: String,
+    spent: Option<Spent>,
 }
 
 impl Turn<'_> {
@@ -100,25 +110,32 @@ impl Turn<'_> {
         if is_full && chat.thread.is_some() {
             self.note(SHORTER);
         }
+        // A conversation that began with a greeting was told nothing yet.
+        let talks = light::names_nothing(text) && (thread.is_none() || chat.told.is_none());
         let prompt = match &thread {
-            Some(_) => self.next(&chat, &dir, text),
-            None => self.first(&chat, &project, &dir, text, room)?,
+            _ if talks => talked(&self.before(&chat, thread.is_none(), room), text),
+            Some(_) if chat.told.is_some() => self.next(&chat, &dir, text),
+            _ => self.first(&chat, &project, &dir, text, thread.is_none(), room)?,
         };
+        let told = (!talks).then_some(chat.writes);
         self.wanted()?;
         self.shared.runs.works_at(&chat.id, &dir)?;
         let worked = self.ask(&project, &dir, &chat, thread.clone(), prompt);
         if !worked.thread_lost || thread.is_none() {
             return Ok(Done {
                 worked,
-                told: Some(chat.writes),
+                told: Some(told),
             });
         }
         // Its conversation was over after all, and nothing was asked.
-        let prompt = self.told(&chat, &project, &dir, text, room);
+        let prompt = match talks {
+            true => talked(&self.before(&chat, true, room), text),
+            false => self.told(&chat, &project, &dir, text, true, room),
+        };
         let worked = self.ask(&project, &dir, &chat, None, prompt);
         Ok(Done {
             worked,
-            told: Some(chat.writes),
+            told: Some(told),
         })
     }
 
@@ -187,17 +204,48 @@ impl Turn<'_> {
 
     /// What the agent is told with the first message of a conversation, once the first index of the
     /// project is there.
-    fn first(&self, chat: &Chat, project: &ProjectInfo, dir: &Path, text: &str, room: u64) -> Result<String> {
+    fn first(
+        &self,
+        chat: &Chat,
+        project: &ProjectInfo,
+        dir: &Path,
+        text: &str,
+        is_new: bool,
+        room: u64,
+    ) -> Result<String> {
         let deadline = Instant::now() + INDEX_WAIT;
         while self.host.indexing(project, dir) && Instant::now() < deadline {
             self.shared.runs.set_last(&chat.id, "Reading the code");
             self.wanted()?;
             std::thread::sleep(Duration::from_millis(50));
         }
-        Ok(self.told(chat, project, dir, text, room))
+        Ok(self.told(chat, project, dir, text, is_new, room))
     }
 
-    fn told(&self, chat: &Chat, project: &ProjectInfo, dir: &Path, text: &str, room: u64) -> String {
+    /// What was said before, for a conversation that is new and does not know it; else "".
+    fn before(&self, chat: &Chat, is_new: bool, room: u64) -> String {
+        let most = match room {
+            0 => TOLD_MAX,
+            room => (room / 4 * PER_TOKEN).min(TOLD_MAX),
+        };
+        let asked = lock(self.steps).asked;
+        let before = match is_new {
+            true => self.talk.last_said(asked, most as usize),
+            false => Vec::new(),
+        };
+        if before.is_empty() {
+            return String::new();
+        }
+        let said = before.iter().map(|(who, text)| format!("{who}: {text}"));
+        let said = said.collect::<Vec<_>>().join("\n\n");
+        let changed = chat.worktree.as_ref().map(|_| format!("\n\n{CHANGED}"));
+        format!(
+            "What was said in this chat before, the last of it:\n\n{said}{}\n\n",
+            changed.unwrap_or_default()
+        )
+    }
+
+    fn told(&self, chat: &Chat, project: &ProjectInfo, dir: &Path, text: &str, is_new: bool, room: u64) -> String {
         let brief = self.host.brief(&BriefAsk {
             project,
             root: dir,
@@ -205,22 +253,12 @@ impl Turn<'_> {
             contexts: &[],
             skip: &chat.id,
         });
-        let most = match room {
-            0 => TOLD_MAX,
-            room => (room / 4 * PER_TOKEN).min(TOLD_MAX),
-        };
-        let before = self.talk.last_said(lock(self.steps).asked, most as usize);
         let mut parts: Vec<String> = brief.text.into_iter().collect();
         parts.push(rule(chat.writes).to_string());
-        if !before.is_empty() {
-            let said = before.iter().map(|(who, text)| format!("{who}: {text}"));
-            let said = said.collect::<Vec<_>>().join("\n\n");
-            parts.push(format!("What was said in this chat before, the last of it:\n\n{said}"));
-            if chat.worktree.is_some() {
-                parts.push(CHANGED.to_string());
-            }
-        }
-        parts.push(format!("The developer's message:\n\n{text}"));
+        parts.push(format!(
+            "{}The developer's message:\n\n{text}",
+            self.before(chat, is_new, room)
+        ));
         self.with_skills(parts.join("\n\n"), dir, text, true)
     }
 
@@ -253,6 +291,12 @@ impl Turn<'_> {
             began.elapsed().as_secs(),
             worked.requests,
         );
+        if let Some(pace) = self.spent.and_then(|before| {
+            let now = self.host.providers().spent(&self.model)?;
+            now.since(&before)
+        }) {
+            lock(self.steps).pace(pace);
+        }
         let tokens = Some(worked.tokens).filter(|tokens| *tokens != Tokens::default());
         lock(self.steps).end(self.host, is_ok, tokens, why.as_deref());
         let size = worked.thread.as_deref().and_then(|thread| self.host.size_of(thread));
@@ -263,7 +307,7 @@ impl Turn<'_> {
             chat.error = why.clone().unwrap_or_default();
             if let Some(told) = told {
                 // One that was lost is forgotten, and what it was told with it.
-                (chat.thread, chat.told) = (worked.thread, (worked.requests > 0).then_some(told));
+                (chat.thread, chat.told) = (worked.thread, told.filter(|_| worked.requests > 0));
                 chat.size = size.unwrap_or_default();
             }
             if let Some(answer) = &worked.answer {
@@ -275,6 +319,10 @@ impl Turn<'_> {
         }
         self.shared.runs.end(id, stopped, why);
     }
+}
+
+fn talked(before: &str, text: &str) -> String {
+    format!("{TALKS}\n\n{before}The developer's message:\n\n{text}")
 }
 
 fn rule(writes: bool) -> &'static str {

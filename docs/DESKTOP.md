@@ -473,13 +473,19 @@ An update or a restart of Argus stops a chat that is at work. Write to it, and i
 under **Argus agent**. Where Codex cannot be used it is chosen already. [Argus's own agent](#arguss-own-agent) works
 with it. No Codex is started, no key is needed, and nothing of it goes to OpenAI.
 
-- **Read only**: it looks things up in the project and answers.
+- **Read only**: it looks things up in the project and answers. Code that you ask for stands in the answer; no file changes.
 - **Work in a worktree**: it changes files and, on a Mac, runs tests in its closed box. It always works in a git worktree of
   this chat, on a branch `argus/chat-<first words>`. It commits nothing: open **Changes** from the line under the title, look at
   it, and commit, push and open a pull request there. It does not ask in between.
 - You can change that, and the model, between two messages. Another model of this computer goes on with a short form of the
   chat.
 - While it works, a message has to wait. **Stop** ends the work; what is already changed stays.
+- A greeting, or a question such as "Can you write code?", goes to the model without code of the project, so a small model
+  answers sooner. What Argus knows about the code comes with the first message that names something.
+- **Why it takes long.** Until the first word the chat says "The model loads and reads". A model that was not used for a
+  while is loaded into memory first, and then it reads all that it is sent. The line under the answer says after how
+  many seconds the first words came, and how many tokens a second it wrote. When these numbers are bad, a smaller form of
+  the model helps most: see **Smaller form** under [Models on this computer](#models-on-this-computer).
 - **How full it is** stands under the title. At the second number, which is three fifths of the model's window, the next
   message begins a new conversation with the last of what was said. What you read in the chat stays. **Compact now** does
   the same earlier.
@@ -490,8 +496,9 @@ with it. No Codex is started, no key is needed, and nothing of it goes to OpenAI
 Argus keeps these chats in its own data on this computer. A restart of Argus cuts off a turn; the chat says so, and your
 next message goes on.
 
-Models that fit on a laptop are much weaker at coding than the large ones. This was tried with a program that stands in for
-such a model, not with a real one.
+Models that fit on a laptop are much weaker at coding than the large ones. This was tested with a program that stands in for
+such a model. A real Qwen2.5-Coder with 7 billion parameters has answered in such a chat; how good its code is was not
+measured.
 
 **What Codex's own app has and Argus does not**, by OpenAI's documentation of December 2026:
 
