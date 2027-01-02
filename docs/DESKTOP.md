@@ -1404,6 +1404,11 @@ Settings → **AI providers** → **Models on this computer**:
    its release page on GitHub and compares its checksum.
 4. **Try it** asks the model one short question.
 
+**Does it work?** The row of each model says which program runs it, and when it answered last, in Codex too: how much it
+read, how much of that came from its cache, and how fast it wrote. When there was no answer, the row says why. A model
+that Docker, Ollama or LM Studio runs does not need llama.blood. Then the row of llama.blood says that it works and has
+nothing to do.
+
 **Use it in Codex.** In the terminal: `codex -m local/<name>`, the line that the card shows and can copy, or `/model` and the
 entry that ends with "(this computer)". The menu shows a new model within five minutes, `-m` works at once. With an API key
 Codex asks for no list of models, so there only `-m` works. In Argus it stands beside the other models of Codex: in a

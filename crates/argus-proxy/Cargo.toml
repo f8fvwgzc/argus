@@ -43,7 +43,7 @@ argus-local = { path = "../argus-local" }
 regex = "1.13.1"
 # Reads Codex's config.toml (read-only) to tell which configuration entry a tool comes from.
 toml = { version = "1.2.1", default-features = false, features = ["std", "serde", "parse"] }
-argus-providers = { version = "0.10.3", path = "../argus-providers" }
+argus-providers = { version = "0.10.4", path = "../argus-providers" }
 # Names the file that keeps a whole output after its content.
 blake3.workspace = true
 

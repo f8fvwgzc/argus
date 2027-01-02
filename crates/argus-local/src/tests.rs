@@ -152,7 +152,11 @@ impl Home {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().to_path_buf();
         let program = home.join("llama-blood-server");
-        let script = format!("#!/bin/sh\necho \"$@\" >> '{}/started'\n{script}\n", home.display());
+        let script = format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && echo 'llama-blood-server 1.0.0' && exit\n\
+             echo \"$@\" >> '{}/started'\n{script}\n",
+            home.display()
+        );
         std::fs::write(&program, script).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         for name in ["one", "two"] {
@@ -324,6 +328,70 @@ fn a_server_that_cannot_start_says_why() {
     assert!(silent.ask("local/one").got.contains("there is no program at"));
     std::fs::remove_file(silent.dir.path().join("two.gguf")).unwrap();
     assert!(silent.ask("local/two").got.contains("two.gguf cannot be read"));
+}
+
+#[test]
+fn the_card_says_who_runs_a_model_and_when_it_answered() {
+    let stand = Stand::saying("Hello");
+    let home = Home::of(&stand);
+    let says = || home.state()["server"]["text"].as_str().unwrap().to_string();
+    let state = home.state();
+    assert_eq!(
+        (&state["program"]["version"], &state["program"]["problem"]),
+        (&json!("1.0.0"), &Value::Null)
+    );
+    assert_eq!(state["models"][0]["by"], "llama.blood");
+    assert_eq!(
+        says(),
+        "It works. It starts when you ask one of its 2 models, and ends after 10 minutes without a question."
+    );
+    assert!(home.starts().is_empty(), "a question for its version starts no model");
+
+    // Another program runs the only model: then llama.blood is not missing.
+    for id in ["one", "two"] {
+        home.post(&format!("local-models/model/{id}"), json!({ "remove": true }))
+            .unwrap();
+    }
+    assert!(says().starts_with("It works. Add a Llama or Qwen3 model below"));
+    home.post(
+        "local-models/add",
+        json!({ "address": stand.address(), "served": "qwen/qwen3-8b" }),
+    )
+    .unwrap();
+    let state = home.state();
+    let name = state["models"][0]["name"].as_str().unwrap();
+    assert_eq!(state["models"][0]["by"], Value::Null);
+    assert_eq!(
+        says(),
+        format!(
+            "It works, and has nothing to do: another server runs {name}. llama.blood is only for Llama and Qwen3 files."
+        )
+    );
+    let docker = home.local.keeper("http://127.0.0.1:9777/engines/v1");
+    assert_eq!(docker, Some(found::DOCKER));
+
+    // What Codex asked after a try is the newer answer.
+    home.post("local-models/model/qwen3-8b/try", json!({})).unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    while home.state()["tried"]["state"] != "ok" && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(home.state()["tried"]["state"], "ok");
+    assert!(home.ask("local/qwen3-8b").got.contains("Hello"));
+    let state = home.state();
+    assert_eq!(state["tried"], Value::Null);
+    assert_eq!(
+        (&state["last"]["id"], &state["last"]["ok"]),
+        (&json!("qwen3-8b"), &json!(true))
+    );
+    assert_eq!(state["last"]["minutes"], 0);
+
+    // One that the system does not let run is not called installed.
+    std::fs::write(home.dir.path().join("llama-blood-server"), "#!/bin/sh\nkill -9 $$\n").unwrap();
+    assert_eq!(
+        home.state()["program"]["problem"],
+        "llama.blood does not start on this computer: the system ended it at its start."
+    );
 }
 
 #[test]

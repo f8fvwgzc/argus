@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.10.4 (2027-01-02)
+
+The card "Models on this computer" says which program runs a model, and whether it works.
+
+**Fixed**
+
+- **The row of a model has its last answer**, from Codex too: when it was, how much the model read, how much of that came
+  from its cache, and how fast it wrote. When there was no answer, the row says why. The engine knew this before, but the
+  app did not show it.
+- **llama.blood no longer looks as if something were missing.** Its row said "No model is in memory. It starts with the
+  first request", also when Docker runs your model and llama.blood is never asked. Now it says that it works and has
+  nothing to do, and which program runs your model.
+
+**New**
+
+- Argus asks llama.blood for its version. Its row shows it, or says that the program does not start on this computer.
+- The row of a model names the program that runs it: llama.blood, Docker, Ollama or LM Studio.
+
+**Tested** with the real Codex 0.180.0 and the real llama.blood 1.0.0, and with a program that stands in for Docker's
+server. 1,244 tests of the changed parts of the engine and all 1,036 of the app pass. Docker's own server with a real
+model was not tried here.
+
 ## v0.10.3 (2027-01-02)
 
 For open-weight models that Docker keeps: they start, or Argus says why not.

@@ -93,7 +93,8 @@ so far, with the range the answer may lie in, or that they do not prove anything
 
 ## What is new
 
-0.10.3 is for models that Docker keeps. Argus finds Docker at any port, tells it a length of conversation that fits
+In 0.10.4 the card of your own models says which program runs each of them, when it answered last, and why when it did
+not. 0.10.3 is for models that Docker keeps. Argus finds Docker at any port, tells it a length of conversation that fits
 into the memory, and says in plain words why a model did not start. For a model that needs too much memory it looks for
 a smaller form, which Docker fetches after your click ([how it works](docs/DESKTOP.md#models-on-this-computer)).
 

@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use super::page::part_head;
 use crate::api::ApiError;
 use crate::api::local::{
-    Found, Getting, Installed, LocalModel, LocalModels, Offer, Served, Smaller, local_call, local_model_path,
+    Found, Getting, Installed, Last, LocalModel, LocalModels, Offer, Served, Smaller, local_call, local_model_path,
     local_path, served_path,
 };
 use crate::state::{AppState, SettingsPage};
@@ -287,8 +287,13 @@ impl Here {
 
     fn program(&self, all: &LocalModels, p: &Palette, cx: &Context<Self>) -> AnyElement {
         if let Some(offer) = &all.program.offer {
+            let elsewhere = !all.models.is_empty() && all.models.iter().all(|model| model.address.is_some());
             let about = format!(
-                "Runs model files on this computer. {}, {}.",
+                "{} {}, {}.",
+                match elsewhere {
+                    true => "Your models do not need it: it is only for Llama and Qwen3 files.",
+                    false => "Runs Llama and Qwen3 files on this computer.",
+                },
                 offer.size,
                 offer.about.trim_end_matches('.')
             );
@@ -297,12 +302,11 @@ impl Here {
         let running = matches!(all.server.state.as_str(), "starting" | "running");
         let stop = running.then(|| self.sends("local-stop".into(), "Stop", "stop", json!({}), cx));
         let text = all.program.problem.clone().unwrap_or_else(|| all.server.text.clone());
-        setting_row(
-            "llama.blood",
-            Some(text.into()),
-            div().children(stop).into_any_element(),
-            p,
-        )
+        let name = match &all.program.version {
+            Some(version) => format!("llama.blood {version}"),
+            None => "llama.blood".to_string(),
+        };
+        setting_row(name, Some(text.into()), div().children(stop).into_any_element(), p)
     }
 
     /// What a click fetches, or how far it is.
@@ -437,7 +441,13 @@ impl Here {
             Some(_) if asking => Some("It reads the question.".to_string()),
             Some(tried) if tried.state == "ok" => Some(format!("It answered: {}", tried.text)),
             Some(tried) => Some(tried.text.clone()),
-            None => model.note.clone(),
+            None => {
+                let last = all.last.as_ref().filter(|last| last.id == model.id);
+                // Why it gave no answer has the advice in it already.
+                let note = model.note.clone().filter(|_| last.is_none_or(|last| last.ok));
+                let lines: Vec<String> = last.map(last_line).into_iter().chain(note).collect();
+                (!lines.is_empty()).then(|| lines.join(" "))
+            }
         };
         let smaller = self.look_smaller(model.smaller.as_ref(), all, cx);
         let controls = smaller.into_iter().chain([
@@ -701,11 +711,29 @@ fn size_words(tokens: u32, needs_gb: Option<&str>) -> String {
 }
 
 fn model_line(model: &LocalModel) -> String {
-    match (&model.address, &model.needs_gb) {
-        (Some(address), Some(gb)) => format!("{} · runs at {} · {gb} GB of memory", model.slug, bare(address)),
-        (Some(address), None) => format!("{} · runs at {}", model.slug, bare(address)),
-        (None, Some(gb)) => format!("{} · {gb} GB of memory", model.slug),
-        (None, None) => model.slug.clone(),
+    let runs = match (&model.by, &model.address) {
+        (Some(by), Some(address)) => Some(format!("{by} runs it at {}", bare(address))),
+        (None, Some(address)) => Some(format!("runs at {}", bare(address))),
+        (Some(by), None) => Some(format!("{by} runs it")),
+        (None, None) => None,
+    };
+    let needs = model.needs_gb.as_ref().map(|gb| format!("{gb} GB of memory"));
+    let parts = std::iter::once(model.slug.clone()).chain(runs).chain(needs);
+    parts.collect::<Vec<_>>().join(" · ")
+}
+
+/// When a model answered last, in Codex or here, or why it did not.
+fn last_line(last: &Last) -> String {
+    let ago = match last.minutes {
+        0 => "just now".to_string(),
+        1 => "a minute ago".to_string(),
+        minutes if minutes < 60 => format!("{minutes} minutes ago"),
+        minutes if minutes < 120 => "an hour ago".to_string(),
+        minutes => format!("{} hours ago", minutes / 60),
+    };
+    match last.ok {
+        true => format!("It works: it answered {ago}. {}", last.text),
+        false => format!("It gave no answer {ago}. {}", last.text),
     }
 }
 
@@ -748,13 +776,20 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(model_line(&served), "local/gemma3 · runs at 127.0.0.1:12434");
+        let file = LocalModel {
+            slug: "local/qwen3-4b".into(),
+            by: Some("llama.blood".into()),
+            ..Default::default()
+        };
+        assert_eq!(model_line(&file), "local/qwen3-4b · llama.blood runs it");
         let needs = LocalModel {
             needs_gb: Some("16.5".into()),
+            by: Some("Docker".into()),
             ..served
         };
         assert_eq!(
             model_line(&needs),
-            "local/gemma3 · runs at 127.0.0.1:12434 · 16.5 GB of memory"
+            "local/gemma3 · Docker runs it at 127.0.0.1:12434 · 16.5 GB of memory"
         );
         let docker = Installed {
             from: "Docker".into(),
@@ -764,6 +799,24 @@ mod tests {
         };
         assert_eq!(installed_line(&docker), "Docker · 2.5 GB · needs 8 GB of memory");
         assert!(is_address("http://localhost:1234") && !is_address("~/models/a.gguf"));
+    }
+
+    #[test]
+    fn the_last_answer_says_when_it_was() {
+        let it = |minutes, ok| Last {
+            minutes,
+            ok,
+            text: "Read 900 tokens in 1.2 s.".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            last_line(&it(0, true)),
+            "It works: it answered just now. Read 900 tokens in 1.2 s."
+        );
+        assert!(last_line(&it(1, true)).contains("answered a minute ago."));
+        assert!(last_line(&it(2, true)).contains("answered 2 minutes ago."));
+        assert!(last_line(&it(61, true)).contains("answered an hour ago."));
+        assert!(last_line(&it(125, false)).starts_with("It gave no answer 2 hours ago. Read"));
     }
 
     #[test]

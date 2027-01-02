@@ -77,7 +77,10 @@ pub trait Client {
 /// How the last answer of a local model went.
 #[derive(Debug, Clone, PartialEq)]
 struct Last {
+    /// The model's id, and its name.
+    id: String,
     model: String,
+    at: Instant,
     used: Used,
     /// Until the first word, and from there to the last.
     waited: Duration,
@@ -128,6 +131,9 @@ fn without_tools(body: &mut Value, model: &Model) {
 /// What a file says, as long as it is the same one (its length and its date).
 type Heads = HashMap<String, (Option<(u64, i64)>, Result<Head, String>)>;
 
+/// The program that was asked for its version, when, and the answer.
+type Version = (PathBuf, Option<(u64, i64)>, Instant, Result<Option<String>, String>);
+
 /// When a server was asked for its list of models, and the list if it is Docker.
 type Heard = (Instant, Option<Vec<docker::Kept>>);
 
@@ -155,6 +161,8 @@ pub struct Local {
     /// Ports of this computer where Docker listens, and the address of Hugging Face.
     ports: fn() -> Vec<u16>,
     hub: String,
+    /// What llama.blood said of itself, until its file is another one.
+    version: Mutex<Option<Version>>,
     /// Docker's models that were given their window since Argus runs.
     widened: Mutex<HashSet<String>>,
     home: PathBuf,
@@ -195,6 +203,7 @@ impl Local {
             ports: docker::ports,
             hub: "https://huggingface.co".into(),
             widened: Mutex::default(),
+            version: Mutex::default(),
             home: std::env::home_dir().unwrap_or_default(),
             servers: found::SERVERS
                 .map(|(name, address)| (name, address.to_string()))
@@ -336,8 +345,16 @@ impl Local {
             Some(Why::TooLong(_)) => "too long for its window".into(),
             Some(Why::Other(_)) => "no answer: the reason is in Settings, AI providers".into(),
         };
+        // What the model was asked from the settings is older now.
+        let mut tried = lock(&self.tried);
+        if tried.as_ref().is_some_and(|tried| tried.is_over_for(&model.id)) {
+            *tried = None;
+        }
+        drop(tried);
         *lock(&self.last) = Some(Last {
+            id: model.id.clone(),
             model: model.name.clone(),
+            at: Instant::now(),
             used,
             waited: first_word - begun,
             wrote: first_word.elapsed(),
@@ -345,6 +362,34 @@ impl Local {
             why: why.map(|why| why.text().to_string()),
         });
         told
+    }
+
+    /// The version of llama.blood at `path`, or why it does not run here.
+    fn version(&self, path: &Path) -> Result<Option<String>, String> {
+        let now = programs::identity(path);
+        let mut known = lock(&self.version);
+        match known.as_ref() {
+            // That it does not start can pass, so it is asked again after a while.
+            Some((of, then, at, version))
+                if of == path && *then == now && now.is_some() && (version.is_ok() || at.elapsed() < LIST_LASTS) =>
+            {
+                version.clone()
+            }
+            _ => {
+                let version = server::version(path);
+                *known = Some((path.to_path_buf(), now, Instant::now(), version.clone()));
+                version
+            }
+        }
+    }
+
+    /// The program that serves models at `address`, as the user calls it.
+    fn keeper(&self, address: &str) -> Option<&'static str> {
+        if address.contains("/engines/") {
+            return Some(found::DOCKER);
+        }
+        let (name, _) = self.servers.iter().find(|(_, other)| other == address)?;
+        Some(*name).filter(|name| !name.starts_with("Port"))
     }
 
     /// What the file `path` says of its model, or why it cannot be read.

@@ -38,6 +38,12 @@ pub(crate) struct Tried {
     end: Option<Result<String, String>>,
 }
 
+impl Tried {
+    pub(crate) fn is_over_for(&self, id: &str) -> bool {
+        self.id == id && self.end.is_some()
+    }
+}
+
 /// A smaller form of a model, looked for because the user asked for one.
 #[derive(Debug, Clone)]
 pub(crate) struct Looked {
@@ -148,6 +154,15 @@ impl Local {
             Ok(path) => (Some(path.display().to_string()), None),
             Err(why) => (None, Some(format!("{why}."))),
         };
+        let version = path.as_ref().map(|path| self.version(Path::new(path)));
+        let (version, problem) = match version {
+            Some(Ok(version)) => (version, None),
+            Some(Err(why)) => (
+                None,
+                Some(format!("llama.blood does not start on this computer: {why}.")),
+            ),
+            None => (None, missing),
+        };
         let offer = Offer::named(PROGRAM.id).ok().filter(|_| path.is_none());
         let offer = offer.map(
             |offer| json!({ "id": offer.id, "name": offer.name, "about": offer.about, "size": get::size(offer.bytes) }),
@@ -155,15 +170,24 @@ impl Local {
         let models: Vec<Value> = saved.models.iter().map(|model| self.shown(model, memory)).collect();
         let mut all = json!({
             "on": saved.on,
-            "program": { "set": saved.program, "path": path, "problem": missing, "offer": offer },
+            "program": { "set": saved.program, "path": path, "version": version, "problem": problem, "offer": offer },
             "idle_minutes": saved.idle_minutes,
             "disk_gb": saved.disk_gb,
             "memory_gb": gigabytes(memory),
             "models": models,
             "server": self.server.status(),
         });
+        if all["server"]["state"] == "off" && all["program"]["path"].is_string() {
+            all["server"]["text"] = json!(self.at_rest(&saved, all["program"]["version"].is_string()));
+        }
         if let Some(last) = lock(&self.last).as_ref() {
-            all["last"] = json!({ "model": last.model, "ok": last.why.is_none(), "text": last.text() });
+            all["last"] = json!({
+                "id": last.id,
+                "model": last.model,
+                "ok": last.why.is_none(),
+                "text": last.text(),
+                "minutes": last.at.elapsed().as_secs() / 60,
+            });
         }
         if let Some(tried) = lock(&self.tried).as_ref() {
             let (state, text) = match &tried.end {
@@ -200,6 +224,29 @@ impl Local {
         all
     }
 
+    /// What llama.blood is there for while it runs nothing. Most models are run by the program that
+    /// keeps them, and then nothing is missing.
+    fn at_rest(&self, saved: &Saved, works: bool) -> String {
+        let works = if works { "It works" } else { "It is installed" };
+        let (own, others): (Vec<&Model>, Vec<&Model>) = saved.models.iter().partition(|model| !model.file.is_empty());
+        let only = "llama.blood is only for Llama and Qwen3 files";
+        let whom = match (own.as_slice(), others.as_slice()) {
+            ([], []) => return format!("{works}. Add a Llama or Qwen3 model below, or download one: it runs that."),
+            ([], [one]) => {
+                let keeper = self.keeper(&one.address).unwrap_or("another server");
+                return format!("{works}, and has nothing to do: {keeper} runs {}. {only}.", one.name);
+            }
+            ([], _) => return format!("{works}, and has nothing to do: other programs run your models. {only}."),
+            ([one], _) => one.name.clone(),
+            (many, _) => format!("one of its {} models", many.len()),
+        };
+        let minutes = match saved.idle_minutes {
+            1 => "a minute".to_string(),
+            minutes => format!("{minutes} minutes"),
+        };
+        format!("{works}. It starts when you ask {whom}, and ends after {minutes} without a question.")
+    }
+
     fn shown(&self, model: &Model, memory: u64) -> Value {
         let mut shown = json!({
             "id": model.id,
@@ -213,6 +260,7 @@ impl Local {
         if model.file.is_empty() {
             shown["address"] = json!(model.address);
             shown["served"] = json!(model.served);
+            shown["by"] = json!(self.keeper(&model.address));
             let there = is_there(&model.address);
             let root = there.then(|| self.docker(&model.address)).flatten();
             let head = root.as_ref().and_then(|root| self.kept(root, &model.served));
@@ -233,6 +281,7 @@ impl Local {
             }
         } else {
             shown["file"] = json!(model.file);
+            shown["by"] = json!("llama.blood");
             // Argus fetched it, so it deletes it with the model.
             shown["own"] = json!(self.is_fetched(&model.file));
             match self.head(&model.file) {

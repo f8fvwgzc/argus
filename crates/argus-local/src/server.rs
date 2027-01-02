@@ -23,6 +23,8 @@ pub(crate) const PROGRAM: &str = "llama-blood-server";
 /// What the server was started as, so that one which outlived its Argus is found again.
 const LEFT: &str = "local-server.json";
 const LISTENS: &str = "listening on http://127.0.0.1:";
+/// For `--version`, the first time too, when macOS looks at the program.
+const VERSION_MAX: Duration = Duration::from_secs(5);
 /// Reading the weights from a slow disk takes its time.
 const START_MAX: Duration = Duration::from_secs(180);
 /// How often who waits says that it still does.
@@ -366,7 +368,7 @@ impl Server {
             }),
             _ => match &seat.failed {
                 Some(why) => json!({ "state": "failed", "text": why }),
-                None => json!({ "state": "off", "text": "No model is in memory. It starts with the first request." }),
+                None => json!({ "state": "off", "text": "No model is in memory." }),
             },
         }
     }
@@ -435,6 +437,23 @@ fn last_words(said: &Said) -> Option<String> {
     let line = line.trim();
     let end = if line.ends_with(['.', '!', '?']) { "" } else { "." };
     Some(format!("{line}{end}"))
+}
+
+/// What the program at `path` says of itself: its version, or why it does not run here.
+pub(crate) fn version(path: &Path) -> Result<Option<String>, String> {
+    let mut command = Command::new(path);
+    command.arg("--version");
+    match process::output(command, VERSION_MAX) {
+        Ok(said) if said.ok => {
+            let word = said.stdout.split_whitespace().last().map(String::from);
+            Ok(word.filter(|word| word.len() < 20 && word.starts_with(|c: char| c.is_ascii_digit())))
+        }
+        Ok(said) if said.code.is_none() => Err("the system ended it at its start".into()),
+        // Another build of it may not know the question.
+        Ok(_) => Ok(None),
+        Err(why) if why.kind() == std::io::ErrorKind::TimedOut => Ok(None),
+        Err(why) => Err(why.to_string()),
+    }
 }
 
 /// Where the server is: at the place the user gave, at `own`, where Argus puts the one that it

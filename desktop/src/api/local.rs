@@ -24,6 +24,8 @@ wire! {
     /// llama.blood, the program that runs a model file.
     pub struct Program {
         pub path: Option<String>,
+        /// What the program says when it is asked, so it runs on this computer.
+        pub version: Option<String>,
         pub problem: Option<String>,
         /// What a click installs, when it is not here.
         pub offer: Option<Offer>,
@@ -42,6 +44,8 @@ wire! {
         /// Argus fetched the file, and deletes it with the model.
         pub own: bool,
         pub address: Option<String>,
+        /// The program that runs it: `Docker`, `llama.blood`.
+        pub by: Option<String>,
         pub note: Option<String>,
         pub problem: Option<String>,
         /// What `POST local-models/smaller` wants to look for a smaller form of it.
@@ -60,9 +64,13 @@ wire! {
     }
 
     pub struct Last {
+        /// The model's id, and its name.
+        pub id: String,
         pub model: String,
         pub ok: bool,
         pub text: String,
+        /// How long ago it ended.
+        pub minutes: u64,
     }
 
     pub struct Tried {
