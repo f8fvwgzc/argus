@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    AnyElement, Context, Div, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::Button;
@@ -43,8 +43,6 @@ const ROWS: usize = 6;
 /// Projects listed next to the other column, at least and at most.
 const PROJECTS: (usize, usize) = (4, 20);
 
-/// The page is at most this wide. It begins on the margin of every page, in a wider window too.
-const WIDEST: f32 = 1600.;
 /// Cards stand in two columns from this content width on.
 const TWO_COLUMNS: f32 = 980.;
 /// What a card takes from the width of its content: two lines and [`theme::LG`] on both sides.
@@ -228,9 +226,10 @@ fn ranked(models: &[ModelUse], value: fn(&ModelUse) -> i64) -> Vec<(&ModelUse, i
 // Widths and heights
 // ------------------------------------------------------------------------------------------
 
-/// Widths of the page and of one of its two columns, in a window with `room` px for them.
+/// Widths of the page and of one of its two columns, in a window with `room` px for them. The page
+/// takes all of them, with the sidebar hidden too: nothing is left empty at the right.
 fn widths(room: f32, wide: bool) -> (f32, f32) {
-    let page = room.min(WIDEST);
+    let page = room;
     let column = if wide {
         ((page - f32::from(theme::LG)) / 2.).floor()
     } else {
@@ -674,7 +673,7 @@ impl OverviewView {
             })
             .on_click(move |_, _, cx| state.update(cx, |s, cx| s.select_project_sessions(id.clone(), cx)))
         });
-        card("Projects", "", None, v_flex().children(none).children(rows), p)
+        last_card("Projects", v_flex().children(none).children(rows), p)
     }
 
     fn live_now(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
@@ -687,10 +686,8 @@ impl OverviewView {
             };
             quiet(words, p)
         });
-        card(
+        last_card(
             "Live now",
-            "",
-            None,
             v_flex()
                 .children(none)
                 .children(self.sessions.iter().map(|session| self.live_row(session, p))),
@@ -827,6 +824,25 @@ fn beside(left: AnyElement, right: AnyElement, wide: bool) -> AnyElement {
         .into_any_element()
 }
 
+/// Two stacks side by side that end at the same height: a last card that may grow ([`last_card`])
+/// takes what its stack is shorter than the other one.
+fn columns(left: impl IntoIterator<Item = AnyElement>, right: impl IntoIterator<Item = AnyElement>) -> AnyElement {
+    let half = |parts: Vec<AnyElement>| v_flex().flex_1().min_w_0().gap(theme::LG).children(parts);
+    div()
+        .flex()
+        .w_full()
+        .flex_none()
+        .gap(theme::LG)
+        .child(half(left.into_iter().collect()))
+        .child(half(right.into_iter().collect()))
+        .into_any_element()
+}
+
+/// A [`card`] that reaches down to the end of its column.
+fn last_card(title: &'static str, body: impl IntoElement, p: &Palette) -> AnyElement {
+    pane(title, "", None, body, p).flex_grow(1.).into_any_element()
+}
+
 /// A card: its name, a quiet sentence, something on the right, and what is in it.
 fn card(
     title: &'static str,
@@ -835,6 +851,16 @@ fn card(
     body: impl IntoElement,
     p: &Palette,
 ) -> AnyElement {
+    pane(title, caption, right, body, p).into_any_element()
+}
+
+fn pane(
+    title: &'static str,
+    caption: impl Into<SharedString>,
+    right: Option<AnyElement>,
+    body: impl IntoElement,
+    p: &Palette,
+) -> Div {
     let caption: SharedString = caption.into();
     widgets::pane(p)
         .w_full()
@@ -842,7 +868,6 @@ fn card(
         .child(widgets::section_header(title, right, p))
         .when(!caption.is_empty(), |s| s.child(cache::note(caption, p)))
         .child(div().w_full().flex_none().px(theme::LG).pb(theme::LG).child(body))
-        .into_any_element()
 }
 
 /// The one line of a list without rows.
@@ -971,10 +996,9 @@ impl Render for OverviewView {
             let count = used.map_or(0, |series| ranked(&series.by_model, MEASURES[0].1).len());
             let right = right_height(used.is_some(), count, self.sessions.len());
             let projects = self.projects(rows_to_level(right, week.is_some()), column, &p, cx);
-            beside(
-                stack(week.into_iter().chain([projects])),
-                stack(mix.into_iter().chain(models).chain([live])),
-                wide,
+            columns(
+                week.into_iter().chain([projects]),
+                mix.into_iter().chain(models).chain([live]),
             )
         } else {
             let projects = self.projects(ROWS, column, &p, cx);
@@ -1174,10 +1198,11 @@ mod tests {
     }
 
     #[test]
-    fn the_page_takes_the_width_up_to_its_largest() {
+    fn the_page_takes_all_of_the_width() {
         assert_eq!(widths(700., false), (700., 700.));
         assert_eq!(widths(980., true), (980., 482.));
-        assert_eq!(widths(1800., true), (WIDEST, 792.));
+        assert_eq!(widths(1704., true), (1704., 844.));
+        assert_eq!(widths(2464., true), (2464., 1224.));
         // The names get what they need and leave most of the row to the bar.
         for (card, names) in [(482., 179.2), (692., 240.), (theme::PAGE_MIN, 240.)] {
             assert!((name_width(card) - names).abs() < 0.01, "{card}: {}", name_width(card));

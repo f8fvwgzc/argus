@@ -18,9 +18,12 @@ use crate::theme::{self, Palette};
 
 /// Weeks in the year that is shown: as many as the daemon sends.
 const WEEKS: usize = 53;
-/// The largest square of the map, and the part of its place a square takes. The rest is the gap.
-const CELL: f32 = 18.;
+/// The part of its place a square of the map takes. The rest is the gap.
 const FILL: f32 = 0.75;
+/// How high a square and its gap become. In a wider window they grow in width alone, so that the
+/// map fills its card and stays as low as the numbers around it.
+const TALL: f32 = 22.;
+const TALL_GAP: f32 = 7.;
 /// The column of the weekdays.
 pub const DAY_NAMES: f32 = 30.;
 /// Room for the name of a month.
@@ -370,19 +373,29 @@ pub struct WeekGrid {
     left: f32,
     /// A square, or the width of a bar: whole pixels, so that all are drawn equally large.
     cell: f32,
-    /// From one week to the next, and from one day to the next.
+    /// From one week to the next.
     step: f32,
+    /// Height of a square, and from one day to the next.
+    tall: f32,
+    down: f32,
 }
 
 impl WeekGrid {
     /// For a picture `width` px wide whose weeks begin after `left` px ([`DAY_NAMES`] for the map).
-    /// The last week ends at the right edge.
+    /// The last week ends at the right edge, however wide the picture is.
     pub fn fit(width: f32, left: f32) -> Self {
         let room = (width - left).max(WEEKS as f32);
-        let cell = (room / WEEKS as f32 * FILL).round().clamp(1., CELL);
-        // Squares that do not grow any more do not drift apart either.
-        let step = ((room - cell) / (WEEKS - 1) as f32).min(CELL * 1.5);
-        Self { left, cell, step }
+        let cell = (room / WEEKS as f32 * FILL).round().max(1.);
+        let step = (room - cell) / (WEEKS - 1) as f32;
+        let tall = cell.min(TALL);
+        let down = tall + (step - cell).min(TALL_GAP);
+        Self {
+            left,
+            cell,
+            step,
+            tall,
+            down,
+        }
     }
 
     /// The left edge of a week.
@@ -397,11 +410,11 @@ impl WeekGrid {
 
     /// Height of the map.
     fn height(&self) -> f32 {
-        self.step * 6. + self.cell
+        self.down * 6. + self.tall
     }
 
     fn radius(&self) -> Pixels {
-        px((self.cell / 5.).round()).max(RADIUS)
+        px((self.tall / 5.).round()).max(RADIUS)
     }
 }
 
@@ -445,7 +458,7 @@ pub fn day_map(year: &Year, grid: WeekGrid, p: &Palette) -> AnyElement {
                 .absolute()
                 .left_0()
                 // In the middle of its row of squares.
-                .top(px(grid.step * row + (grid.cell - NAME) / 2.))
+                .top(px(grid.down * row + (grid.tall - NAME) / 2.))
                 .line_height(px(NAME))
                 .child(name)
         }));
@@ -455,8 +468,9 @@ pub fn day_map(year: &Year, grid: WeekGrid, p: &Palette) -> AnyElement {
             div()
                 .id(("overview-day", week * 7 + row))
                 .flex_none()
-                .size(px(grid.step))
-                .child(div().size(px(grid.cell)).rounded(radius).bg(heat(n)))
+                .w(px(grid.step))
+                .h(px(grid.down))
+                .child(div().w(px(grid.cell)).h(px(grid.tall)).rounded(radius).bg(heat(n)))
                 .tooltip(move |window, cx| {
                     Tooltip::new(SharedString::from(format!("{} · {}", requests(n), day_name(t)))).build(window, cx)
                 })
@@ -670,28 +684,28 @@ mod tests {
         assert_eq!(year_of(&[0, 0]).notes, "");
     }
 
-    /// Widths of a card's picture: the narrowest window, half and whole pages, the widest page.
-    const WIDTHS: [f32; 7] = [448., 634., 658., 666., 874., 946., 1366.];
+    /// Widths of a card's picture: the narrowest window, half and whole pages, full screen with and
+    /// without the sidebar, a large display.
+    const WIDTHS: [f32; 9] = [448., 634., 658., 666., 874., 946., 1366., 1670., 2430.];
 
     #[test]
     fn the_weeks_take_the_width_there_is() {
         for width in WIDTHS {
             for left in [0., DAY_NAMES] {
                 let grid = WeekGrid::fit(width, left);
-                assert!(
-                    (grid.end() - width).abs() < 0.1 || grid.cell == CELL,
-                    "{width}: {grid:?}"
-                );
-                assert!(grid.end() <= width + 0.1, "{width}: {grid:?}");
+                assert!((grid.end() - width).abs() < 0.1, "{width}: {grid:?}");
                 assert_eq!(grid.cell.fract(), 0., "whole pixels");
             }
         }
-        // The squares grow with the page, up to their largest, which still fills the widest page.
-        let cells = [634., 946., 1366.].map(|width| WeekGrid::fit(width, DAY_NAMES).cell);
-        assert_eq!(cells, [9., 13., CELL]);
-        assert!(WeekGrid::fit(1366., DAY_NAMES).end() > 1365.);
-        // Beyond that they stay together at the left, and no width breaks them.
-        assert_eq!(WeekGrid::fit(4000., 0.).step, CELL * 1.5);
+        // The squares grow with the page. Beyond their largest height they grow in width alone.
+        let cells = [634., 946., 1366., 2430.].map(|width| {
+            let grid = WeekGrid::fit(width, DAY_NAMES);
+            (grid.cell, grid.tall)
+        });
+        assert_eq!(cells, [(9., 9.), (13., 13.), (19., 19.), (34., TALL)]);
+        let highest = WeekGrid::fit(4000., 0.).height();
+        assert_eq!(highest, (TALL + TALL_GAP) * 6. + TALL);
+        // No width breaks them.
         assert!(WeekGrid::fit(0., DAY_NAMES).cell >= 1.);
     }
 
@@ -708,8 +722,8 @@ mod tests {
                 assert!(from + grid.cell < to, "a square is in its place, with a gap after it");
             }
             // The last places reach over the edge by one gap, which the margin of a card holds.
-            assert!(grid.x(WEEKS) - width < f32::from(theme::LG) / 2.);
-            assert!(grid.step * 7. - grid.height() < f32::from(theme::LG) / 2.);
+            assert!(grid.x(WEEKS) - width < f32::from(theme::LG));
+            assert!(grid.down * 7. - grid.height() < f32::from(theme::LG) / 2.);
         }
     }
 

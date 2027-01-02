@@ -186,7 +186,7 @@ itself.
 
 **Pages**
 
-- **Dashboard** (at most 1,600 px wide, from the margin every page has): five numbers for 24 hours, 7 days or 30 days
+- **Dashboard** (the whole width of the window, with the sidebar hidden too): five numbers for 24 hours, 7 days or 30 days
   (tokens saved, cached input, input, output, requests); **Activity**, the year as a map of 53 weeks with the
   streak and the busiest day, over the whole width; **Over time**, the year as weekly bars in the four colours of
   the token mix, next to the bars of the chosen range; then two columns: the last 7 days against the 7 before and

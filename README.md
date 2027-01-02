@@ -94,6 +94,7 @@ so far, with the range the answer may lie in, or that they do not prove anything
 
 ## What is new
 
+0.10.7 lets the Dashboard fill the window, with the sidebar hidden too.
 0.10.6 repairs the alignment of the new window: one gap between all tabs, one line at the top, and the button of the
 sidebar at one place on every page.
 0.10.5 has a new layout with one place for projects. A project is a folder you open; Argus finds the repositories in it

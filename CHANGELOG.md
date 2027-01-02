@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.10.7 (2027-01-02)
+
+**Fixed**
+
+- **The Dashboard fills the window.** It was at most 1,600 points wide. With the sidebar hidden, a wide window stayed empty
+  at the right.
+- The map of days fills its card in every width. Its squares stopped growing at 18 points before. Now they grow to 22 points
+  in height and go on in width.
+- Both columns end at the same height, also with few projects.
+
+Only the app changed. The engine is the one of 0.10.5 with a new number.
+
+**Tested**: all 1,060 tests of the app. The Dashboard was drawn with sample data at 1,080, 1,360, 1,800 and 2,560 points, with
+and without the sidebar. Not tried: the real window in full screen.
+
 ## v0.10.6 (2027-01-02)
 
 Small repairs of the new layout of 0.10.5.
