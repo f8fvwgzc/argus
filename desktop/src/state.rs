@@ -350,6 +350,8 @@ impl ConvKind {
 pub enum SettingsPage {
     #[default]
     Providers,
+    /// The skills on this computer, and which of them a model is told of.
+    Skills,
     /// The columns of the chosen project's board.
     Board,
     /// The link to the teammates' computers: its switch, its address, its port, who this is.
@@ -364,8 +366,9 @@ pub enum SettingsPage {
 
 impl SettingsPage {
     /// Every page, in order.
-    pub const ALL: [SettingsPage; 9] = [
+    pub const ALL: [SettingsPage; 10] = [
         Self::Providers,
+        Self::Skills,
         Self::Board,
         Self::Team,
         Self::Proxy,
@@ -378,7 +381,7 @@ impl SettingsPage {
 
     /// The pages as the sidebar lists them: under a quiet name, Updates last.
     pub const GROUPS: [(&'static str, &'static [SettingsPage]); 4] = [
-        ("AI", &[Self::Providers, Self::Review]),
+        ("AI", &[Self::Providers, Self::Skills, Self::Review]),
         ("Projects", &[Self::Board, Self::Team]),
         ("Engine", &[Self::Proxy, Self::Codex, Self::Tokens]),
         ("App", &[Self::Appearance, Self::Updates]),
@@ -388,6 +391,7 @@ impl SettingsPage {
     pub fn label(self) -> &'static str {
         match self {
             Self::Providers => "AI providers",
+            Self::Skills => "Skills",
             Self::Board => "Board",
             Self::Team => "Team link",
             Self::Proxy => "Proxy",

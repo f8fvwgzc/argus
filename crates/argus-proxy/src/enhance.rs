@@ -740,6 +740,12 @@ pub fn enhance(request: &str, templates: &Templates) -> Option<Enhanced> {
     enhance_in(request, templates, &BTreeSet::new())
 }
 
+/// Whether something can stand behind `request`: not behind a command of Codex's, a prompt that
+/// Argus wrote, or a block of code that was left open.
+pub(crate) fn can_follow(request: &str) -> bool {
+    !(request.is_empty() || request.starts_with('/') || is_own_prompt(request) || words::leaves_a_block_open(request))
+}
+
 /// [`enhance`] in a conversation that already received the full template of
 /// the kinds in `sent` (by name): a request of such a kind gets the short
 /// form, the role and the request with a pointer to the method and format

@@ -1195,7 +1195,9 @@ pub fn answer_in(dir: &Path, changes: &mut Changes, path: &str) -> Result<Vec<u8
             }
             encode(&detail)
         }
-        [name @ ("live" | "reviews" | "providers" | "local-models")] => encode(&read(dir, &format!("{name}.json"))?),
+        [name @ ("live" | "reviews" | "providers" | "local-models" | "skills")] => {
+            encode(&read(dir, &format!("{name}.json"))?)
+        }
         ["local-models", "found"] => encode(&read(dir, "local-models-found.json")?),
         ["board"] => {
             let mut board = board(dir, changes)?;

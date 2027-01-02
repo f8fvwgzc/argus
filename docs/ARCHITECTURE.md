@@ -40,9 +40,10 @@ argus-board     issue board and its runs on every provider       -> core, store,
 argus-agent     Reviewer agent and the loop for an API provider  -> core, store, projects, providers, memory
 argus-local     open-weight models on this computer, for Codex   -> core, projects, providers
 argus-chat      chats with Codex through its own server          -> core, projects
+argus-skills    the skills of this computer, those that fit      -> nothing of Argus
 argus-team      workspaces: the link between computers, posts, branches -> core, store, projects
 argus-mate      the user's agent in a workspace: when, what, limits -> core, store, projects, providers
-argus-proxy     daemon: proxy, rules, usage page, MCP over HTTP  -> core, store, retrieve, index, filter, mcp, memory, usage, router, projects, providers, board, agent, chat, team, mate, profile, local
+argus-proxy     daemon: proxy, rules, usage page, MCP over HTTP  -> core, store, retrieve, index, filter, mcp, memory, usage, router, projects, providers, board, agent, chat, team, mate, profile, local, skills
 argus-wrap      `argus wrap` and the Codex hook                  -> core, filter, retrieve, proxy
 argus-cli       the `argus` binary                               -> everything
 ```
@@ -1747,6 +1748,22 @@ Typed messages are handled in the same pass, in conversation order: each gets it
 none, decided once (also when no graph is ready) and replayed after. After the pass,
 `judge` looks at the pending items whose window of later calls is complete, and
 `compare_prefix` compares the request's item hashes with the previous request's.
+
+## argus-skills
+
+The registry of skills (`SKILL.md` folders). It reads files and has no database and no part of Argus under it, so the
+engine, the board and the command line use the same one.
+
+| Module | Role |
+|---|---|
+| `read.rs` | The folders in which Codex finds skills, the enabled plugins of `config.toml`, and Claude Code's folder when it is wanted; the front matter of each `SKILL.md`; what Codex's own settings switch off |
+| `choice.rs` | What the person chose: `skills.json` in the data folder |
+| `fit.rs` | Which skills fit a text, and the block that names them |
+| `lib.rs` | `Registry`: reads the folders again after 30 seconds, answers the page's API, and decides once per message |
+
+`argus-proxy` puts the block behind a typed message (`Session::enhanced_request`, `responses::name_skills` for a local
+model), `argus-board` behind the prompt of a run (`Host::skills`). A turn for a workspace gets none: the skills are the
+person's own, and the others' messages do not choose among them.
 
 ## argus-wrap
 

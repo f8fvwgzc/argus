@@ -24,6 +24,7 @@ pub mod projects;
 pub mod providers;
 pub mod reviewer;
 pub mod schema;
+pub mod skills;
 pub mod team;
 pub mod workspace;
 

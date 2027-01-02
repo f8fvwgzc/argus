@@ -40,10 +40,12 @@ argus-team = { path = "../argus-team" }
 argus-mate = { path = "../argus-mate" }
 # The open-weight models on this computer: their server, and Codex's requests for them.
 argus-local = { path = "../argus-local" }
+# The skills that fit a message.
+argus-skills = { path = "../argus-skills" }
 regex = "1.13.1"
 # Reads Codex's config.toml (read-only) to tell which configuration entry a tool comes from.
 toml = { version = "1.2.1", default-features = false, features = ["std", "serde", "parse"] }
-argus-providers = { version = "0.10.7", path = "../argus-providers" }
+argus-providers = { version = "0.10.8", path = "../argus-providers" }
 # Names the file that keeps a whole output after its content.
 blake3.workspace = true
 

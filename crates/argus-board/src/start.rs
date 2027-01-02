@@ -131,6 +131,18 @@ pub(crate) fn own_setting(pick: &mut Use, own: (Option<String>, Option<String>),
     true
 }
 
+/// The skills that fit what a run is asked: at the beginning of a conversation what the issue
+/// says too, and later the developer's words alone.
+fn skills(host: &dyn Host, project: &ProjectInfo, asked: &Question, first: bool, whole: bool) -> Option<String> {
+    let mut about = vec![asked.message];
+    if first {
+        about.extend([asked.issue.title.as_str(), asked.issue.body.as_str()]);
+    }
+    let about = about.join("\n");
+    let about = Some(about.trim()).filter(|about| !about.is_empty())?;
+    host.skills(&folder(project, asked.issue), about, first, whole)
+}
+
 pub(crate) fn check_length(prompt: &str) -> Result<()> {
     let length = prompt.chars().count();
     if length > prompt::PROMPT_MAX {
@@ -491,6 +503,8 @@ impl Shared {
         prompt.told.no_code = brief.as_ref().is_some_and(|brief| !brief.whole);
         if let Some(block) = &task.block {
             prompt.text = prompt::with_team(&prompt.text, &block.sent);
+        } else if let Some(skills) = skills(&**host, project, &asked, !reads, false) {
+            prompt.text = prompt::with_skills(&prompt.text, &skills);
         }
         check_length(&prompt.text)?;
         // Last, as it is the only step before the start that changes anything.
@@ -536,6 +550,8 @@ impl Shared {
         prompt.told.no_code = brief.as_ref().is_some_and(|brief| !brief.whole);
         if let Some(block) = &task.block {
             prompt.text = prompt::with_team(&prompt.text, &block.sent);
+        } else if let Some(skills) = skills(&**host, &project, &asked, !reads, true) {
+            prompt.text = prompt::with_skills(&prompt.text, &skills);
         }
         check_length(&prompt.text)?;
         task.dir = self.place(&**host, &slot, &project, asked.issue, task.mode)?;
@@ -561,6 +577,7 @@ impl Shared {
     ) -> Result<()> {
         let said = task.talk.said(0, None);
         let brief = kept_brief(&**host, &slot, project, &asked, !said.is_empty())?;
+        let skills = skills(&**host, project, &asked, said.is_empty(), true);
         let mut prompt = prompt::build_whole(&Question {
             brief: brief.as_deref(),
             said: &said,
@@ -568,6 +585,8 @@ impl Shared {
         });
         if let Some(block) = &task.block {
             prompt = prompt::with_team(&prompt, &block.sent);
+        } else if let Some(skills) = skills {
+            prompt = prompt::with_skills(&prompt, &skills);
         }
         check_length(&prompt)?;
         task.dir = self.place(&**host, &slot, project, asked.issue, task.mode)?;

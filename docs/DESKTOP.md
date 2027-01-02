@@ -207,7 +207,7 @@ Everything is in one window. It has four parts, from the left:
 | **Dashboard** | Dashboard; Sessions, Prompts; Savings, Rules, Replay, Cache; Folders | What the proxy does: the pages of the browser page, in the table further down. |
 | **Projects** | **All projects**; your projects, each with its repositories and their services; **Open a project** | The work in a project: its issues, chats, reviews, changes, branches, worktrees, database, flame graph and team. See [Projects](#5-projects), [Board](#6-board), [Chat](#4-chat), [Code review](#7-code-review). |
 | **Team** | Your workspaces, the chosen one with Chat, Branches, Repositories, People; **New workspace** and **Join with a link** | The workspaces you take part in, also those of other people. See [Team](#workspaces). |
-| **Settings** | AI providers, Code review; Board, Team link; Proxy, Codex, Tokens; Appearance, Updates | [Settings](#8-settings). It is a place in this window, so ⌘[ leads back to where you were. |
+| **Settings** | AI providers, Skills, Code review; Board, Team link; Proxy, Codex, Tokens; Appearance, Updates | [Settings](#8-settings). It is a place in this window, so ⌘[ leads back to where you were. |
 
 The app opens on the place, the project and the tab you left, and on the issues of all projects when
 nothing is remembered. It never opens on Settings.
@@ -1276,13 +1276,14 @@ press the button there, not before.
 
 Settings are a place of the main window, not a window of their own. The gear in the rail, ⌘, and
 **Argus > Settings…** open them on the page you left there, and on AI providers when there is none.
-The sidebar lists the pages in four groups: **AI** (AI providers, Code review), **Projects** (Board, Team link),
+The sidebar lists the pages in four groups: **AI** (AI providers, Skills, Code review), **Projects** (Board, Team link),
 **Engine** (Proxy, Codex, Tokens) and **App** (Appearance, Updates). ⌘[ leads back to where you were.
 Opened from the menu-bar panel while no window is open, they open the main window.
 
 | Page | What it has |
 |---|---|
 | **AI providers** | The connections, their models, [which one does the work](#ai-providers), and the [models on this computer](#models-on-this-computer). |
+| **Skills** | Argus names the skills that fit a message (on from the start), Codex's own list of all of them (off takes away "Exceeded skills context budget"), and whether Claude Code's count. Below it every skill with a search, where it is from, and **When it fits**, **Always** or **Never**. More: "Skills" in [PROXY.md](PROXY.md). |
 | **Board** | The [statuses](#statuses) of a project's board: pick the project, then name, kind, colour and order of each status. |
 | **Team link** | The [link to your teammates' computers](#the-team-link): the switch (off until you turn it on), the address and the port it listens on, the name and the fingerprint of this computer, your workspaces, what leaves this computer, and **Reset identity…**. The work with them is under [Workspaces](#workspaces). |
 | **Proxy** | Running or not, version, address and process; Start, Restart, Stop (asks first); "Start Argus when you log in" (installs or removes the LaunchAgent `io.github.f8fvwgzc.argus.daemon`; turning it off asks first); the program, log file and the last 200 lines of the log. |

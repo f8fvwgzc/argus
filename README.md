@@ -94,6 +94,8 @@ so far, with the range the answer may lie in, or that they do not prove anything
 
 ## What is new
 
+0.10.8 has a [registry of your skills](#skills): Argus names the few that fit a message, for GPT, for the models on your
+own computer and for the work on issues, and Codex's own long list can go.
 0.10.7 lets the Dashboard fill the window, with the sidebar hidden too.
 0.10.6 repairs the alignment of the new window: one gap between all tabs, one line at the top, and the button of the
 sidebar at one place on every page.
@@ -468,6 +470,29 @@ conversation, which this does not touch.
   and writes nothing while RTK's is there.
 
 More: "Commands shortened before Codex reads them" in [docs/PROXY.md](docs/PROXY.md).
+
+### Skills
+
+A skill is a folder with a `SKILL.md`: how to do one kind of work. Codex puts a list of all your skills in front of every
+conversation, in 2% of the model's window. With some hundred skills the list does not fit. Codex then leaves out what
+they are for, and then whole skills, and shows "Exceeded skills context budget". A model on your own computer has an
+even smaller window.
+
+Argus reads the same folders and puts at most three skills behind your message, those that fit it: the name, one line
+about it, and where its file is. The model opens the file when it helps. Most messages fit no skill, and then nothing is
+added. It is on from the start.
+
+To take away Codex's own list and the note, open **Settings → Skills** and switch off **Codex's own list of skills**, or:
+
+```bash
+argus codex skills off          # Codex sends no list of skills in new conversations; `argus codex skills on` brings it back
+argus skills                    # the skills of this computer, and what Argus does with each
+argus skills find "merge these pdf files"       # which ones fit these words
+argus skills set pdf always     # with every conversation; or `off`: never, or `auto`: when it fits
+```
+
+`$name` in a message still gives Codex that skill, with the list and without it. More: "Skills" in
+[docs/PROXY.md](docs/PROXY.md).
 
 ### The AGENTS.md rule and the terse-replies skill (`argus init`)
 
@@ -883,7 +908,10 @@ argus codex connect [--force]   # Argus's lines in config.toml (at the top, or w
 argus codex disconnect          # removes exactly those lines, puts back a line --force replaced
 argus codex wrap on             # Codex reads a short version of what its commands print
 argus codex wrap off            # and the whole output again
+argus codex skills off          # Codex's own list of skills goes; `on` brings it back
 argus wrap git log -20          # the short version of one command, as Codex would read it
+
+argus skills                    # the skills of this computer; find, set, on, off, claude: see "Skills"
 
 argus install                   # put this very binary in place and start it; never a downgrade
 
@@ -1416,6 +1444,7 @@ Not covered yet:
 | argus-router | Reasoning-level recommendation from change impact (logged; applied only when you ask for it, as with `router_apply` or `argus run --routed`) |
 | argus-session | `argus run`: one Codex session per task from its evidence pack |
 | argus-filter | Lint, type, test and build output reduced to failures and warnings |
+| argus-skills | The skills of this computer: reads their folders, keeps what you chose, finds the few that fit a message (no database) |
 | argus-wrap | `argus wrap` and the Codex hook that puts it in front of commands: which commands, what their output becomes, and the rules it must not touch |
 | argus-usage | Codex token usage parsing and reports |
 | argus-profile | Recorded profiles (flame graphs): reads the common formats, ties frames to symbols, writes the short text for an agent (no database) |

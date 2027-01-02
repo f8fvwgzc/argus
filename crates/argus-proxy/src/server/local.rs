@@ -64,6 +64,8 @@ impl Daemon {
             return refuse(request, 400, "a model of this computer cannot do this");
         }
         self.expect_graph_calls(plain, thread);
+        let named = self.with_skills(plain, thread);
+        let plain = named.as_deref().unwrap_or(plain);
         let mut reader = Reader {
             writer: request.into_writer(),
             left: false,
@@ -74,6 +76,17 @@ impl Daemon {
         let _ = reader.write(|to| to.write_all(end).and_then(|()| to.flush()));
         // Numbers only: no word of the request or the answer.
         eprintln!("argus: POST {path} {slug} {}B | {told}", plain.len());
+    }
+
+    /// The request with the skills that fit behind what the person typed, as for a model of a
+    /// provider. `None`: it goes as it is.
+    fn with_skills(&self, plain: &[u8], thread: Option<&str>) -> Option<Vec<u8>> {
+        let registry = self.skills.as_ref().filter(|_| self.cfg.enhance_prompts)?;
+        let mut request: Value = serde_json::from_slice(plain).ok()?;
+        let cwd = inspect(&request).cwd.filter(|cwd| !cwd.is_empty());
+        let before = request.clone();
+        crate::responses::name_skills(&mut request, registry, cwd.as_deref(), thread.unwrap_or_default());
+        (request != before).then(|| serde_json::to_vec(&request).ok()).flatten()
     }
 
     /// The graph tools answer this conversation too, for the folder it works in.

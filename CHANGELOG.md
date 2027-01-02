@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.10.8 (2027-01-02)
+
+**New: a registry of your skills**
+
+- **Argus names the skills that fit a message**, at most three, with one line about each and where its file is. Before, a
+  model had only Codex's list. With some hundred skills that list does not fit, and Codex leaves out what they are for.
+- It works for GPT, for the models on your own computer, and for the work on issues. Argus's own small agent and the API
+  providers get the text of the best one.
+- **Codex's own list can go**, and "Exceeded skills context budget" with it: Settings → Skills, or `argus codex skills off`.
+  `$name` in a message still works for every skill. The list comes back with the same switch, and with `argus codex disconnect`.
+- **Settings → Skills** shows every skill with a search. Each is named when it fits, always, or never.
+- `argus skills` does the same in a terminal. `argus skills find "…"` says which ones fit your words.
+
+Skills are read where Codex reads them: in the repository, in your home, in the plugins that are on. Those of Claude Code
+count when you switch them on. Argus changes no skill. Which ones fit is counted from words, so it can miss one or name
+a wrong one.
+
+**Tested**: 2,659 tests of the engine and 1,063 of the app. Codex 0.180.0 ran with 900 invented skills and a stand-in for the
+model: with its list the note came; without it the note was gone, the fitting skill stood behind the message, and `$name`
+gave the whole skill. A conversation that 0.10.7 had begun went on with the same bytes. Not measured: whether a model does better work, and what it saves.
+
 ## v0.10.7 (2027-01-02)
 
 **Fixed**

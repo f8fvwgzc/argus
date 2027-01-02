@@ -889,6 +889,44 @@ its `config.json` in `~/.docker/models`: its weights, the window, and 0.6 GB to 
 of the memory. Above that it is not started. `POST /models/create` lets Docker fetch a smaller form, and only one that
 the card has shown.
 
+## Skills
+
+Codex puts a list of all skills into every conversation: `- name: about (file: …)` in a developer message. The list has a
+budget, `[skills] max_context_tokens`, which is 2% of the model's window and at most 10,000 tokens (Codex 0.180.0). When
+it is used up, Codex leaves out what the skills are for, then whole skills, and shows "Exceeded skills context budget".
+What is left is a list of names.
+
+**What Argus does.** It reads the same skills and names those that fit a typed message, at most three, behind it:
+
+```
+<skills_that_may_fit>
+Skills on this computer that may fit this request. Does one fit? Then read its file before you start, and follow it. Else go on without them.
+- pdf: Read, fill, merge and split PDF files (file: /Users/sam/.agents/skills/pdf/SKILL.md)
+</skills_that_may_fit>
+```
+
+- **Which fit** is counted from words, without a model: words of the message that are in a skill's name or description, rare
+  ones more than common ones. A skill has to win clearly, or none is named. It is a guess, and a wrong one costs its line.
+- **Once per message.** What was decided goes out with the same bytes in every later request, so the provider's cache
+  holds. A skill that the conversation knows already, from Codex's list or from an earlier message, is not named again.
+- **Messages that are left alone:** commands (`/…`), what Codex or another agent writes by itself, and a turn for a team
+  workspace. Held-out conversations get the line like the others, so a comparison does not show what it does.
+- **A model on this computer** gets the same block. Codex's own list is not in its window when that is under 24,000 tokens.
+- **Work on an issue** gets them too. Argus's own small agent and the API providers cannot open files outside of the
+  repository, so they get the text of the best one, up to 12,000 bytes.
+
+**Where skills are read:** `.agents/skills` from the folder up to the top of the repository, `~/.agents/skills`,
+`~/.codex/skills`, `/etc/codex/skills`, and the plugins that are on in `config.toml`. `~/.claude/skills` only when you
+switch it on: those are written for Claude Code. A skill that `[[skills.config]]` switches off is not there, and one that
+may only be called by its name is never named by Argus. Argus never changes a skill.
+
+**Codex's own list** goes with `argus codex skills off` or the switch in Settings → Skills: two lines in `config.toml`,
+`[skills]` and `include_instructions = false`. `argus codex skills on` takes them out again, and so does
+`argus codex disconnect`. Codex itself still knows every skill: `$name` works. It counts in new conversations.
+
+`skills.json` in `~/.argus` holds what you chose: on or off, Claude Code's or not, and per skill `always` (at most five, with
+the first message of each conversation) or `off`. The log does not say which skills were named.
+
 ## Code mode
 
 Current models run tools from a JavaScript script (a `custom_tool_call` named `exec`).
@@ -1718,6 +1756,7 @@ never stored or logged. `argus ab` writes its own files in its work dir; see `do
 | `DELETE /argus/api/profiles/<id>` | Deletes a profile. Only from this computer |
 | `POST`/`DELETE /argus/api/repos` | Adds or removes a folder |
 | `/argus/api/local-models`, `/argus/api/local-models/…` | The models on this computer: what is set up, what was found, adding, trying and removing one, and fetching the program or a model: `desktop/DESIGN.md`, 10. Only from this computer, the reading calls too |
+| `GET /argus/api/skills`, `POST /argus/api/skills` | The [skills](#skills) of this computer with `name`, `about`, `path`, `source` and `state`, and `on`, `claude`, `codex_list`. A POST changes what its body names: `{"on": true, "claude": false, "skills": {"pdf": "always"}}`. Only from this computer |
 | `/argus/api/team`, `/argus/api/team/…` | The team link, its workspaces, their chats, repositories and branches, and your agent in them: `docs/TEAM.md`, 19. Only from this computer, the reading calls too |
 
 A request whose `Host` is not a loopback name or the configured host is refused, and so

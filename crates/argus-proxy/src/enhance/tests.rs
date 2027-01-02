@@ -512,12 +512,17 @@ fn a_short_form_points_back_only_at_the_template_of_today() {
     for (then, short) in [(&now, true), (&before, false)] {
         let mut session = crate::session::Session::default();
         session.begin_request();
-        let sent = session.enhanced_request(first, first, true, false, Some(then));
+        let sent = session.enhanced_request(first, first, true, false, Some(then), &|| None);
         session.begin_request();
         // What was sent stays as it was.
         assert!(sent.is_some());
-        assert_eq!(session.enhanced_request(first, first, false, false, Some(&now)), sent);
-        let asked = session.enhanced_request(next, next, true, false, Some(&now)).unwrap();
+        assert_eq!(
+            session.enhanced_request(first, first, false, false, Some(&now), &|| None),
+            sent
+        );
+        let asked = session
+            .enhanced_request(next, next, true, false, Some(&now), &|| None)
+            .unwrap();
         assert_eq!(asked.contains("Use the same method"), short, "{asked}");
     }
 }

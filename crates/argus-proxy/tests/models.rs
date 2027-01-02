@@ -107,6 +107,7 @@ fn start(dir: Arc<tempfile::TempDir>, codex: CodexSetup) -> Argus {
     cfg.upstream_api = format!("http://127.0.0.1:{port}/v1");
     cfg.upstream_chatgpt = format!("http://127.0.0.1:{port}/codex");
     cfg.codex_home = Some(dir.path().join("codex"));
+    cfg.home = Some(dir.path().join("home"));
     cfg.codex_setup = ReadSetup::new(move || codex.clone());
     let daemon = Daemon::open(cfg).unwrap();
     let serving = serve_here(&daemon).unwrap();
@@ -1173,4 +1174,69 @@ fn the_router_leaves_a_level_alone_that_is_set_inside_the_conversation() {
         (effort.as_str(), &argus.row("conv-plain")["effort"]),
         ("low", &json!("medium"))
     );
+}
+
+#[test]
+fn the_skills_that_fit_go_with_a_message_to_a_model_here_and_the_api_changes_them() {
+    let here = Here::new();
+    let dir = here.argus.dir.path();
+    for (name, about) in [
+        ("kubernetes", "Kubernetes clusters, pods and ingress."),
+        ("pdf", "Merge PDF files."),
+    ] {
+        let folder = dir.join("home/.agents/skills").join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let text = format!("---\nname: {name}\ndescription: {about}\n---\n\nHow to do it.\n");
+        std::fs::write(folder.join("SKILL.md"), text).unwrap();
+    }
+    let skills = |change: Option<Value>| -> Value {
+        if let Some(change) = change {
+            here.argus.api("skills", change);
+        }
+        serde_json::from_slice(&here.argus.call("GET", "/argus/api/skills", &[], b"").2.unwrap()).unwrap()
+    };
+    let all = skills(None);
+    assert_eq!((&all["on"], &all["codex_list"]), (&json!(true), &json!(true)));
+    assert_eq!(all["skills"][0]["name"], "kubernetes");
+
+    let environment = user(&format!(
+        "<environment_context>\n  <cwd>{}</cwd>\n</environment_context>",
+        dir.display()
+    ));
+    let asked = user("why do the pods of the kubernetes cluster restart");
+    let first = [environment, asked];
+    let later = [
+        &first[..],
+        &[assistant("They run out of memory."), user("fix this please")],
+    ]
+    .concat();
+    for input in [&first[..], &later] {
+        let (status, text) = here.post("/v1/responses", &[], &to_local(input));
+        assert_eq!(status, 200, "{text}");
+    }
+    let got: Vec<Value> = here
+        .asked()
+        .0
+        .iter()
+        .map(|body| serde_json::from_str(body).unwrap())
+        .collect();
+    let told = got[0]["messages"].to_string();
+    assert!(
+        told.contains("- kubernetes: Kubernetes clusters, pods and ingress"),
+        "{told}"
+    );
+    assert!(!told.contains("- pdf:"), "{told}");
+    // The second request begins with the bytes of the first, and names nothing again.
+    let (one, two) = (
+        got[0]["messages"].as_array().unwrap(),
+        got[1]["messages"].as_array().unwrap(),
+    );
+    assert_eq!(one[..], two[..one.len()]);
+    assert_eq!(got[1].to_string().matches("- kubernetes:").count(), 1);
+
+    let off = skills(Some(json!({ "skills": { "kubernetes": "off" } })));
+    assert_eq!(off["skills"][0]["state"], "off");
+    let other = [first[0].clone(), user("why does the kubernetes cluster lose its pods")];
+    here.post("/v1/responses", &[], &to_local(&other));
+    assert!(!here.asked().0[2].contains("skills_that_may_fit"));
 }

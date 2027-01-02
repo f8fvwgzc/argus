@@ -159,6 +159,9 @@ pub struct Config {
     /// The agent's home (`~/.codex`), where its past sessions are read. It need not be there:
     /// Codex can come after Argus.
     pub codex_home: Option<PathBuf>,
+    /// The person's home, where their skills are read. `None`: no skill is named, as in tests,
+    /// which must not see those of the computer they run on.
+    pub home: Option<PathBuf>,
     /// Let the prompt enhancer run at all. On in the daemon, where the setting
     /// [`Settings::enhance_prompts`] switches it; tests that compare the
     /// client's bytes turn it off here.
@@ -214,6 +217,7 @@ impl Config {
             upstream_api: "https://api.openai.com/v1".to_string(),
             upstream_chatgpt: "https://chatgpt.com/backend-api/codex".to_string(),
             codex_home: None,
+            home: None,
             enhance_prompts: true,
             untouched_copies: true,
             refresh_wait: Duration::from_secs(3),
@@ -1531,6 +1535,8 @@ pub struct Daemon {
     providers: argus_providers::Providers,
     /// The open-weight models that run on this computer.
     local_models: Arc<argus_local::Local>,
+    /// The skills on this computer, and what the person decided about them.
+    skills: Option<Arc<argus_skills::Registry>>,
     /// The team workspaces and their link to other computers, made at the first need.
     team: team::TeamSide,
     /// The user's agent in those workspaces. Its worker starts with the team.
@@ -2436,6 +2442,13 @@ impl Daemon {
         })?;
         // It ends a server that an Argus left behind. Only now is it sure that none is running.
         let local_models = Arc::new(argus_local::Local::open(&cfg.data_dir));
+        let skills = cfg.home.clone().map(|home| {
+            let codex = cfg.codex_home.clone().unwrap_or_else(|| home.join(".codex"));
+            Arc::new(argus_skills::Registry::open(
+                argus_skills::Places { home, codex },
+                &cfg.data_dir,
+            ))
+        });
         if let Some(copy) = usage.damaged_log() {
             eprintln!(
                 "argus: warning: Argus was stopped in the middle of a write to the usage log. What was written before is \
@@ -2497,6 +2510,7 @@ impl Daemon {
             team: team::TeamSide::default(),
             mate: mate::MateSide::default(),
             local_models,
+            skills,
             bound: OnceLock::new(),
             socket: Mutex::default(),
             traces: Mutex::new(Traces::default()),
@@ -3407,6 +3421,7 @@ impl Daemon {
             // and the request for a compaction's summary, never get a new
             // pack; their outputs are shortened as usual and packs decided
             // before are sent again.
+            let with_context = options.inject_context;
             let is_background = background.is_some() || c.background.is_some();
             let background = background
                 .or_else(|| c.background.clone())
@@ -3427,6 +3442,12 @@ impl Daemon {
             // bytes ([`crate::session::Session::enhanced_request`]).
             if self.cfg.enhance_prompts && enhance && !is_background && background.is_none() && !spawned {
                 options.enhance = Some(self.templates());
+            }
+            // The same for the skills that fit it. They do not need the templates; an arm of
+            // `argus ab` with Argus's features off has neither.
+            let typed = !is_background && background.is_none() && !spawned;
+            if self.cfg.enhance_prompts && typed && (enhance || with_context) {
+                options.skills = self.skills.clone();
             }
             label = background.clone();
             if !again {
@@ -6011,6 +6032,14 @@ impl Daemon {
                     },
                 )
             }
+            (method, "skills") if matches!(method.as_str(), "GET" | "POST") => match &self.skills {
+                // The list tells what is installed here: only for programs of this computer.
+                Some(skills) if local => skills
+                    .handle((method.as_str() == "POST").then_some(&body))
+                    .map_err(anyhow::Error::msg),
+                Some(_) => Err(anyhow::anyhow!("the skills are shown only on their own computer")),
+                None => Err(anyhow::anyhow!("no skills are read here")),
+            },
             (method, path) if path == "profiles" || path.starts_with("profiles/") => {
                 self.profiles_api(&argus_projects::Call {
                     method: method.as_str(),
@@ -6631,6 +6660,14 @@ impl Daemon {
 }
 
 impl argus_board::Host for Daemon {
+    fn skills(&self, folder: &Path, text: &str, first: bool, whole: bool) -> Option<String> {
+        let registry = self.skills.as_ref()?;
+        match whole {
+            true => registry.with_text(folder, text, first),
+            false => registry.for_message(Some(folder), text, first, ""),
+        }
+    }
+
     fn store(&self) -> &dyn GraphStore {
         &self.usage
     }

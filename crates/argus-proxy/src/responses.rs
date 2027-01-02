@@ -19,6 +19,7 @@ use crate::command::{
     is_read_only, names_raw, normalise, only_reads, patch_paths, purpose, script_edits, script_plan, Purpose,
     ScriptPlan,
 };
+use crate::enhance::can_follow;
 use crate::is_own_prompt;
 use crate::notes::behind::Edit;
 use crate::notes::{self, Did, NewOutput, Step};
@@ -386,6 +387,50 @@ fn typed_text(item: &Value) -> Option<String> {
         return None;
     }
     message_text(item).filter(|t| !is_injected(item, t))
+}
+
+/// What the messages before this one say about skills: Codex's list, and the few Argus named.
+fn skills_told(items: &[Value]) -> String {
+    let told = |text: &String| text.contains("<skills_instructions>") || text.contains("<skills_that_may_fit>");
+    let texts: Vec<String> = items.iter().filter_map(message_text).filter(told).collect();
+    texts.join("\n")
+}
+
+/// `body` of a request that goes to a model of this computer, with the skills that fit behind
+/// each message someone typed. Nobody keeps a record of such a conversation, so each message is
+/// decided in every request, the same way as before ([`argus_skills::Registry::once`]).
+pub(crate) fn name_skills(body: &mut Value, registry: &argus_skills::Registry, folder: Option<&str>, thread: &str) {
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut first = true;
+    for at in 0..items.len() {
+        let Some(text) = typed_text(&items[at]) else {
+            continue;
+        };
+        let request = request_text(&text).trim().to_string();
+        let plans = in_plan_mode(&items[..at]);
+        if !plans
+            && can_follow(&request)
+            && holds_request(&items[at], &request)
+            && in_a_frame(&items[at], &request).is_none()
+        {
+            let (before, rest) = items.split_at_mut(at);
+            let key = hash_of(&[
+                &Value::from(thread),
+                &Value::from(at as u64),
+                &Value::from(text.as_str()),
+            ]);
+            let folder = folder.map(std::path::Path::new);
+            let skills = registry.once(key, || {
+                registry.for_message(folder, &request, first, &skills_told(before))
+            });
+            if let Some(skills) = skills {
+                replace_request(&mut rest[0], &request, &format!("{request}\n\n{skills}"));
+            }
+        }
+        first = false;
+    }
 }
 
 /// The input text parts of a user message (a string content is one part).
@@ -2579,11 +2624,17 @@ fn transform_marked(body: &mut Value, session: &mut Session, graph: Option<&Grap
                         let fresh = typed_now && !framed && !begins_with_code(&request_text(text));
                         let retyped = !copy && previous_len > 0 && new_here;
                         let templates = opts.enhance.as_deref();
+                        let skills = || {
+                            let registry = opts.skills.as_ref().filter(|_| can_follow(&request))?;
+                            let first = typed_before.len() == 1;
+                            let folder = seen.cwd.as_deref().map(std::path::Path::new);
+                            registry.for_message(folder, &request, first, &skills_told(&out))
+                        };
                         let sent = (!planned)
                             .then(|| {
                                 known
                                     .session
-                                    .enhanced_request(text, &request, fresh, retyped, templates)
+                                    .enhanced_request(text, &request, fresh, retyped, templates, &skills)
                             })
                             .flatten();
                         if let Some((typed, sent)) = sent.and_then(|sent| replace_request(&mut item, &request, &sent)) {
@@ -4713,6 +4764,127 @@ mod tests {
         }
     }
 
+    /// A computer with two skills.
+    fn skills() -> (tempfile::TempDir, std::sync::Arc<argus_skills::Registry>) {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, about) in [
+            ("kubernetes", "Kubernetes clusters: pods, deployments, services"),
+            ("pdf", "Merge and split PDF files"),
+        ] {
+            let skill = dir.path().join(".agents/skills").join(name);
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::write(
+                skill.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {about}\n---\n"),
+            )
+            .unwrap();
+        }
+        let places = argus_skills::Places {
+            home: dir.path().into(),
+            codex: dir.path().join(".codex"),
+        };
+        let registry = argus_skills::Registry::open(places, &dir.path().join("argus"));
+        (dir, std::sync::Arc::new(registry))
+    }
+
+    #[test]
+    fn a_message_is_followed_by_the_skills_that_fit_it_and_stays_so() {
+        let (_dir, registry) = skills();
+        let opts = Options {
+            skills: Some(registry.clone()),
+            ..Options::default()
+        };
+        let mut session = Session::default();
+        let asked = "why do the pods in our kubernetes cluster restart";
+        let answer =
+            json!({ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "x" }] });
+        let mut ask = |input: Vec<Value>, opts: &Options| -> Vec<String> {
+            let mut body = json!({ "model": "m", "input": input });
+            transform(&mut body, &mut session, None, opts);
+            let items = body["input"].as_array().unwrap();
+            items.iter().filter_map(message_text).collect()
+        };
+        let first = ask(vec![user(asked)], &opts);
+        assert!(
+            first[0].starts_with(&format!("{asked}\n\n<skills_that_may_fit>\n")),
+            "{first:?}"
+        );
+        assert!(
+            first[0].contains("\n- kubernetes: ") && !first[0].contains("- pdf"),
+            "{first:?}"
+        );
+        // Later, with the registry off too, the same bytes; and the same skill is not named twice.
+        let later = vec![
+            user(asked),
+            answer.clone(),
+            user("and the other pods of the kubernetes cluster?"),
+        ];
+        let second = ask(later.clone(), &opts);
+        assert_eq!(
+            (&second[0], second[1].as_str()),
+            (&first[0], "and the other pods of the kubernetes cluster?")
+        );
+        assert_eq!(ask(later, &Options::default()), second);
+        // Nothing behind a command, in Plan mode, or for a skill Codex describes itself.
+        let plan = json!({ "type": "message", "role": "developer", "content": [{ "type": "input_text",
+            "text": "<collaboration_mode># Plan Mode</collaboration_mode>" }] });
+        let list = json!({ "type": "message", "role": "developer", "content": [{ "type": "input_text",
+            "text": "<skills_instructions>\n- pdf: Merge and split PDF files (file: r0/pdf/SKILL.md)\n</skills_instructions>" }] });
+        let merge = "merge these pdf files";
+        for input in [
+            vec![user("/review pdf files")],
+            vec![plan, user(merge)],
+            vec![list, user(merge)],
+        ] {
+            let mut body = json!({ "model": "m", "input": input });
+            let before = body.clone();
+            transform(&mut body, &mut Session::default(), None, &opts);
+            assert_eq!(body, before);
+        }
+    }
+
+    #[test]
+    fn a_template_and_skills_go_together() {
+        let (_dir, registry) = skills();
+        let opts = Options {
+            enhance: Some(std::sync::Arc::new(crate::enhance::Templates::default())),
+            skills: Some(registry),
+            ..Options::default()
+        };
+        let mut session = Session::default();
+        let mut body = json!({ "model": "m", "input": [user("fix the bug that the merged pdf files have no title")] });
+        transform(&mut body, &mut session, None, &opts);
+        let sent = message_text(&body["input"][0]).unwrap();
+        assert!(
+            sent.contains("\n## Problem\nfix the bug that") && sent.ends_with("</skills_that_may_fit>"),
+            "{sent}"
+        );
+        let templates = crate::enhance::Templates::default();
+        // A later request of its kind still finds the template in it, and points back at it.
+        let whole = argus_skills::before_block(&sent);
+        let mut kinds = crate::enhance::Kind::ALL.iter();
+        assert!(kinds.any(|kind| templates.is_full(kind.name(), whole)), "{sent}");
+    }
+
+    #[test]
+    fn a_model_of_this_computer_gets_the_same_skills_each_time() {
+        let (dir, registry) = skills();
+        let asked = "merge these pdf files";
+        let input = |more: &[&str]| {
+            let all = std::iter::once(asked).chain(more.iter().copied());
+            json!({ "input": all.map(user).collect::<Vec<_>>() })
+        };
+        let named = |mut body: Value| {
+            name_skills(&mut body, &registry, None, "t1");
+            message_text(&body["input"][0]).unwrap()
+        };
+        let first = named(input(&[]));
+        assert!(first.starts_with(asked) && first.contains("\n- pdf: "), "{first}");
+        // The skill is gone, and the conversation still says the same.
+        std::fs::remove_dir_all(dir.path().join(".agents")).unwrap();
+        assert_eq!(named(input(&["now split them"])), first);
+    }
+
     #[test]
     fn pasted_code_at_the_top_of_a_message_keeps_its_margin() {
         let opts = Options {
@@ -4747,7 +4919,9 @@ mod tests {
             let mut session = Session::default();
             session.begin_request();
             // Up to 0.5.0 it was rewritten like a typed one, whole.
-            let Some(sent) = session.enhanced_request(text, text.trim(), true, false, opts.enhance.as_deref()) else {
+            let Some(sent) =
+                session.enhanced_request(text, text.trim(), true, false, opts.enhance.as_deref(), &|| None)
+            else {
                 panic!("{text}")
             };
             let mut body = json!({ "model": "m", "input": [of_kind(kind, text)] });
@@ -4831,7 +5005,7 @@ mod tests {
         let mut session = Session::default();
         session.begin_request();
         // Up to 0.5.0 what was typed in Plan mode was rewritten as well.
-        let rewritten = session.enhanced_request(text, text, true, false, opts.enhance.as_deref());
+        let rewritten = session.enhanced_request(text, text, true, false, opts.enhance.as_deref(), &|| None);
         let mut input = vec![plan, user(text), done.clone(), user("go on")];
         let mut send = |input: &[Value]| {
             let mut body = json!({ "model": "m", "input": input });

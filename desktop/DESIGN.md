@@ -111,7 +111,7 @@ column of the board, the buttons of an issue.
 | Dashboard ⌘1 | Dashboard; Activity: Sessions, Prompts; Savings: Savings, Rules, Replay, Cache; Graph: Folders | none | that page |
 | Projects ⌘2 | "All projects"; the projects by name, each with its open issues and a dot while it runs or waits; the chosen one is unfolded: its services, its repositories, the services of the chosen repository, and "…" on its row; "Open a project" | Chats: a control "Chats, Sessions, Live" and the list of that kind. Reviews: newest first | the board or an issue (section 8); a chat or the page that starts one (section 14); a session; a live session; a review (section 9); a page of the repository (section 13 and below); the team (section 15) |
 | Team ⌘3 | the workspaces, the chosen one with Chat (a dot while a post is not read, amber when one names the person here), Branches, Repositories and People; the requests to join with how each stands and "Stop"; "New workspace", "Join with a link" | none | that part of the workspace, or the page that makes or joins one (section 15) |
-| Settings ⌘, | AI: AI providers, Code review. Projects: Board, Team link. Engine: Proxy, Codex, Tokens. App: Appearance, Updates | none | that page |
+| Settings ⌘, | AI: AI providers, Skills, Code review. Projects: Board, Team link. Engine: Proxy, Codex, Tokens. App: Appearance, Updates | none | that page |
 
 **Places.** Where the user is, is one value, `state::Place`: the place and page (`Section`), the project, the repository in
 it, the service, the part of the project (`ProjectPart`: Board, Conversations, Reviews, Team), the kind of conversation
@@ -173,7 +173,7 @@ itself.
     reason and the forms. With a daemon that has no `ask` the tab says "Argus needs an update"; without a folder it
     leads to Folders.
 - **Settings** (⌘,, the gear of the rail, "Settings…" in the Argus menu and in the menu-bar panel): a place of the
-  main window, not a window of its own. The sidebar lists its eight pages in four groups, and Back and Forward work
+  main window, not a window of its own. The sidebar lists its ten pages in four groups, and Back and Forward work
   as everywhere. A page is its bar and cards with hairlines between their rows, at most
   720 px wide. Asked for while no window is open, it opens the main window on that page.
 - **Messages** ("Saved", an error with what failed) are notices, by the one rule of "Sizes" below: 320 px wide, at
@@ -699,7 +699,7 @@ the close button of a dialog and of a sheet has a name for a screen reader, and 
 | `ui/sessions.rs`, `ui/drawer.rs` | tabs A | Sessions tab, background requests, before/after table, import, session sheet |
 | `ui/rules.rs`, `ui/savings.rs` | tabs B | Rules tab (modes, demotions), Savings tab (the proof, the tests, compact what-if); `rules.rs` has the mode buttons and the pending mode both use |
 | `ui/cache.rs`, `ui/folders.rs` | tabs C | Cache tab, Folders tab (add/re-index/remove, browse picker, graphs, prune) |
-| `ui/replay.rs`, `ui/prompts.rs`, `ui/settings.rs` | tabs D | Replay, Prompts, Settings (a place of the main window: its eight pages, incl. proxy, Codex, tokens, updates, appearance) |
+| `ui/replay.rs`, `ui/prompts.rs`, `ui/settings.rs` | tabs D | Replay, Prompts, Settings (a place of the main window: its ten pages, incl. proxy, Codex, tokens, updates, appearance) |
 | `ui/projects/mod.rs`, `page.rs`, `project.rs`, `sessions.rs`, `worktrees.rs`, `lanes.rs`, `branches.rs`, `review.rs`, `git.rs` | projects UI | phase-2 views: `sessions.rs` is the list of Chats > Sessions and `page.rs` the session that is read; `project.rs` is the frame of the five pages of a repository, with a short header over them; `review.rs` is the view called Changes; `git.rs` is Commit, Push and Create pull request in Changes, and their dialogs |
 | `ui/projects/manage.rs`, `service.rs` | projects UI | the four dialogs of a project (make one of a folder, rename it, set its services, remove it from Argus); the services of a monorepo as the sidebar and the lists of conversations use them |
 | `ui/projects/data.rs`, `style.rs`, `fixtures.rs` | projects UI | the selected project's detail and commits shared by its views (fetched off the main thread, notify on change); tokens and formats of these views; the debug-only `ARGUS_DESKTOP_FIXTURES=1` switch that answers from `desktop/fixtures/projects` (a constant `false` in release builds); `ARGUS_DESKTOP_FIXTURES_DIR` puts a small folder in front of it, such as one of `desktop/fixtures/chat-*`, one for each state of the page of a chat. The samples answer the writes of 0.6.0 (columns, an issue, a project) as the engine does and keep the result in memory until the app quits; those of the team are in `ui/team/samples.rs`, with a folder for each state of Workspaces (`desktop/fixtures/team-*`, `workspace-*`, `copy-*` and `link-*`) |

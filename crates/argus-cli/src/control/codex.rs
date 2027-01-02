@@ -39,6 +39,7 @@
 //! http://127.0.0.1:<port>/mcp`), and removed on disconnect when they point at this daemon.
 //! The key `local_graph` never changes: Codex names the tools after it.
 
+use super::codex_skills;
 use super::codex_wrap::{self, Done, Switch, WrapStatus};
 use super::daemon::{Daemon, Places, DEFAULT_PORT};
 use super::host::{write_atomic, Host, System, PLUTIL};
@@ -104,6 +105,10 @@ pub enum CodexCmd {
     /// Shorten what the commands Codex runs print, before Codex reads it: `on` puts Argus's hook
     /// into Codex's hooks.json, which you then trust in Codex, `off` takes it out.
     Wrap { switch: Switch },
+    /// Codex's own list of its skills, in every conversation: `off` takes it out, and with it the
+    /// note that there are too many. `$name` still works, and Argus names the skills that fit a
+    /// message (see `argus skills`).
+    Skills { switch: Switch },
 }
 
 /// Codex's config and its backups.
@@ -922,11 +927,11 @@ pub struct Codex<'a> {
 }
 
 impl Codex<'_> {
-    fn fail(&self, why: impl std::fmt::Display) -> Failure {
+    pub(super) fn fail(&self, why: impl std::fmt::Display) -> Failure {
         Failure::new(format!("{}: {why}", self.paths.config.display()))
     }
 
-    fn read_text(&self) -> Outcome<String> {
+    pub(super) fn read_text(&self) -> Outcome<String> {
         match std::fs::read_to_string(&self.paths.config) {
             Ok(text) => Ok(text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
@@ -1072,7 +1077,7 @@ impl Codex<'_> {
     /// Copy the config, which holds `text`, to `config.toml.before-argus` unless a backup exists
     /// (or there is no config). When an address is `replaced`, a backup with other text is not
     /// enough: the copy then gets the next free name.
-    fn back_up(&self, text: &str, replaced: bool) -> Outcome<Option<PathBuf>> {
+    pub(super) fn back_up(&self, text: &str, replaced: bool) -> Outcome<Option<PathBuf>> {
         let holds_it = |backup: &Path| std::fs::read_to_string(backup).is_ok_and(|kept| kept == text);
         if let Some(kept) = self.paths.backup_in_use().filter(|kept| !replaced || holds_it(kept)) {
             return Ok(Some(kept.to_path_buf()));
@@ -1095,7 +1100,7 @@ impl Codex<'_> {
         Ok(Some(backup))
     }
 
-    fn write(&self, text: &str) -> Outcome<()> {
+    pub(super) fn write(&self, text: &str) -> Outcome<()> {
         write_atomic(&self.paths.config, text, 0o600).map_err(|e| self.fail(format!("cannot write it: {e}")))
     }
 
@@ -1235,6 +1240,12 @@ impl Codex<'_> {
         };
         let text = self.read_text().map_err(failed)?;
         let (new, what) = disconnect_text(&text, self.port).map_err(|e| failed(self.fail(e)))?;
+        // Without Argus nobody names a skill, so Codex lists them again.
+        let listed = codex_skills::put_back(&new);
+        let skills = listed
+            .is_some()
+            .then(|| "Codex lists its skills itself again".to_string());
+        let new = listed.unwrap_or(new);
         if new != text {
             self.write(&new).map_err(failed)?;
         }
@@ -1265,7 +1276,11 @@ impl Codex<'_> {
             (Disconnected::Nothing, _) => "Codex was not connected to Argus".to_string(),
         };
         let said = hook.as_ref().map(Done::text);
-        let notes: Vec<String> = std::iter::once(note).chain(unregistered).chain(said).collect();
+        let notes: Vec<String> = std::iter::once(note)
+            .chain(skills)
+            .chain(unregistered)
+            .chain(said)
+            .collect();
         let mut message = notes.join("; ");
         if is_over {
             message = format!("{}. {OPEN_SESSIONS}", message.trim_end_matches('.'));
@@ -1383,6 +1398,7 @@ pub fn run(args: &CodexArgs) -> anyhow::Result<()> {
             CodexCmd::Connect { force } => codex.connect(*force),
             CodexCmd::Disconnect => codex.disconnect(),
             CodexCmd::Wrap { switch } => codex.wrap(*switch),
+            CodexCmd::Skills { switch } => codex.skills(*switch),
         }
     });
     finish(args.json, outcome, render)

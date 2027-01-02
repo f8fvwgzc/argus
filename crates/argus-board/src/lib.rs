@@ -93,6 +93,12 @@ pub trait Host: Send + Sync + 'static {
     fn home(&self) -> Option<PathBuf> {
         std::env::home_dir()
     }
+    /// The skills of this computer that fit `text`, in the form they stand in behind a message.
+    /// `first`: the conversation begins with it. `whole`: the model cannot open their files, so
+    /// the best one comes with its text.
+    fn skills(&self, _folder: &Path, _text: &str, _first: bool, _whole: bool) -> Option<String> {
+        None
+    }
     /// Which model does the work, and how to reach it.
     fn providers(&self) -> &Providers;
     /// Keep the project `id` as it is listed now, also when its folder becomes a repository.

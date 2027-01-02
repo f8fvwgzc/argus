@@ -51,6 +51,7 @@ use crate::ui::prompts::{api_error_kind, api_error_text, copy_chip, pre_block, r
 use crate::ui::providers::ProvidersPage;
 use crate::ui::reviewer::{ReviewData, ReviewSettings};
 use crate::ui::setup::STOPS;
+use crate::ui::skills::SkillsPage;
 use crate::ui::team::{LinkPage, TeamData};
 use crate::ui::widgets::{self, DotState, Tone};
 
@@ -632,6 +633,7 @@ fn drawn(status: Option<&Arc<Status>>) -> Option<(&Settings, Option<&Compaction>
 pub struct SettingsView {
     state: Entity<AppState>,
     providers: Entity<ProvidersPage>,
+    skills: Entity<SkillsPage>,
     review: Entity<ReviewSettings>,
     /// The page "Board": the statuses of a project's board.
     statuses: Entity<StatusesPage>,
@@ -672,6 +674,7 @@ impl SettingsView {
         let team = cx.new(|cx| LinkPage::new(state.clone(), team, window, cx));
         let providers = reviews.read(cx).providers.clone();
         let providers = cx.new(|cx| ProvidersPage::new(state.clone(), providers, window, cx));
+        let skills = cx.new(|cx| SkillsPage::new(state.clone(), window, cx));
         let review = cx.new(|cx| ReviewSettings::new(state.clone(), reviews, window, cx));
         let (budget, daemon_url, cli_path) = {
             let s = state.read(cx);
@@ -715,6 +718,7 @@ impl SettingsView {
         let mut this = Self {
             state,
             providers,
+            skills,
             review,
             statuses,
             team,
@@ -2215,6 +2219,7 @@ fn cli_banner(error: &CliError, p: &Palette) -> AnyElement {
 pub(crate) fn page_icon(page: SettingsPage) -> Icon {
     match page {
         SettingsPage::Providers => icons::brain(),
+        SettingsPage::Skills => icons::graduation_cap(),
         SettingsPage::Board => icons::kanban(),
         SettingsPage::Team => icons::radio(),
         SettingsPage::Proxy => icons::server(),
@@ -2233,6 +2238,7 @@ impl Render for SettingsView {
         let page = self.state.read(cx).place.settings;
         let groups = match page {
             SettingsPage::Providers => vec![self.providers.clone().into_any_element()],
+            SettingsPage::Skills => vec![self.skills.clone().into_any_element()],
             SettingsPage::Board => vec![self.statuses.clone().into_any_element()],
             SettingsPage::Team => vec![self.team.clone().into_any_element()],
             SettingsPage::Proxy => vec![self.proxy_group(cx)],

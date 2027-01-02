@@ -1,0 +1,103 @@
+{
+  "on": true,
+  "claude": false,
+  "codex_list": false,
+  "skills": [
+    {
+      "name": "accessibility-review",
+      "about": "Check a page against WCAG: contrast, names of controls, the order of focus.",
+      "path": "/Users/dev/.agents/skills/accessibility-review/SKILL.md",
+      "source": "yours",
+      "state": "auto",
+      "only_by_name": false
+    },
+    {
+      "name": "api-changelog",
+      "about": "Write the changelog of the public API from the commits since the last release.",
+      "path": "/Users/dev/.agents/skills/api-changelog/SKILL.md",
+      "source": "repository",
+      "state": "auto",
+      "only_by_name": false
+    },
+    {
+      "name": "database-migration",
+      "about": "Plan and write safe schema migrations for Postgres: locks, backfills, rollbacks.",
+      "path": "/Users/dev/.agents/skills/database-migration/SKILL.md",
+      "source": "yours",
+      "state": "auto",
+      "only_by_name": false
+    },
+    {
+      "name": "documents:documents",
+      "about": "Create, edit and check Word documents.",
+      "path": "/Users/dev/.agents/skills/documents:documents/SKILL.md",
+      "source": "plugin",
+      "state": "auto",
+      "only_by_name": false
+    },
+    {
+      "name": "github-actions",
+      "about": "Write and repair GitHub Actions workflows: matrices, caches, secrets.",
+      "path": "/Users/dev/.agents/skills/github-actions/SKILL.md",
+      "source": "yours",
+      "state": "auto",
+      "only_by_name": false
+    },
+    {
+      "name": "house-style",
+      "about": "How this team names things, writes tests and describes a change.",
+      "path": "/Users/dev/.agents/skills/house-style/SKILL.md",
+      "source": "yours",
+      "state": "always",
+      "only_by_name": false
+    },
+    {
+      "name": "imagegen",
+      "about": "Make or change pictures for a project.",
+      "path": "/Users/dev/.agents/skills/imagegen/SKILL.md",
+      "source": "codex",
+      "state": "off",
+      "only_by_name": false
+    },
+    {
+      "name": "kubernetes",
+      "about": "Kubernetes clusters: pods, deployments, services, ingress, Helm values.",
+      "path": "/Users/dev/.agents/skills/kubernetes/SKILL.md",
+      "source": "yours",
+      "state": "auto",
+      "only_by_name": false
+    },
+    {
+      "name": "load-testing",
+      "about": "Write k6 scripts that measure latency and throughput.",
+      "path": "/Users/dev/.agents/skills/load-testing/SKILL.md",
+      "source": "yours",
+      "state": "auto",
+      "only_by_name": false
+    },
+    {
+      "name": "pdf:pdf",
+      "about": "Read, fill, merge and split PDF files.",
+      "path": "/Users/dev/.agents/skills/pdf:pdf/SKILL.md",
+      "source": "plugin",
+      "state": "auto",
+      "only_by_name": false
+    },
+    {
+      "name": "release",
+      "about": "Cut a release of the shop: version, notes, tag.",
+      "path": "/Users/dev/.agents/skills/release/SKILL.md",
+      "source": "repository",
+      "state": "auto",
+      "only_by_name": false
+    },
+    {
+      "name": "terraform",
+      "about": "Write Terraform modules for AWS, with plans that can be reviewed.",
+      "path": "/Users/dev/.agents/skills/terraform/SKILL.md",
+      "source": "yours",
+      "state": "auto",
+      "only_by_name": false
+    }
+  ]
+}

@@ -139,6 +139,7 @@ pub mod setup;
 pub mod sheet;
 pub mod shell;
 pub mod sidebar;
+pub mod skills;
 pub mod team;
 pub mod transcript;
 pub mod widgets;

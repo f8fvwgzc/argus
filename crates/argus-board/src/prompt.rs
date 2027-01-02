@@ -133,7 +133,14 @@ pub fn message_in(text: &str) -> Option<&str> {
     let words = text.trim_start().strip_prefix(MESSAGE)?;
     // The first such line: one inside the team's part must not move the cut into it.
     let team = format!("\n\n{TEAM}\n\n");
-    Some(words.split_once(&team).map_or(words, |(words, _)| words).trim())
+    let words = words.split_once(&team).map_or(words, |(words, _)| words).trim();
+    Some(argus_skills::before_block(words))
+}
+
+/// `prompt` with the skills that fit it behind it. Not in a turn for a workspace: others read
+/// what comes of it, and the skills are the person's own.
+pub(crate) fn with_skills(prompt: &str, skills: &str) -> String {
+    format!("{}\n\n{skills}\n", prompt.trim_end_matches('\n'))
 }
 
 /// What the team's workspace gives a turn, as a part of a prompt: `sent` is the text of
@@ -1201,6 +1208,10 @@ mod tests {
         };
         let plain = build(&ask(&issue, &[], Mode::Discuss, "And now?"), &later).text;
         assert_eq!(plain, format!("{MESSAGE}\n\nAnd now?\n"));
+        let skills = "<skills_that_may_fit>\n- pdf: Merge (file: /x)\n</skills_that_may_fit>";
+        let skilled = with_skills(&plain, skills);
+        assert!(is_board_prompt(&skilled) && skilled.ends_with("</skills_that_may_fit>\n"));
+        assert_eq!(message_in(&skilled), message_in(&plain));
         let with = with_team(&plain, sent);
         assert_eq!(with, format!("{MESSAGE}\n\nAnd now?\n\n{TEAM}\n\n{sent}\n"));
         assert!(is_board_prompt(&with));

@@ -74,6 +74,8 @@ pub struct Options {
     /// The prompt templates: a new typed message is enhanced with them
     /// (see [`crate::enhance`]). `None` for Codex's background requests.
     pub enhance: Option<std::sync::Arc<crate::enhance::Templates>>,
+    /// The skills of this computer: those that fit a new typed message are named behind it.
+    pub skills: Option<std::sync::Arc<argus_skills::Registry>>,
     /// The working map after a compaction (see [`crate::notes`]). Sent only
     /// with `inject_context`, and never in a held-out conversation.
     pub working_map: Trial,
@@ -141,6 +143,7 @@ impl Options {
     pub fn add_nothing(&mut self) {
         self.inject_context = false;
         self.enhance = None;
+        self.skills = None;
         (self.batch_line, self.focus_line) = (false, false);
         for notes in [
             &mut self.working_map,
@@ -168,6 +171,7 @@ impl Default for Options {
             max_contexts: 6,
             pack_conversation_budget: PACK_CONVERSATION_BUDGET,
             enhance: None,
+            skills: None,
             working_map: Trial::Shadow,
             batch_line: false,
             focus_line: false,
@@ -2433,6 +2437,9 @@ impl Session {
     /// a text decided before was typed again (after a compaction or a rollback
     /// dropped it, or in a copy). One sent in the short form then is decided
     /// again: the message its form points back at may be gone.
+    ///
+    /// `skills` is asked once, for a `fresh` message: what it gives stands behind the message
+    /// from then on.
     pub fn enhanced_request(
         &mut self,
         text: &str,
@@ -2440,6 +2447,7 @@ impl Session {
         fresh: bool,
         retyped: bool,
         templates: Option<&crate::enhance::Templates>,
+        skills: &dyn Fn() -> Option<String>,
     ) -> Option<String> {
         let lk = ledger_key(&key(&["prompt", text]));
         if let Some((_, prompts)) = &mut self.used {
@@ -2451,7 +2459,7 @@ impl Session {
             if !again {
                 // A later request of its kind points back at the template in it, when that is
                 // still the one of today: an older one can order what this one does not.
-                let sent = known.as_deref().unwrap_or_default();
+                let sent = argus_skills::before_block(known.as_deref().unwrap_or_default());
                 let is_todays = |label: &&String| templates.is_some_and(|templates| templates.is_full(label, sent));
                 self.request.kinds_present.extend(full.filter(is_todays).cloned());
                 return known.clone();
@@ -2465,16 +2473,23 @@ impl Session {
                 self.ledger.prompt_full.insert(lk.clone(), e.label.clone());
                 self.request.kinds_present.insert(e.label.clone());
             }
+        }
+        let skills = fresh.then(skills).flatten();
+        let kind = decided.as_ref().map_or("skills", |e| e.label.as_str()).to_string();
+        let sent = match (decided.map(|e| e.text), skills) {
+            (text, Some(skills)) => Some(format!("{}\n\n{skills}", text.as_deref().unwrap_or(request).trim_end())),
+            (text, None) => text,
+        };
+        if let Some(sent) = &sent {
             // Its size is another one than when it was decided before.
             self.prompt_added.remove(&lk);
             self.request.prompt_keys.push(lk.clone());
             self.request.prompts.push(PromptRewrite {
-                kind: e.label.clone(),
+                kind,
                 original: request.to_string(),
-                sent: e.text.clone(),
+                sent: sent.clone(),
             });
         }
-        let sent = decided.map(|e| e.text);
         self.ledger.prompts.insert(lk, sent.clone());
         sent
     }

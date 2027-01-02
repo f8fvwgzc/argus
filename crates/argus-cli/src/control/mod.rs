@@ -9,6 +9,7 @@
 mod binary;
 pub mod codex;
 mod codex_hooks;
+mod codex_skills;
 pub mod codex_wrap;
 pub mod daemon;
 pub mod host;

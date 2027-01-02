@@ -29,6 +29,7 @@ mod report;
 mod same;
 mod schema;
 mod shutdown;
+mod skills;
 mod wrap;
 
 #[derive(Parser)]
@@ -273,6 +274,8 @@ enum Cmd {
     /// Codex's model requests through Argus or straight to OpenAI (its config.toml), and the
     /// graph tools' registration.
     Codex(control::codex::CodexArgs),
+    /// The skills on this computer: which are found, which fit a message, and what is done with each.
+    Skills(skills::SkillsArgs),
     /// Run a command and print its output shorter: every failure, without the progress. The whole
     /// output is kept in a file the last line names.
     Wrap(wrap::WrapArgs),
@@ -430,6 +433,7 @@ fn uses_repo_graph(cmd: &Cmd) -> bool {
             | Cmd::Ab(_)
             | Cmd::Daemon(_)
             | Cmd::Codex(_)
+            | Cmd::Skills(_)
             | Cmd::Wrap(_)
             | Cmd::Hook(_)
             | Cmd::Install(_)
@@ -735,6 +739,7 @@ fn command(cli: Cli) -> Result<()> {
     match &cli.cmd {
         Cmd::Daemon(args) => return control::daemon::run(args),
         Cmd::Codex(args) => return control::codex::run(args),
+        Cmd::Skills(args) => return skills::run(args),
         Cmd::Wrap(args) => wrap::run(args),
         Cmd::Hook(args) => wrap::run_hook(args),
         Cmd::Install(args) => return control::install::run(args),
@@ -950,6 +955,7 @@ fn command(cli: Cli) -> Result<()> {
             .collect();
         // Also when it is not there: Codex may be installed while Argus runs.
         cfg.codex_home = Some(codex_home.clone().unwrap_or_else(argus_usage::codex_home));
+        cfg.home = std::env::home_dir();
         if let Some(u) = upstream_api {
             cfg.upstream_api = u.clone();
         }
@@ -995,6 +1001,7 @@ fn command(cli: Cli) -> Result<()> {
         | Cmd::Graphs { .. }
         | Cmd::Daemon(_)
         | Cmd::Codex(_)
+        | Cmd::Skills(_)
         | Cmd::Wrap(_)
         | Cmd::Hook(_)
         | Cmd::Install(_)
